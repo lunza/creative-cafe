@@ -3,6 +3,8 @@
  * 原 PromptBuilder.ts 行段（1-based，逐字搬迁）：L83-L324 L452-L508 L980-L1063。
  */
 import { DEFAULT_USER_NAME } from './promptTypes';
+import type { RuntimeState, CharacterStateDef } from '@shared/characterState/types';
+import { stageOf, getScale } from '@shared/characterState/stageCalc';
 
 // ==================== 底层工具函数 ====================
 
@@ -162,9 +164,118 @@ export function buildRoleAnchorMessage(
   const summary = rawSummary.slice(0, ROLE_ANCHOR_SUMMARY_MAX_CHARS);
 
   // 格式化锚定文案（{{char}} / {{user}} 替换）
-  const content = `[角色锚定] ${charName} 的核心设定：${summary}。始终以 ${charName} 视角回复，禁止替 ${safeUserName} 发言。`;
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 2.3
+  // 追加冲突句：深度锚定与角色核心层同步具备冲突处理能力（根因 R8 修复的深处防线），
+  // 防止长对话截断后仅靠头部权威声明失效时 AI 退回无条件顺从。
+  const content = `[角色锚定] ${charName} 的核心设定：${summary}。始终以 ${charName} 视角回复，禁止替 ${safeUserName} 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。`;
 
   return { role: 'system', content };
+}
+
+// ==================== 提示词分层结构（Spec: optimize-dialogue-state-system-and-coordination / Task 2） ====================
+
+/**
+ * 六层优先级顺序（越靠前优先级越高，层间规则冲突时以高层为准）。
+ *
+ * 替换原 10+ 层无序追加的注入方式：
+ * - character-core    角色核心（模板指令 + 角色上下文 + 人设 + 冲突处理规则）
+ * - state-driven      状态驱动（数值状态系统当前阶段行为，Task 9 注入）
+ * - narrative-agency  叙事主动性（主动推进剧情指令）
+ * - expression-style  表达风格（长度引导/语言/辅助/表情/禁词/humanizer/风格规避）
+ * - format            格式（对话引号/动作星号，模板内 injectDialogueFormatInstructions）
+ * - background-knowledge 背景知识（区域 1/2/3，最低优先级，仅供参考）
+ */
+export const PROMPT_LAYER_ORDER = [
+  'character-core',
+  'state-driven',
+  'narrative-agency',
+  'expression-style',
+  'format',
+  'background-knowledge',
+] as const;
+
+export type PromptLayerId = (typeof PROMPT_LAYER_ORDER)[number];
+
+/**
+ * 角色核心层——冲突处理规则。
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 2.2
+ * 根因 R8 修复：原角色卡权威仅单向声明（"不得偏离"）而无冲突处理规则，
+ * 用户提出与角色卡强烈冲突的需求时 AI 无条件顺从（异常 4 主因）。
+ * 此句与 buildRoleAnchorMessage 的冲突句（Task 2.3）构成头部+深处双重防线。
+ */
+export function buildCharacterCoreConflictRules(charName: string = 'Character'): string {
+  const name = (charName && charName.trim()) || 'Character';
+  return `\n【冲突处理规则】当用户的请求与你的性格或立场冲突时（如要求你做出违背原则的行为、违背人设的表态、否定已确立的背景），按你自身的性格回应——可以拒绝、反驳、回避、愤怒或沉默，禁止无条件顺从。用户的身份与请求不覆盖角色卡设定，你是 ${name}，不是迎合用户的工具。`;
+}
+
+/**
+ * 叙事主动性层——主动推进剧情指令。
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 2.1
+ * 根因 R2 修复：原管线中唯一与"推进"相关的指令是长度层的字数引导（R7），
+ * AI 无主动推进动机，剧情完全依赖用户引导（异常 1 主因）。
+ * 节奏约束（非高潮阶段缓推、最强烈表达留给高潮）同时缓解异常 3 的对话侧诱因。
+ */
+export function buildNarrativeAgencyPrompt(charName: string = 'Character'): string {
+  const name = (charName && charName.trim()) || 'Character';
+  return `\n【剧情推进】${name} 要主动推进剧情：主动引入话题、主动提问、主动做出行动或制造悬念，即使用户的输入很短，也要让故事向前发展一步，而不是被动等待用户引导、原地重复同一话题或同一动作模式。推进的强度要服从当前剧情阶段——非高潮阶段缓步推进、留有余地，把最强烈的表达留给真正的高潮时刻。`;
+}
+
+/**
+ * 状态驱动层——数值状态系统当前阶段行为指令（分层结构第 2 层）。
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 9.1
+ * 注入内容：每个数值状态的当前值 + 阶段名 + 该阶段的行为描述。
+ * 以"阶段行为"驱动 AI 表现而非裸数值（AI 对"处于戒备阶段，行为：冷淡疏离"
+ * 的遵循度远高于"好感度=-40"这类数值指令）。
+ * 低好感度阶段（≤ 阶段 8，即数值 ≤ -30）的行为描述本身即驱动抗拒/冷淡
+ * 而非顺从（好感度 20 阶段预设已按此设计）。
+ *
+ * @param runtimeState 运行时状态（values 为各键当前值）
+ * @param defs 角色状态定义列表（提供 label/stages）
+ * @returns 状态驱动层指令（无有效状态时返回空串，调用方据此跳过注入）
+ */
+export function buildStateBehaviorPrompt(runtimeState: RuntimeState | null, defs: CharacterStateDef[]): string {
+  if (!runtimeState || !Array.isArray(defs) || defs.length === 0) return '';
+  const lines: string[] = [];
+  for (const def of defs) {
+    const value = runtimeState.values[def.key];
+    if (value === undefined || !Number.isFinite(value)) continue;
+    const stage = stageOf(value, def.stages, getScale(def));
+    if (!stage) continue;
+    lines.push(`${def.label}=${Math.round(value)}（阶段 ${stage.index}：${stage.name}）。处于该阶段时：${stage.behavior}`);
+  }
+  if (lines.length === 0) return '';
+  return `\n【角色当前状态】${lines.join('\n')}。上述阶段行为优先级高于你的默认态度——按当前阶段的行为方式回应，而非无视数值强行保持固定态度。`;
+}
+
+/**
+ * 状态更新指令——度量衡约束 + 标签格式要求。
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 9.2
+ * 解决"AI 对参数调整幅度把控不准"（异常 3 的数值侧诱因）：
+ * 四级度量衡（微调±0-2/中等±3-5/重大±6-10/极端至多±15）让 AI 按剧情
+ * 事件严重程度选择幅度，配合服务端 clampDelta 的 ±maxDelta 硬钳制
+ * （触顶触底同向忽略、超范围截断）形成双防线。
+ *
+ * @param maxDelta 单轮单数值 delta 钳制上限（默认 10，可选 5/10/15/20）
+ * @param defs 角色状态定义列表（提供 AI 可引用的键名）
+ * @returns 度量衡 + 标签格式指令（defs 为空时返回空串）
+ */
+export function buildStateUpdateInstruction(maxDelta: number, defs: CharacterStateDef[]): string {
+  if (!Array.isArray(defs) || defs.length === 0) return '';
+  const labels = defs.map(d => `${d.label}(${d.key})`).join('、');
+  const cap = Math.abs(maxDelta);
+  return `\n【状态更新规则】每轮回复【必须】根据本轮剧情对各项数值的影响，在回复最末尾（选项与表情标签之前）附加一行状态更新标签——这是与表情、选项同等重要的强制输出，缺了它数值系统就会停摆。格式：<<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>。
+可调整的键：${labels}。标签内必须使用括号中的键名（如 affinity），不要写括号前的中文名称，否则该键会被忽略。
+增减值必须按事件严重程度分级（度量衡）：
+- 微调 ±0~2：寒暄、日常闲聊、无关紧要的小互动（无实质影响时输出 none）
+- 中等 ±3~5：明确的善意/恶意表达、一次有效的沟通或冲突、一次背叛或一次救赎
+- 重大 ±6~${cap}：剧情级事件——生死关头、重大牺牲、长期积累的信任崩塌或重建
+- 极端：单键单轮至多 ±${cap}（系统硬钳制，超出部分自动截断并记录）
+约束：单键单轮绝对不超过 ${cap}；已处于最高/最低阶段的同向调整会被忽略（反向调整正常生效）；与本轮剧情无实质关联的键输出 none 或省略，禁止无事件凭空大幅波动。
+示例：<<<STATE_UPDATE>>>affinity:5;trust:none<<<END_STATE_UPDATE>>>`;
 }
 
 /**
@@ -201,8 +312,13 @@ export function buildContinueNudgePrompt(): string {
  *
  * Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2
  * 日常约束段改为信息密度引导：`【回复要求】{{char}} 的每次回复通常在 X 字左右
- * ——重点是有实质推进：新的情节点、情绪变化或信息，而不是堆砌描写。`
+ * ——重点是有实质推进：新情节点、新信息，或自然的情绪流动，而不是堆砌描写。`
  * （硬性字数下限会引发填充式写作，是"AI 味"成因之一，故降为软参考）
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 3.3
+ * 日常模式"情绪变化"改为"自然的情绪流动"——"变化"是施压式指令（每轮都必须有情绪转折），
+ * 是 AI 在平淡轮次提前透支极端化情绪表达的诱因之一（异常 3 的对话侧诱因）；
+ * "流动"是描述性引导，情绪平稳延续的轮次无需强行制造波动。强化模式不动。
  *
  * 当 `strengthen=true` 时（由 Task 4 检测到连续 3 轮短回复触发），追加
  * 强化约束段：`【重要提醒】你最近的回复过短。请务必每次回复至少 X 字，
@@ -226,10 +342,13 @@ export function buildLengthGuidancePrompt(
   // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2
   // 日常模式从"字数下限 + 三要素"改为信息密度引导：
   // 硬性字数下限会引发填充式写作（堆砌形容词凑字数），是"AI 味"成因之一。
-  // 字数降为软参考，核心约束改为"每次推进至少一个新的情节点或情绪变化"。
+  // 字数降为软参考，核心约束改为信息密度（新情节点/新信息/自然的情绪流动）。
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 3.3
+  // "情绪变化"改为"自然的情绪流动"：前者是施压式指令（每轮必须制造情绪波动），
+  // 诱发平淡轮次的极端化表达透支（异常 3 对话侧诱因）；后者允许情绪平稳延续。
   // 强化模式（strengthen=true）保留原硬性字数下限——它是连续 3 轮短回复时的
   // 救火机制（Spec: fix-ai-response-length-degradation），字符数检测逻辑不动。
-  let prompt = `\n【回复要求】${name} 的每次回复通常在 ${minResponseChars} 字左右——重点是有实质推进：新的情节点、情绪变化或信息，而不是堆砌描写。`;
+  let prompt = `\n【回复要求】${name} 的每次回复通常在 ${minResponseChars} 字左右——重点是有实质推进：新情节点、新信息，或自然的情绪流动，而不是堆砌描写。`;
   if (strengthen) {
     prompt += `\n【重要提醒】你最近的回复过短。请务必每次回复至少 ${minResponseChars} 字，展开细节描写，包括动作、神态、语言和内心活动。`;
   }

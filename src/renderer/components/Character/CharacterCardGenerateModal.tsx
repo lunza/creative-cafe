@@ -208,6 +208,10 @@ const CharacterCardGenerateModal: React.FC<CharacterCardGenerateModalProps> = ({
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       const systemPrompt = promptResult.data.systemPrompt;
 
       const userPrompt = buildGenerationPrompt();

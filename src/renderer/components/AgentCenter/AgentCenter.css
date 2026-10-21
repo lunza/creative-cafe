@@ -60,7 +60,7 @@
 }
 
 .agent-center .ant-table th {
-  background-color: #f5f5f5;
+  background-color: var(--bg-code, #f5f5f5);
   font-weight: var(--font-weight-semibold, 600);
   white-space: nowrap;
 }

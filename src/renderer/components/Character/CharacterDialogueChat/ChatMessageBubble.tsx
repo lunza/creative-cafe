@@ -813,7 +813,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
             <div className={`chat-msg-version-info ${isActionVisible ? 'visible' : ''}`}>
               {versionInfo.tableSnapshotExists && (
                 <Tooltip title="包含表格快照">
-                  <TableOutlined style={{ fontSize: '11px', color: 'var(--primary-color, #6366f1)' }} />
+                  <TableOutlined style={{ fontSize: '11px', color: 'var(--color-primary, #6366f1)' }} />
                 </Tooltip>
               )}
               {versionInfo.consistencyStatus === 'mismatched' && (

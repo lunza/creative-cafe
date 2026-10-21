@@ -454,6 +454,7 @@ class StorageService {
           'cacheEnabled', 'cacheL1Size', 'cacheL1TTL', 'cacheL2TTL',
           'defaultTopK', 'minSimilarityScore', 'contextWindowTokens',
           'autoVectorizeWorldBook', 'autoVectorizeKnowledge',
+          'embeddingMaxInputTokens',
           'dimension'
         ];
         

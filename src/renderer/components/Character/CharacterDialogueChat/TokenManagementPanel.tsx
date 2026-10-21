@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { InputNumber, Space, Typography, Tooltip, Tag, Button, Select, Switch, Card } from 'antd';
 import { DownOutlined, RightOutlined, InfoCircleOutlined, RocketOutlined, ThunderboltOutlined, QuestionCircleOutlined } from '@ant-design/icons';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 const { Text } = Typography;
 const { Option } = Select;

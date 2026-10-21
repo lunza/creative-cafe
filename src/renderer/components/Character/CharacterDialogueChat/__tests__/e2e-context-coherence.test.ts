@@ -145,21 +145,18 @@ describe('上下文连贯性端到端集成测试 (Task 11.2)', () => {
       );
 
       // 区域 2 注入验证
-      expect(systemPrompt).toContain('【区域 2：本会话相关历史片段】');
-      expect(systemPrompt).toContain('【区域 2 结束 - 以上历史片段仅供参考】');
+      expect(systemPrompt).toContain('<reference_materials readonly type="chat_history">');
+      expect(systemPrompt).toContain('只用于回忆与衔接');
 
       // 内容注入验证
       expect(systemPrompt).toContain('历史相关片段 1');
       expect(systemPrompt).toContain('历史相关片段 2');
       expect(systemPrompt).toContain('历史相关片段 3');
 
-      // 相关度百分比格式化验证
-      expect(systemPrompt).toContain('[历史片段 1]');
-      expect(systemPrompt).toContain('[历史片段 2]');
-      expect(systemPrompt).toContain('[历史片段 3]');
-      expect(systemPrompt).toContain('(相关度: 85.0%)');
-      expect(systemPrompt).toContain('(相关度: 78.0%)');
-      expect(systemPrompt).toContain('(相关度: 72.0%)');
+      // 相关度百分比格式化验证（历史片段改为 <entry type="chat_history"> 标签）
+      expect(systemPrompt).toContain('<entry type="chat_history" relevance="85.0%">');
+      expect(systemPrompt).toContain('<entry type="chat_history" relevance="78.0%">');
+      expect(systemPrompt).toContain('<entry type="chat_history" relevance="72.0%">');
     });
 
     it('检索结果应按时间升序排列（spec: "按时间顺序注入"）', async () => {
@@ -232,8 +229,8 @@ describe('上下文连贯性端到端集成测试 (Task 11.2)', () => {
       );
 
       // 区域 1 出现在区域 2 之前
-      const region1Idx = systemPrompt.indexOf('【区域 1：相关背景知识】');
-      const region2Idx = systemPrompt.indexOf('【区域 2：本会话相关历史片段】');
+      const region1Idx = systemPrompt.indexOf('readonly type="knowledge"');
+      const region2Idx = systemPrompt.indexOf('readonly type="chat_history"');
       expect(region1Idx).toBeGreaterThan(-1);
       expect(region2Idx).toBeGreaterThan(-1);
       expect(region1Idx).toBeLessThan(region2Idx);
@@ -261,8 +258,8 @@ describe('上下文连贯性端到端集成测试 (Task 11.2)', () => {
         undefined // 不传 chatHistoryItems
       );
 
-      expect(systemPrompt).not.toContain('【区域 2：本会话相关历史片段】');
-      expect(systemPrompt).not.toContain('本会话相关历史片段');
+      expect(systemPrompt).not.toContain('readonly type="chat_history"');
+      expect(systemPrompt).not.toContain('本会话历史片段');
     });
 
     it('5 轮短对话 + 5 轮边界场景测试', () => {
@@ -411,8 +408,8 @@ describe('上下文连贯性端到端集成测试 (Task 11.2)', () => {
       // 验证第 3 轮的历史片段被注入
       expect(systemPrompt).toContain('我们第3轮讨论过的话题');
       expect(systemPrompt).toContain('关于那个特别的细节');
-      expect(systemPrompt).toContain('【区域 2：本会话相关历史片段】');
-      expect(systemPrompt).toContain('(相关度: 88.0%)');
+      expect(systemPrompt).toContain('<reference_materials readonly type="chat_history">');
+      expect(systemPrompt).toContain('relevance="88.0%"');
     });
 
     it('第 3 轮短对话时引用第 1 轮细节，不应触发 RAG（原始消息仍在上下文中）', async () => {
@@ -429,7 +426,7 @@ describe('上下文连贯性端到端集成测试 (Task 11.2)', () => {
         undefined // 短对话不传 chatHistoryItems
       );
 
-      expect(systemPrompt).not.toContain('【区域 2');
+      expect(systemPrompt).not.toContain('readonly type="chat_history"');
     });
   });
 });

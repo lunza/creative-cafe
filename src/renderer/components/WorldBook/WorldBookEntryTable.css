@@ -63,7 +63,7 @@
 }
 
 .wbet-select-count strong {
-  color: var(--primary-color, #1890ff);
+  color: var(--color-primary, #1890ff);
   font-weight: 600;
 }
 
@@ -239,17 +239,17 @@
 }
 
 .wbet-card-actions .ant-btn:hover {
-  color: var(--primary-color, #1890ff);
-  background: rgba(24, 144, 255, 0.1);
+  color: var(--color-primary, #1890ff);
+  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
 }
 
 .wbet-card-actions .ant-btn.wbet-btn-danger:hover {
-  color: #ff4d4f;
-  background: rgba(255, 77, 79, 0.1);
+  color: var(--color-error, #ff4d4f);
+  background: color-mix(in srgb, var(--color-error) 10%, transparent);
 }
 
 .wbet-card-actions .ant-btn.wbet-btn-running {
-  color: #ff4d4f;
+  color: var(--color-error, #ff4d4f);
 }
 
 .wbet-card-header {
@@ -284,7 +284,7 @@
 }
 
 .wbet-card-field .wbet-key-text {
-  color: var(--primary-color, #1890ff);
+  color: var(--color-primary, #1890ff);
 }
 
 .wbet-card-field-secondary {
@@ -293,7 +293,7 @@
 }
 
 .wbet-card-field-secondary .wbet-key-text {
-  color: var(--primary-color, #1890ff);
+  color: var(--color-primary, #1890ff);
 }
 
 /* 内容预览：折叠 + 展开 */
@@ -399,7 +399,7 @@
 
 .wbet-more-prop-key {
   font-weight: bold;
-  color: var(--primary-color, #1890ff);
+  color: var(--color-primary, #1890ff);
   min-width: 120px;
   margin-right: 12px;
   flex-shrink: 0;
@@ -459,8 +459,8 @@
 }
 
 .wbet-back-top:hover {
-  background: var(--primary-color, #1890ff);
-  color: #fff;
+  background: var(--color-primary, #1890ff);
+  color: var(--accent-contrast, #ffffff);
   transform: translateY(-2px);
 }
 

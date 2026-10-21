@@ -6,6 +6,9 @@ import ParameterPanel from './ParameterPanel';
 import VectorizationPanel from './VectorizationPanel';
 import MemoryTablePanel from './MemoryTablePanel';
 import TokenManagementPanel from './TokenManagementPanel';
+import StatePanel from './StatePanel';
+// [2026-10-20] 阅读外观设置（字号/行距/字距/行宽/字体/段落样式/语义高亮/阅读主题/降噪/沉浸）
+import ReadingSettingsPanel from './ReadingSettingsPanel';
 // 【Spec: enhance-conversation-interaction-prompt-recognition】TagAutocomplete 提供标签库实时推荐，
 // 降级开关关闭时内部回退为普通 Input（onPressEnter / onKeyDown 已透传），安全使用
 import TagAutocomplete from '../../Common/TagAutocomplete';
@@ -17,7 +20,7 @@ import { useCharacterTraitStore } from '../../../stores/characterTraitStore';
 import { useCharacterChatStore } from '../../../stores/characterChatStore';
 import { SYSTEM_TRAIT_CATEGORIES, UNCATEGORIZED_CATEGORY } from '@shared/types';
 import type { CharacterTraitItem, TraitCategory } from '@shared/types';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 // 【Phase 2 / M3 - conversation-mode-optimization-report】可搜索参数索引（U3：操作路径 3 步 → 1-2 步）。
 // 输入参数名（中/英文均可）→ 命中项点击后自动切换到对应 Tab 并高亮提示目标参数。
@@ -41,6 +44,18 @@ const CONFIG_SEARCH_INDEX: { keywords: string[]; label: string; tab: string }[] 
   { keywords: ['weight', '权重', '互动标签'], label: '互动标签权重', tab: 'image' },
   { keywords: ['optimize', '标签优化', 'ai优化'], label: 'AI 标签优化', tab: 'image' },
   { keywords: ['trait', '特征', '角色特征'], label: '角色特征分类', tab: 'image' },
+  { keywords: ['state', '状态', '好感度', '信任度', '数值'], label: '角色状态', tab: 'state' },
+  { keywords: ['palette', '配色', '换色', '主题色', '苔绿', '米黄', '雾蓝', '不累眼'], label: '阅读外观 · 对话配色', tab: 'reading' },
+  { keywords: ['reading', '阅读', '字号', '字体'], label: '阅读外观 · 字体与字号', tab: 'reading' },
+  { keywords: ['font', '字体', 'font-family', '中文字体'], label: '阅读外观 · 字体预设', tab: 'reading' },
+  { keywords: ['line-height', '行距', '行高'], label: '阅读外观 · 行距', tab: 'reading' },
+  { keywords: ['letter-spacing', '字距'], label: '阅读外观 · 字距', tab: 'reading' },
+  { keywords: ['width', '行宽', '宽度'], label: '阅读外观 · 行宽', tab: 'reading' },
+  { keywords: ['paragraph', '段落', '缩进', '首行缩进'], label: '阅读外观 · 段落样式', tab: 'reading' },
+  { keywords: ['dialogue', 'action', '对白', '动作', '高亮'], label: '阅读外观 · 语义高亮', tab: 'reading' },
+  { keywords: ['theme', '主题', '护眼', '夜间', '高对比'], label: '阅读外观 · 阅读主题', tab: 'reading' },
+  { keywords: ['noise', '降噪', '背景'], label: '阅读外观 · 背景降噪', tab: 'reading' },
+  { keywords: ['immersive', '沉浸', '沉浸阅读'], label: '阅读外观 · 沉浸阅读', tab: 'reading' },
 ];
 
 interface TokenManagementConfig {
@@ -813,6 +828,14 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
     />
   );
 
+  // 角色状态（Task 8）：数值驱动的角色状态系统右侧面板
+  const stateTabContent = (
+    <StatePanel
+      characterCardId={characterCardId}
+      characterCardName={characterCardName}
+    />
+  );
+
   return (
     <div className="config-panel">
       {/* 【Phase 2 / M3 - conversation-mode-optimization-report】参数搜索 + Tab 式分组（U3：操作路径 3 步 → 1-2 步） */}
@@ -855,9 +878,11 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
         className="config-panel-tabs"
         items={[
           { key: 'ai', label: 'AI 参数', children: aiTabContent },
+          { key: 'state', label: '角色状态', children: stateTabContent },
           { key: 'memory', label: '记忆与知识库', children: memoryTabContent },
           { key: 'token', label: 'Token 管理', children: tokenTabContent },
           { key: 'image', label: '图片生成', children: imageTabContent },
+          { key: 'reading', label: '阅读外观', children: <ReadingSettingsPanel /> },
         ]}
       />
       <div className="config-panel-actions">

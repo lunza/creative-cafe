@@ -1,0 +1,332 @@
+/* =========================================================================
+   [2026-10-20] 对话模式配色切换（Chat Palette）
+   -------------------------------------------------------------------------
+   设计要点：
+   1. 变量家族沿用既有的 `--chat-*` / `--config-panel-*`，不改任何组件取值方式，
+      只要在对话容器上重声明这些变量即可整片换色（含头部、消息气泡、输入框、
+      操作栏、空状态、配置侧栏），无需逐个组件改代码。
+   2. 采用「共享映射层 + 每套配色只定义核心色」两层结构：
+      - `.chat-palette`（映射层，只写一次）：把核心色 `--pal-*` 派生成全部
+        `--chat-*` / `--config-panel-*` 变量，透明度用 color-mix 现算
+        （Electron 33 / Chromium 130 已支持）。
+      - `.chat-palette--<id>`（配色层）：只声明 13 个核心色。
+      这样加一套新配色只需 13 行，不必复制 70+ 个变量。
+   3. 亮/暗两套：`.chat-palette--x` 为亮色，`.dark .chat-palette--x` 为暗色，
+      后者特异性更高故暗色下必然生效。
+   4. 语义色（error 红 / organizing 琥珀）刻意不参与换色，避免破坏语义。
+   5. 应用位置见 ChatModal.tsx：Modal body 内一层 display:contents 容器，
+      不产生盒子、不改变 flex 布局，但 CSS 变量可正常继承给所有后代。
+   ========================================================================= */
+
+/* ------------------------------------------------------------------ */
+/* 1. 共享映射层：核心色 --pal-* → 全量对话变量                          */
+/* ------------------------------------------------------------------ */
+.chat-palette {
+  /* --- 品牌基色（覆盖应用级变量，对话内所有 var(--color-primary) 随之改变） --- */
+  --color-primary: var(--pal-primary);
+  --color-primary-hover: var(--pal-accent-2);
+
+  /* --- 对话框 / 消息区背景 --- */
+  --chat-dialog-bg: var(--pal-dialog-bg);
+  --chat-dialog-bg-gradient: linear-gradient(
+    135deg,
+    var(--pal-dialog-bg) 0%,
+    var(--pal-dialog-bg-2) 50%,
+    var(--pal-dialog-bg) 100%
+  );
+  --chat-area-bg: var(--pal-area-bg);
+  --chat-area-bg-gradient: linear-gradient(
+    180deg,
+    var(--pal-area-bg-2) 0%,
+    var(--pal-area-bg) 40%,
+    var(--pal-area-bg-2) 100%
+  );
+
+  /* --- 背景光斑 / 点阵 / 滚动条 --- */
+  --chat-area-radial-1: color-mix(in srgb, var(--pal-primary) 6%, transparent);
+  --chat-area-radial-2: color-mix(in srgb, var(--pal-accent) 5%, transparent);
+  --chat-area-radial-3: color-mix(in srgb, var(--pal-accent-2) 4%, transparent);
+  --chat-area-radial-4: color-mix(in srgb, var(--pal-primary) 4%, transparent);
+  --chat-area-radial-5: color-mix(in srgb, var(--pal-accent) 5%, transparent);
+  --chat-area-radial-6: color-mix(in srgb, var(--pal-accent-2) 3%, transparent);
+  --chat-bg-grid-color: color-mix(in srgb, var(--pal-text) 5%, transparent);
+  --chat-scrollbar-thumb: color-mix(in srgb, var(--pal-text) 22%, transparent);
+  --chat-scrollbar-thumb-hover: color-mix(in srgb, var(--pal-text) 34%, transparent);
+
+  /* --- 气泡（用户 / 助手） --- */
+  --chat-bubble-user-bg: linear-gradient(135deg, var(--pal-primary) 0%, var(--pal-primary-2) 100%);
+  --chat-bubble-user-color: #ffffff;
+  --chat-bubble-user-shadow: 0 4px 12px color-mix(in srgb, var(--pal-primary) 30%, transparent);
+  --chat-bubble-user-shadow-hover: 0 6px 16px color-mix(in srgb, var(--pal-primary) 40%, transparent);
+  --chat-bubble-assistant-bg: var(--pal-surface);
+  --chat-bubble-assistant-color: var(--pal-text);
+  --chat-bubble-assistant-shadow: 0 2px 8px color-mix(in srgb, var(--pal-text) 7%, transparent);
+  --chat-bubble-assistant-shadow-hover: 0 4px 12px color-mix(in srgb, var(--pal-text) 12%, transparent);
+  --chat-bubble-assistant-border: var(--pal-border);
+  --chat-bubble-assistant-border-hover: var(--pal-border-strong);
+
+  /* --- 消息内联编辑 --- */
+  --chat-edit-bg: var(--pal-surface);
+  --chat-edit-border: var(--pal-border-strong);
+  --chat-edit-border-focus: var(--pal-primary);
+  --chat-edit-color: var(--pal-text);
+
+  /* --- 悬浮操作栏 / 光标 / 交替底色 --- */
+  --chat-action-bg: color-mix(in srgb, var(--pal-text) 5%, transparent);
+  --chat-action-border: var(--pal-border);
+  --chat-action-hover: color-mix(in srgb, var(--pal-text) 10%, transparent);
+  --chat-action-text: var(--pal-text-2);
+  --chat-cursor-color: var(--pal-text);
+  --chat-msg-stripe-bg: color-mix(in srgb, var(--pal-text) 3%, transparent);
+
+  /* --- 空状态 --- */
+  --chat-empty-icon-bg: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--pal-primary) 16%, transparent) 0%,
+    color-mix(in srgb, var(--pal-primary-2) 8%, transparent) 100%
+  );
+  --chat-empty-icon-color: var(--pal-primary);
+  --chat-empty-text-primary: var(--pal-text);
+  --chat-empty-text-secondary: var(--pal-text-2);
+  --chat-empty-shadow: 0 8px 32px color-mix(in srgb, var(--pal-primary) 22%, transparent);
+
+  /* --- 输入框 --- */
+  --chat-input-bg: var(--pal-surface-trans);
+  --chat-input-border: var(--pal-border-strong);
+  --chat-input-border-focus: var(--pal-primary);
+  --chat-input-color: var(--pal-text);
+  --chat-input-placeholder: var(--pal-text-2);
+
+  /* --- 顶栏 --- */
+  --chat-header-bg: var(--pal-surface-trans);
+  --chat-header-border: var(--pal-border);
+  --chat-header-text-primary: var(--pal-text);
+  --chat-header-text-secondary: var(--pal-text-2);
+  --chat-header-btn-color: var(--pal-text-2);
+  --chat-header-persona-bg: color-mix(in srgb, var(--pal-primary) 10%, transparent);
+  --chat-header-persona-border: color-mix(in srgb, var(--pal-primary) 26%, transparent);
+  --chat-header-persona-text: var(--pal-text);
+
+  /* --- 发送按钮 --- */
+  --chat-send-btn-bg: linear-gradient(135deg, var(--pal-primary) 0%, var(--pal-primary-2) 100%);
+  --chat-send-btn-shadow: 0 4px 12px color-mix(in srgb, var(--pal-primary) 38%, transparent);
+  --chat-send-btn-disabled-bg: color-mix(in srgb, var(--pal-text) 8%, transparent);
+  --chat-send-btn-disabled-border: var(--pal-border-strong);
+
+  /* --- 姓名 / 消息条 / 选项配色 --- */
+  --chat-character-name-color: var(--pal-accent);
+  --chat-username-color: var(--pal-accent-2);
+  --chat-option-action-color: color-mix(in srgb, var(--pal-text) 55%, transparent);
+  --chat-option-dialogue-color: color-mix(in srgb, var(--pal-text) 92%, transparent);
+
+  /* --- 阅读区语义色（对白 / 动作 / 旁白强调） --- */
+  --chat-reading-bubble-bg: var(--pal-surface);
+  --chat-text-strong: var(--pal-text);
+  --chat-dialogue-color: var(--pal-dialogue);
+  --chat-dialogue-bg: color-mix(in srgb, var(--pal-dialogue) 11%, transparent);
+  --chat-action-color: var(--pal-action-color);
+  --chat-action-bg: color-mix(in srgb, var(--pal-action-color) 9%, transparent);
+  /* 注意：--chat-reading-dialogue-stripe 等变量在 ui-variables.css 中以
+     var(--chat-dialogue-color) 声明，其值在 :root/body 上就已完成替换，
+     不会跟随此处覆盖，故必须一并重声明。 */
+  --chat-reading-dialogue-color: var(--pal-dialogue);
+  --chat-reading-dialogue-bg: color-mix(in srgb, var(--pal-dialogue) 11%, transparent);
+  --chat-reading-dialogue-stripe: var(--pal-dialogue);
+  --chat-reading-action-color: var(--pal-action-color);
+  --chat-reading-action-bg: color-mix(in srgb, var(--pal-action-color) 9%, transparent);
+
+  /* --- 配置侧栏 --- */
+  --config-panel-bg-gradient: linear-gradient(
+    135deg,
+    var(--pal-area-bg-2) 0%,
+    var(--pal-area-bg) 50%,
+    var(--pal-area-bg-2) 100%
+  );
+  --config-panel-scrollbar-thumb: color-mix(in srgb, var(--pal-text) 22%, transparent);
+  --config-panel-scrollbar-thumb-hover: color-mix(in srgb, var(--pal-text) 34%, transparent);
+  --config-panel-divider: var(--pal-border);
+  --config-panel-sub-title-color: var(--pal-text);
+  --config-panel-card-bg: var(--pal-card-bg);
+  --config-panel-card-border: var(--pal-border);
+  --config-panel-card-active-border: var(--pal-primary);
+  --config-panel-card-shadow: 0 2px 8px color-mix(in srgb, var(--pal-text) 8%, transparent);
+  --config-panel-slider-track: var(--pal-border);
+  --config-panel-slider-fill: var(--pal-primary);
+  --config-panel-slider-thumb: #ffffff;
+  --config-panel-slider-thumb-shadow: 0 1px 4px color-mix(in srgb, var(--pal-text) 25%, transparent);
+  --config-panel-select-bg: var(--pal-surface-trans);
+  --config-panel-select-border: var(--pal-border-strong);
+  --config-panel-select-color: var(--pal-text);
+  --config-panel-select-dropdown-bg: var(--pal-surface);
+  --config-panel-select-dropdown-color: var(--pal-text);
+  --config-panel-select-dropdown-hover: color-mix(in srgb, var(--pal-primary) 10%, transparent);
+  --config-panel-button-text: var(--pal-text);
+  --config-panel-button-bg: color-mix(in srgb, var(--pal-text) 6%, transparent);
+  --config-panel-button-border: var(--pal-border-strong);
+  --config-panel-button-hover: color-mix(in srgb, var(--pal-text) 10%, transparent);
+  --config-panel-button-active-bg: var(--pal-primary);
+  --config-panel-button-active-text: #ffffff;
+  --config-panel-button-active-shadow: 0 2px 8px color-mix(in srgb, var(--pal-primary) 35%, transparent);
+  /* [2026-10-20] 补齐的 config-panel token 也纳入映射（此前全项目无定义，导致兜底 hex 生效） */
+  --config-panel-text-color: var(--pal-text);
+  --config-panel-sub-text-color: var(--pal-text-2);
+  --config-panel-label-color: var(--pal-text);
+  --config-panel-value-color: var(--pal-text-2);
+  --config-panel-icon-color: var(--pal-text-2);
+  --config-panel-tooltip-color: var(--pal-text-2);
+  --config-panel-bg: var(--pal-surface);
+  --config-panel-border: var(--pal-border-strong);
+  --config-panel-card-hover-bg: color-mix(in srgb, var(--pal-text) 6%, transparent);
+  --config-panel-card-active-bg: color-mix(in srgb, var(--pal-primary) 14%, transparent);
+  --config-panel-divider-end: color-mix(in srgb, var(--pal-primary) 30%, transparent);
+  --config-panel-slider-thumb-border: var(--pal-primary);
+
+  /* --- 角色选择列表（对话内左侧面板） --- */
+  --char-selector-list-item-active-border: var(--pal-primary);
+  --char-selector-bg-color: var(--pal-surface);
+
+  /* --- 消息次要文本（ChatMessageBubble 引用，补齐定义后纳入映射） --- */
+  --chat-text-secondary: var(--pal-text-2);
+
+  /* --- 装饰强调色：紫色系随配色联动，绿/蓝/橙保持语义不变（与 error/organizing 同理） --- */
+  --accent-purple: var(--pal-primary-2);
+  --accent-purple-2: var(--pal-accent);
+
+  /* --- 由核心色派生的中间量 --- */
+  --pal-border: color-mix(in srgb, var(--pal-text) 11%, transparent);
+  --pal-border-strong: color-mix(in srgb, var(--pal-text) 18%, transparent);
+  --pal-surface-trans: color-mix(in srgb, var(--pal-surface) 86%, transparent);
+  --pal-card-bg: color-mix(in srgb, var(--pal-surface) 78%, transparent);
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. 配色预设：每套只定义 13 个核心色                                   */
+/* ------------------------------------------------------------------ */
+
+/* 2.1 紫罗兰（默认，等价于改造前的观感） */
+.chat-palette--violet {
+  --pal-dialog-bg: #f5f7fa;
+  --pal-dialog-bg-2: #e8eaf0;
+  --pal-area-bg: #f5f7fa;
+  --pal-area-bg-2: #e8eaf0;
+  --pal-surface: #ffffff;
+  --pal-text: #1a1a2e;
+  --pal-text-2: #6b7280;
+  --pal-primary: #6366f1;
+  --pal-primary-2: #8b5cf6;
+  --pal-accent: #7c3aed;
+  --pal-accent-2: #4f46e5;
+  --pal-dialogue: #b45309;
+  --pal-action-color: #6d28d9;
+}
+.dark .chat-palette--violet {
+  --pal-dialog-bg: #1e1e2e;
+  --pal-dialog-bg-2: #2d2b42;
+  --pal-area-bg: #161625;
+  --pal-area-bg-2: #1a1a2e;
+  --pal-surface: #1f1f2e;
+  --pal-text: #e2e8f0;
+  --pal-text-2: #9ca3af;
+  --pal-primary: #6366f1;
+  --pal-primary-2: #8b5cf6;
+  --pal-accent: #a78bfa;
+  --pal-accent-2: #818cf8;
+  --pal-dialogue: #f0b670;
+  --pal-action-color: #c4b5fd;
+}
+
+/* 2.2 苔绿暖白：低饱和绿 + 灰绿底，长时间阅读最省力 */
+.chat-palette--sage {
+  --pal-dialog-bg: #eef1ec;
+  --pal-dialog-bg-2: #e2e8e1;
+  --pal-area-bg: #eef1ec;
+  --pal-area-bg-2: #e4eae2;
+  --pal-surface: #fbfcfa;
+  --pal-text: #1f2620;
+  --pal-text-2: #6f7a70;
+  --pal-primary: #5b8266;
+  --pal-primary-2: #7fa08c;
+  --pal-accent: #3f6b51;
+  --pal-accent-2: #4a7a5e;
+  --pal-dialogue: #96681f;
+  --pal-action-color: #4a6a7a;
+}
+.dark .chat-palette--sage {
+  --pal-dialog-bg: #141a17;
+  --pal-dialog-bg-2: #1e271f;
+  --pal-area-bg: #141a17;
+  --pal-area-bg-2: #1a231d;
+  --pal-surface: #1c241f;
+  --pal-text: #dfe8e1;
+  --pal-text-2: #93a397;
+  --pal-primary: #6f9c80;
+  --pal-primary-2: #8bb59a;
+  --pal-accent: #a5c9b0;
+  --pal-accent-2: #8bb59a;
+  --pal-dialogue: #e0b878;
+  --pal-action-color: #9fc0cf;
+}
+
+/* 2.3 米黄书卷：暖米黄纸感，蓝光最少 */
+.chat-palette--sepia {
+  --pal-dialog-bg: #f6efe3;
+  --pal-dialog-bg-2: #ece0cf;
+  --pal-area-bg: #f6efe3;
+  --pal-area-bg-2: #efe5d4;
+  --pal-surface: #fffaf0;
+  --pal-text: #3a3126;
+  --pal-text-2: #8a7c68;
+  --pal-primary: #b08968;
+  --pal-primary-2: #c9a887;
+  --pal-accent: #8c6239;
+  --pal-accent-2: #a0703f;
+  --pal-dialogue: #9c5116;
+  --pal-action-color: #7a5f4a;
+}
+.dark .chat-palette--sepia {
+  --pal-dialog-bg: #1f1a15;
+  --pal-dialog-bg-2: #2a231b;
+  --pal-area-bg: #1f1a15;
+  --pal-area-bg-2: #26201a;
+  --pal-surface: #292219;
+  --pal-text: #ece0cf;
+  --pal-text-2: #b3a48d;
+  --pal-primary: #c9a887;
+  --pal-primary-2: #dcc0a3;
+  --pal-accent: #e0bd90;
+  --pal-accent-2: #c9a887;
+  --pal-dialogue: #e8a860;
+  --pal-action-color: #c3ab8f;
+}
+
+/* 2.4 雾蓝青灰：低饱和蓝灰，冷静克制 */
+.chat-palette--slate {
+  --pal-dialog-bg: #eef1f4;
+  --pal-dialog-bg-2: #e2e8ee;
+  --pal-area-bg: #eef1f4;
+  --pal-area-bg-2: #e3e8ee;
+  --pal-surface: #fbfcfd;
+  --pal-text: #1e2632;
+  --pal-text-2: #6b7889;
+  --pal-primary: #5b7b9e;
+  --pal-primary-2: #7d9ab8;
+  --pal-accent: #46648a;
+  --pal-accent-2: #4f7398;
+  --pal-dialogue: #8a5a1d;
+  --pal-action-color: #5c6b8a;
+}
+.dark .chat-palette--slate {
+  --pal-dialog-bg: #131922;
+  --pal-dialog-bg-2: #1f2a3a;
+  --pal-area-bg: #131922;
+  --pal-area-bg-2: #1a2230;
+  --pal-surface: #1b2431;
+  --pal-text: #dde5ee;
+  --pal-text-2: #92a2b6;
+  --pal-primary: #7d9ab8;
+  --pal-primary-2: #96b0cb;
+  --pal-accent: #a8c2da;
+  --pal-accent-2: #96b0cb;
+  --pal-dialogue: #e2b475;
+  --pal-action-color: #a3b6cc;
+}

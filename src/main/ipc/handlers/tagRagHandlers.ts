@@ -29,6 +29,7 @@ import type {
   TagRagVectorizeOptions,
   TagRagClearResult,
   TagRagCancelResult,
+  TagRagPauseResumeResult,
 } from '../../../shared/types/tagRag.types';
 import { createLogger } from '../../services/logger';
 
@@ -118,6 +119,49 @@ export function registerTagRagHandlers(): void {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       logger.error('tagRag:cancelVectorization 失败', errorMessage);
+      return { success: false, message: errorMessage };
+    }
+  });
+
+  // ==================== tagRag:pauseVectorization ====================
+
+  /**
+   * 暂停向量化通道。
+   *
+   * 入参：无
+   * 逻辑：调用 tagRagService.pauseVectorization()
+   *  - 置位暂停标志，worker 在当前批次结束后挂起（已写入数据保留）
+   *  - 挂起期间状态保持 vectorizing + paused=true
+   *
+   * 返回：TagRagPauseResumeResult = { success, message? }
+   */
+  ipcMain.handle('tagRag:pauseVectorization', async (): Promise<TagRagPauseResumeResult> => {
+    try {
+      return tagRagService.pauseVectorization();
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      logger.error('tagRag:pauseVectorization 失败', errorMessage);
+      return { success: false, message: errorMessage };
+    }
+  });
+
+  // ==================== tagRag:resumeVectorization ====================
+
+  /**
+   * 继续向量化通道。
+   *
+   * 入参：无
+   * 逻辑：调用 tagRagService.resumeVectorization()
+   *  - 清除暂停标志，挂起的 worker 立即恢复领取批次
+   *
+   * 返回：TagRagPauseResumeResult = { success, message? }
+   */
+  ipcMain.handle('tagRag:resumeVectorization', async (): Promise<TagRagPauseResumeResult> => {
+    try {
+      return tagRagService.resumeVectorization();
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      logger.error('tagRag:resumeVectorization 失败', errorMessage);
       return { success: false, message: errorMessage };
     }
   });

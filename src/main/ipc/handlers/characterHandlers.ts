@@ -3,6 +3,8 @@ import { characterService, encode } from '../../services/characterService';
 import { characterFavoritesService } from '../../services/characterFavoritesService';
 import { resolveUserDataPlaceholder } from '../../utils/appPath';
 import { getStorageService } from '../../services/storageService';
+import { getCharacterStateService } from '../../services/characterStateService';
+import { getStateVersionService } from '../../services/StateVersionService';
 import fs from 'fs/promises';
 import path from 'path';
 import extract from 'png-chunks-extract';
@@ -97,6 +99,54 @@ export function characterHandlers() {
 
   ipcMain.handle('character:setWorldBookRelations', async (_event, filePath: string, relations: any[]) => {
     return await characterService.setWorldBookRelations(filePath, relations);
+  });
+
+  // ========== 数值驱动角色状态（Task 7） ==========
+
+  // 角色卡 character_state 字段读写（旧卡回退内置好感度态）
+  ipcMain.handle('character:getCharacterState', async (_event, filePath: string) => {
+    return await characterService.getCharacterState(filePath);
+  });
+
+  ipcMain.handle('character:setCharacterState', async (_event, filePath: string, defs: any[]) => {
+    return await characterService.setCharacterState(filePath, defs);
+  });
+
+  // 运行时状态（per-chatId）：load / save / update / reset
+  ipcMain.handle('characterState:load', async (_event, chatId: string, defs: any[]) => {
+    return getCharacterStateService().load(chatId, defs);
+  });
+
+  ipcMain.handle('characterState:save', async (_event, state: any) => {
+    return getCharacterStateService().save(state);
+  });
+
+  ipcMain.handle('characterState:update', async (_event, chatId: string, defs: any[], deltas: any[], maxDelta?: number, decay?: { enabled: boolean; step: number }) => {
+    return getCharacterStateService().update(chatId, defs, deltas, maxDelta, decay ?? null);
+  });
+
+  ipcMain.handle('characterState:reset', async (_event, chatId: string, defs: any[]) => {
+    return getCharacterStateService().reset(chatId, defs);
+  });
+
+  // 数值版本回退（add-state-version-rollback / Task 3）：按 versionLinkId 精确或 targetTimestamp 取最近更早版本，
+  // 写回当前状态（triggerType='rollback'），返回 {success, values?, error?}。
+  ipcMain.handle('characterState:restoreFromVersion', async (_event, chatId: string, opts: { versionLinkId?: string; targetTimestamp?: number }) => {
+    try {
+      const versionService = getStateVersionService();
+      const values = opts.versionLinkId
+        ? await versionService.restoreByVersionLinkId(chatId, opts.versionLinkId)
+        : (opts.targetTimestamp !== undefined ? await versionService.restoreAt(chatId, opts.targetTimestamp) : null);
+      if (!values) {
+        return { success: false, error: '未找到匹配的数值版本' };
+      }
+      const stateService = getCharacterStateService();
+      const current = await stateService.load(chatId, []);
+      await stateService.save({ ...current, values }, 'rollback');
+      return { success: true, values };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   // Character config save/load handlers

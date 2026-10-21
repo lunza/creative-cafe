@@ -3,6 +3,7 @@
  * Spec: optimize-chat-ai-intelligence / Task 3.3 / Task 6.2
  */
 import type { ForbiddenWordsConfig } from '@shared/types/forbiddenWords';
+import type { CharacterStateDef } from '@shared/characterState/types';
 
 export interface AIEngineCapabilities {
   supportsStopArray?: boolean;
@@ -427,6 +428,8 @@ export interface AppSetting {
     defaultTopK?: number;
     minSimilarityScore?: number;
     autoVectorizeKnowledge?: boolean;
+    /** Embedding 模型单次输入的最大 token 预算（超长文本向量化前截断，避免被模型 500 拒收） */
+    embeddingMaxInputTokens?: number;
   };
 
   // Stable Diffusion WebUI 设置（Spec: add-ai-expression-generation / Task 6）
@@ -470,6 +473,18 @@ export interface AppSetting {
   dialogueNaturalness?: DialogueNaturalnessConfig;
 
   /**
+   * 全局状态模板——适用于所有角色卡的共享自定义数值状态（信任度/恐惧度等）。
+   *
+   * 持久化策略：与 dialogueNaturalness 一致，随整体 setting 持久化到 settings.json。
+   * 合并语义：主进程 characterService.getCharacterState 读取时经
+   * resolveStateDefs(characterState, characterStateTemplate) 合并——角色卡未定义的
+   * 状态键用模板补齐，同键以角色卡定义为准。仅存自定义态（不含内置 affinity，
+   * 后者已由 resolveStateDefs 回退机制对全部角色卡全局生效）。
+   * 可选字段：缺失时行为与旧版完全一致（无全局模板）。
+   */
+  characterStateTemplate?: CharacterStateDef[];
+
+  /**
    * settings.json schema 版本号（Spec: settings-feature-optimization-report / H-12）。
    * 由主进程读取链路（settingMigrations.ts）自动补写/升级，渲染层只读。
    * 旧 settings.json 无此键，视为 v1。
@@ -511,6 +526,10 @@ export interface DialogueNaturalnessConfig {
   deAiEnabled?: boolean;
   /** 对话采样预设开关（按模型系列覆盖采样参数，对齐 llamacpp 兼容文档 5.1），默认 false */
   samplingPresetEnabled?: boolean;
+  /** 数值状态系统单轮单键 delta 钳制上限（可选 5/10/15/20），默认 10 */
+  stateMaxDelta?: number;
+  /** 数值状态可选衰减（Task 12.4）：每轮 AI 更新后各数值向角色卡默认值回归 step 点，默认关闭 */
+  stateDecay?: { enabled?: boolean; step?: number };
 }
 
 export type AIEngine = AIEngineSetting;

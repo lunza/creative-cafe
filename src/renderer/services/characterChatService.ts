@@ -26,6 +26,12 @@ import type {
   CharacterStyleLearningRequest,
   CharacterStyleResource,
 } from '../../shared/types/characterStyle.types';
+// Spec: optimize-dialogue-state-system-and-coordination / Task 9（数值状态系统 IPC 边界类型）
+import type {
+  CharacterStateDef,
+  RuntimeState,
+  StateUpdate,
+} from '../../shared/characterState/types';
 
 // ==================== IPC 结果类型（对话模式边界契约） ====================
 
@@ -336,12 +342,55 @@ export const chatVersion = {
 export const character = {
   getWorldBookRelations: (characterCardId: string): Promise<Array<Record<string, any>> | null> =>
     api().character.getWorldBookRelations(characterCardId),
+  /** 读取角色卡 character_state 字段（raw 通道，绕过 toSpecV3 白名单），无字段时返回空数组 */
+  getCharacterState: (filePath: string): Promise<CharacterStateDef[]> =>
+    api().character.getCharacterState(filePath),
+};
+
+/**
+ * characterState 命名空间：数值状态系统 per-chatId 运行时状态
+ * （Spec: optimize-dialogue-state-system-and-coordination / Task 9）
+ */
+export const characterState = {
+  load: (chatId: string, defs: CharacterStateDef[]): Promise<RuntimeState> =>
+    api().characterState.load(chatId, defs),
+  /** 持久化完整运行时状态（手动编辑 / 首轮初始化） */
+  save: (state: RuntimeState): Promise<RuntimeState> =>
+    api().characterState.save(state),
+  /** 清空运行时状态回退角色卡默认值（新对话 / 清空历史） */
+  reset: (chatId: string, defs: CharacterStateDef[]): Promise<RuntimeState> =>
+    api().characterState.reset(chatId, defs),
+  update: (
+    chatId: string,
+    defs: CharacterStateDef[],
+    deltas: StateUpdate[],
+    maxDelta?: number,
+    decay?: { enabled: boolean; step: number } | null
+  ): Promise<{ state: RuntimeState; logs: string[] }> =>
+    api().characterState.update(chatId, defs, deltas, maxDelta, decay),
+  /** 数值版本回退（add-state-version-rollback / Task 3）：按 versionLinkId 精确或 targetTimestamp 取最近更早版本并写回当前状态 */
+  restoreFromVersion: (
+    chatId: string,
+    opts: { versionLinkId?: string; targetTimestamp?: number }
+  ): Promise<{ success: boolean; values?: Record<string, number>; error?: string }> =>
+    api().characterState.restoreFromVersion(chatId, opts),
 };
 
 /** context 命名空间：知识库检索 */
 export const context = {
   retrieveWithKeywords: (...args: unknown[]): Promise<ContextRetrievalResult> =>
     api().context.retrieveWithKeywords(...args),
+};
+
+/**
+ * worldBook 命名空间：世界书条目读取
+ * （Spec: optimize-dialogue-state-system-and-coordination / Task 12.2 跨阶段世界书强制注入）
+ * ⚠️ 渲染层禁止直接 import 主进程 worldBookService（其模块顶层依赖 electron app，
+ * 会破坏渲染层单测环境），统一走本封装 → IPC worldBook:read（主进程 handler 内部调 readWorldBook，返回同构）。
+ */
+export const worldBook = {
+  read: (filePath: string): Promise<Record<string, any> | null> =>
+    api().worldBook.read(filePath),
 };
 
 /**

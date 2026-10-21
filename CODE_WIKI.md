@@ -1979,7 +1979,7 @@ case '编写':
 ### 向后兼容
 
 - `DialogueMessage._progressPanelId` 字段保留在接口定义中（向后兼容），但不再有代码设置该字段
-- `AgentQuestionModal` 组件文件本身未删除（可能在其他地方使用或未来复用）
+- `AgentQuestionModal` 组件文件本身未删除（可能在其他地方使用或未来复用）　→ **[2026-10-19]** 死代码审计确认全项目零引用（无任何 `.ts/.tsx` import），该组件 `.tsx`/`.css` 已于本次清除中**删除**（见本文档 §53）。
 - `worldBookAgent` IPC 通道相关代码未删除（主进程服务仍存在）
 
 ### 与既有文档的关系
@@ -3996,6 +3996,8 @@ npx tsx scripts/optimize-expression-prompts.ts
 - `scripts/optimize-expression-prompts.ts` — 新建脚本（约 1016 行）
 - 复用：`src/main/services/tagAutocompleteService.ts`（直接 import）
 - 输出：`scripts/expression-prompt-optimization-report.json` + `scripts/expression-prompt-map.generated.ts`
+
+> **[2026-10-19] 归档**：一次性脚本与生成物（`optimize-expression-prompts.ts`、`expression-prompt-map.generated.ts`、`expression-prompt-optimization-report.json`）已于死代码清理中移入 `scripts/archive/`（生成结果早已落地 `emotionPromptMaps.ts`，见 §53）。保留本节供日后重新生成时参考。
 
 ### 验证状态
 
@@ -6729,3 +6731,634 @@ SD 生成包含交互性质的图片（disembodied_hand + hand_on_breast → 画
 
 - `tsc --noEmit` 项目级检查，两个修改文件均零新增错误（项目级错误均为其他文件的预存错误）
 - VS Code 诊断 `GetDiagnostics` 对两个修改文件返回空数组
+
+---
+
+## §42 向量模型探查与参数自动匹配（2026-10-18）
+
+### 背景与问题
+
+用户在本地 `http://127.0.0.1:8081` 启动了新的向量化模型（EmbeddingGemma 2-440M，真实输出 **768 维**），而系统保存的 `vector.dimension` 仍是旧模型的 4096。原设计存在三个断点，导致「模型换了、维度必须手动改、改了还不生效」：
+
+1. **维度字段只支持固定枚举**：`VectorConfigPanel` 的「向量维度」是只有 1024/2560/4096 三档的 `Select`，768 等新模型维度根本无法录入。
+2. **探查结果不回写**：`测试嵌入连接`（`embedding:testConnection`）真实调用模型后已返回真实 `dimension`，但结果只展示在 Alert 里，从不写回表单的 `dimension` 字段。
+3. **⚠️ 重点标记：保存路径漏发维度变更事件**：设置页保存走 `setting:save` → `saveSetting()`，**不经过** `VectorConfigManager.saveVectorConfig`——而全仓只有后者会在 dimension 变化时 emit `VECTOR_DIMENSION_CHANGE_EVENT`（SubTask 3.11 事件链，`VectorStoreService` 监听后重建所有向量后端）。因此即使手动改对维度并保存，向量后端仍按旧维度运行，新维度向量写入必然失败。
+
+### 改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/EmbeddingService.ts` | ① 新增 `probeModel(params)` 方法：对指定 URL+模型发起一次最小 embedding 请求（input=`model-probe`），返回真实 `dimension`/`model`/耗时；不依赖已存配置、不做 `validateDimension` 校验（纯探查）。注册 IPC `embedding:probeModel`。② `listModels` 返回值扩展可选 `modelDimensions: Record<string, number>`：部分服务端（Xinference/TEI 等）在 `/v1/models` 条目中附带 `dimension`/`dim` 元数据，存在则直接提取（兼容 number/string，`Number()` 归一）。 |
+| `src/main/preload.ts` | `embedding.probeModel` 桥接（`ipcRenderer.invoke('embedding:probeModel', params)`）。 |
+| `src/renderer/types/electron.d.ts` | 补全 `embedding.listModels` 声明（原缺失导致 TS2339）+ 新增 `embedding.probeModel` 声明；`testConnection` 签名修正为 `(config?: any)` 并补 `model` 返回字段（原 `() =>` 与 `vectorStore.testConnection(config)` 调用不符，TS2554）。 |
+| `src/renderer/types/vectorConfig.ts` | `VectorDefaults.dimension` 由 `1024 \| 2560 \| 4096` 枚举放宽为 `number`（任意维数）。 |
+| `src/renderer/components/Vector/VectorConfigPanel.tsx` | ①「向量维度」改为 `AutoComplete`：支持手动输入任意维数 + 建议项（最近探查维度置顶标注「模型探查自动匹配」，其余保留 1024/2560/4096）；`getValueFromEvent` 将输入归一为 floor 正整数，保证以 number 落表。② 新增 `modelDimensions`/`probedDimension`/`dimensionProbing` 三态。③ `handleFetchModels`：拉取模型列表时若服务端附带维度元数据，当前 `remoteModel` 已知维度则**立即自动匹配** `dimension` 字段。④ 远程模型 `AutoComplete` 挂 `onSelect={handleRemoteModelSelect}`：优先用列表元数据维度（零请求），缺失则调 `embedding.probeModel` 真实探查，成功即自动改写 `dimension` 并提示「保存后生效」；探查期间模型字段下显示 loading Tag。⑤ `handleTestConnection` 成功分支：`result.dimension` 与表单当前值不一致时自动改写 `dimension` 并提示。 |
+| `src/main/ipc/handlers/settingHandlers.ts` | **⚠️ 重点标记**：`setting:save` 写盘成功后新增维度变更检测——对比 `oldSetting.vector.dimension` 与 `setting.vector.dimension`，不等则 `vectorConfigManager.emitDimensionChange(oldDim, newDim, 'setting-save')`，复用 SubTask 3.11 事件链（`VectorStoreService` 重建所有 backend + 清缓存；`tagRagService` 标记 stale）。 |
+
+### 自动匹配触发链路（三条，全部收敛到 `form.dimension`）
+
+```
+选中远程模型（onSelect）──┬─ 列表元数据有维度 ────────────► setFieldsValue({ dimension })
+                          └─ 无元数据 → embedding:probeModel ► 返回真实维度 ► setFieldsValue
+点击「获取模型列表」──────┴─ 当前模型元数据已知 ──────────► setFieldsValue（立即匹配）
+点击「测试嵌入连接」───────┴─ 测试即真实探查（testConnection 返回 dimension）► 不一致则 setFieldsValue
+```
+
+匹配后用户点「保存设置」→ `setting:save` 维度变更检测 emit 事件 → 向量后端重建 → 新模型全链路可用。
+
+### 验证
+
+- 端到端实测：对 `http://127.0.0.1:8081/v1/embeddings` 发 `model-probe` 请求，返回 `model=embeddinggemma-2-440m-text-bf16.gguf, dimension=768`，探查链路可用。
+- `tsc --noEmit` 基线对比（git stash 前后）：零新增错误；反而修复了两处预存错误（`listModels` 未声明、`testConnection(config)` 参数不符）。
+- 单测：`settingMigrations`（19）+ `settingMapper`（31）+ `EmbeddingCache`（18）共 68 项全通过。
+- dev server 重启后确认 `embedding:probeModel` 已进入新构建的 main 进程 chunk，Electron 正常运行。
+
+---
+
+## §43 【重点标记】tag-rag-service 维度不匹配刷屏 → 快速失败（2026-10-18）
+
+### 现象（用户报障日志）
+
+```
+[tag-rag-service] 索引 stale: dimension 变更 (1024 → 4096)
+[EmbeddingService] Model probed: model=...embeddinggemma-2-440m...gguf, dimension=768
+[tag-rag-service] 向量化参数: batchSize=500, concurrency=3, totalBatches=636, totalTags=317600
+[tag-rag-service] 维度不匹配      ← 刷屏（每条 tag 一条 warn，直到 317600 条跑完）
+[tag-rag-service] 维度不匹配
+...（×636 批 × 500 条）
+```
+
+### 根因（与 §42 直接相关）
+
+§42 的探查自动匹配只回写**渲染进程表单**，需用户手动「保存设置」才落盘。而本次向量化是 **CSV 变更自动触发**（`autoRevectorizeOnCsvChange`），跑在用户保存新维度**之前**：
+
+- 落盘配置 `vector.dimension` 仍是旧值 **4096**
+- 新模型（EmbeddingGemma 440M @ `127.0.0.1:8081`）真实输出 **768** 维
+- `tagRagService.vectorizeAll` 里 `currentDim = getCurrentDimension()` 取的是落盘配置 4096
+- 每条 768 维向量都命中 `vec.length !== currentDim(4096)` 分支 → 逐条 `logger.warn('维度不匹配')`，**636 批全部空跑、0 条有效写入**，却刷满屏告警
+
+本质：**系统性维度配置错误**（模型真实维度 ≠ 配置维度）被当成了「逐条数据问题」来处理。
+
+### 修复：首批检测真实维度即快速失败（fail-fast）
+
+同一模型输出的向量维度恒定，故只需看**首个向量**即可判定系统性失配。`src/main/services/tagRagService.ts` 的 `vectorizeAll` 内新增 `dimensionMismatchAbort` 闭包标志：
+
+| 位置 | 改动 |
+| --- | --- |
+| 批次处理前（`processBatch` 内，取到 `batchVectors` 后） | `batchVectors[0].length !== currentDim` 时：首个命中批次置位 `dimensionMismatchAbort = { actualDim }` 并打一次 error 日志（含「模型实际输出 X 维，配置为 Y 维」+ 修复指引）；**无论是否首个命中都直接 `return`**，不再进入逐条构造/告警分支（并发在途批次同样立即退出，避免残余刷屏）。 |
+| worker 取批循环 | 循环条件追加 `dimensionMismatchAbort` 检查，见标志即停，不再领取后续批次。 |
+| `Promise.all(workers)` 收尾 | 若 `dimensionMismatchAbort` 置位：置 `status='error'`、`tagRagProgressEmitter.emitError(明确指引)`、**不落盘新 meta**（保留旧索引 meta，用户修正维度重跑时按新 dimension 重建），返回 `{ success:false, error: 指引文案 }`，不再走「向量化完成但 0 条成功」的泛化报错。 |
+
+修复指引文案：`维度不匹配：模型实际输出 768 维，配置为 4096 维。请前往设置页 → 向量与 RAG → 点击「测试嵌入连接」（系统会模型探查自动匹配维度），保存后重新向量化`——直接串联 §42 的自动匹配能力。
+
+### 效果对比
+
+| | 修复前 | 修复后 |
+| --- | --- | --- |
+| 处理批次数 | 636 批全跑 | 首批（≤ concurrency=3 个在途批）即中止 |
+| 告警日志 | 逐条 warn × 317600 | 单次 error + 1 条 emitError 指引 |
+| 收尾状态 | `ready`（vectorized=0 误判）/ 泛化报错 | `error` + 明确可执行指引 |
+| 旧索引 meta | 被 0 条成功的新 meta 覆盖 | 保留，修正维度重跑即重建 |
+
+### 验证
+
+- `tsc --noEmit`：`tagRagService` 相关文件零错误（项目级 exit 2 为其他文件预存错误，过滤后本文件无命中）。
+- 单测 `tagRagService.test.ts` 58 项全通过（无回归）。该文件既有约定不直接测 `vectorizeAll`（重依赖 CSV/去重/批处理/并发，需 Electron 集成测试），fail-fast 为自包含逻辑，靠类型安全 + 无回归 + 实机复跑验证。
+- dev server 重启后实机日志确认新 main 进程已加载；当前配置维度 4096 与模型真实 768 维的失配态下，重跑向量化将首批快速失败并给出指引，不再刷屏。
+
+---
+
+## §44 RAG 向量化暂停/继续 + 断点无损续跑 + 完成系统通知（2026-10-18）
+
+### 背景与问题
+
+31.7 万标签的 RAG 向量化是小时级长任务，用户反馈「太长了一次处理不完」，需要：① 暂停/继续；② 后台静默 + 完成提示。排查中发现一个**隐藏数据丢失风险**：`generateBatchEmbeddings` 远程批量路径**不走 SQLite embedding 缓存**（只有单条查询路径走），任务一旦中断（取消/应用重启/崩溃），重跑会从头重新推理全部标签——已写入磁盘的向量虽保留，但推理时间全废。
+
+### 改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/shared/types/tagRag.types.ts` | ① `TagRagProgressPhase` 新增 `'paused'` 阶段。② `TagRagState` 新增 `paused?: boolean`。③ 新增 `TagRagPauseResumeResult { success, message? }`。 |
+| `src/main/services/SqliteVecBackend.ts` | 新增 `listIdsByPrefix(prefix)`：按前缀全量列出 `item_metadata` 中的 id（LIKE 转义防注入；31.7 万 id 约 10MB 内存，一次性取出可接受）。断点续跑的基础设施。 |
+| `src/main/services/tagRagService.ts` | ① **暂停/继续**：模块级 `pauseRequested`/`isPaused` 双标志。`pauseVectorization()` 置位（当前批次跑完后生效，不中断单批请求）；worker 领取下一批前检测到暂停 → 首个 worker 置位 `isPaused` 并广播一次 `paused` 进度事件（幂等），所有 worker 进入 500ms 轮询等待；`resumeVectorization()` 清标志，worker 立即唤醒恢复。取消（cancelRequested）可打断挂起。② **断点无损续跑**：`vectorizeAll` 非 force 模式下，启动时读取目标 backend 已有 `tag:` 前缀 id 集合（`existingTagIds`），`current`/`vectorizedCount` 从已有数量起步（进度条不从头开始）；`processBatch` 先过滤已存在标签——整批已存在直接计入完成数返回，部分存在仅向量化缺失项。force=true 跳过该逻辑（全量重建）。读取失败降级为全量跑（`addBatch` 本身是 upsert，意外重复写入也是幂等覆盖）。③ **完成系统通知**：最终化 ready/0 条成功 error/维度失配中止三个出口都发 Electron `Notification`（try/catch 包裹，通知失败不阻断）。④ 各收尾路径统一清 `paused: false`。 |
+| `src/main/ipc/handlers/tagRagHandlers.ts` | 新增 `tagRag:pauseVectorization` / `tagRag:resumeVectorization` 两个 invoke 通道。 |
+| `src/main/preload.ts` | `tagRag.pauseVectorization` / `tagRag.resumeVectorization` 桥接。 |
+| `src/renderer/types/electron.d.ts` | 两个新通道声明；`getStatus` 返回值补 `paused?: boolean`；`onProgress` phase 联合补 `'paused'`。 |
+| `src/renderer/components/Settings/TagRagSettings.tsx` | ① 向量化中按钮组：未暂停显示「暂停向量化」，已暂停显示「继续向量化」（primary），「取消向量化」始终可用。② 暂停态判定：`progress.phase === 'paused'` 或 `status.paused`（面板重载兜底）。③ 进度条暂停时 `status="normal"`（停止动画）+「已暂停」Tag，隐藏 ETA。④ 状态卡片与操作说明补充暂停/断点续跑/完成通知文案。 |
+
+### 无损续跑语义
+
+```
+中断（取消/重启/崩溃）→ 已写入向量保留在 database/vectors/tag_library/<csvHash>/<dim>/vectors.db
+再次「开始向量化」（force=false）
+  → listIdsByPrefix('tag:') 取出已有 id 集合
+  → 进度条从已有数量起步
+  → 每批过滤已存在标签，整批已存在则零 API 调用直接跳过
+  → 仅对缺失标签发起 embedding
+```
+
+覆盖场景：用户暂停后关应用、任务跑一半崩溃、CSV 未变但中途断电重启——均已写入部分不重复推理。`force=true`（强制重新向量化）显式放弃续跑，全量重建。
+
+### 验证
+
+- `tsc --noEmit` 基线对比（git stash 前后）：零新增错误（SqliteVecBackend 的 `app` unused import 与 TagRagSettings 4 处 `Divider orientation` 错误均为预存，行号仅被推移）。
+- 单测：`tagRagService.test.ts`（58）+ `SqliteVecBackend.test.ts`（37）共 95 项全通过。
+- dev server 重启后实机确认：`tagRag:pauseVectorization` 已进新构建 chunk，handlers 注册成功，配置维度 768 正常加载。
+- ⚠️ 重点标记：开发期改 main 进程代码会触发 vite-plugin-electron 自动重启应用，正在跑的向量化任务会被中断——正因如此才必须先落地断点无损续跑，重启后再「开始向量化」即自动跳过已完成部分，中断成本≈0。
+
+### 【重点标记·bug修复 2026-10-19】断点续跑进度重复计数（484500/317600）
+
+**现象**：进度条显示 `current / total = 484500 / 317600`，current 超过 total。
+
+**根因**：`vectorizedCount` 起始值 = `resumedCount`（已有向量数，如 166900）。`processBatch` 的「整批已存在」分支又执行 `vectorizedCount += batchTags.length`，把已计入 resumedCount 的标签**重复累加**。数学：`166900(resumed) + 166900(整批跳过重复加) + 150700(新增) = 484500`。
+
+**修复**：整批已存在分支不再累加 `vectorizedCount`（这些标签已含在 resumedCount 起始值中），直接 `return`。正确语义：`进度 = resumedCount + 本轮新增`，最终恰等于 `total`。部分存在（mixed）分支本就只累加 `batchSuccess`（新增项），无重复计数。`emitProgress` 的 percentage 已 `Math.min(100,…)` 钳位，进度条不超 100%，仅显示数字受影响。
+
+**验证**：`tsc` 本文件零错误；`tagRagService.test.ts` 58 项全通过；dev server 重启后实机加载新 chunk。
+
+---
+
+## §45 统一向量化缓存管线 embedWithCache（2026-10-18）
+
+### 背景与问题
+
+全应用 8 条向量化路径（聊天/知识库/世界书/世界书审计/上下文检索/角色检索/标签 RAG/文档分块）均经 `EmbeddingService` 统一入口（无绕过直连 API 者），但入口内部两条路径缓存语义不一致：
+
+| 路径 | 入口 | 缓存 |
+| --- | --- | --- |
+| 单条（聊天/知识库/世界书/检索等 6 条路径） | `generateEmbedding` | ✅ EmbeddingCache（内存 LRU + SQLite） |
+| **批量（标签 RAG 31.7 万标签 + 文档分块）** | `generateBatchEmbeddings` | ❌ **完全绕过缓存** |
+
+后果：CSV 小改 → 全量重推 31 万标签；force 重跑无缓存；同文本跨库重复推理。
+
+### 改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/EmbeddingService.ts` | ① 新增私有 `embedWithCache(texts, validateFresh)`：唯一真实推理编排。逐条查缓存（命中先过 `validateDimension`，维度不符视为陈旧缓存删除并降级为未命中——自愈）→ 未命中文本走真实推理（remote 一次批量 API / local 逐条 ONNX）→ 成功结果双写缓存 → 按输入位置 1:1 组装紧凑化返回（重复文本按位置映射不错位）。② `generateEmbedding` 委托 `embedWithCache([text], true)`（保留原维度校验/错误文案）。③ `generateBatchEmbeddings` 委托 `embedWithCache(validTexts, false)`（保留原批量不校验语义——错误维度向量交由 tagRag fail-fast 检测）。④ 删除无引用的 `generateLocalEmbeddingFacade`。⑤ **⚠️ 重点标记·bug修复**：启动时序竞态——agentHandlers 先置 `initAttempted`，EmbeddingService 的持久化 attach 落在初始化进行中窗口拿到 null 且永不重试 → 缓存退化仅内存、跨重启命中失效。修复：`persistenceAttached` 标志 + `ensureConfigLoaded` 延迟重试（幂等零成本）。⑥ 缓存命中汇总日志：每次调用一条 `embedWithCache: 共 X 条, 缓存命中 Y 条, 新推理 Z 条`，不刷屏。 |
+| `src/main/types/vectorConfig.ts` | `BatchEmbeddingResult` 新增可选 `cacheHits?: number`。 |
+| `src/main/services/__tests__/EmbeddingService.test.ts` | 新增 11 项单测：全命中 0 fetch / 部分命中请求体只含未命中 + 顺序一致 / 重复文本位置映射 / 写回 cache_key=SHA-256(text\|model) / 持久化回填 0 fetch / 单条维度不符判失败 / 陈旧缓存自愈 / 批量保留不校验 / 空结果 success:true+空数组 / API 失败文案 / 空文本。 |
+
+### 关键设计决策
+
+- **批量路径不校验新鲜结果维度**（validateFresh=false）：tagRag 的 fail-fast（§43）依赖拿到真实错误维度向量来报告「模型实际输出 N 维」并给出修复指引；若服务层先过滤，fail-fast 退化为「整批失败」刷屏。
+- **缓存命中仍过维度校验**：陈旧缓存（模型升级后维度变更）删除并重推，自愈而非永久遮蔽。
+- **缓存内容是归一化向量**：命中路径原样返回（与单条路径缓存行为一致）。
+
+### 验证
+
+- 实机验证（真实模型 @127.0.0.1:8081）：批量二次调用 0 网络请求，日志 `缓存命中 2 条, 新推理 0 条`。
+- 回归 130 项 + 新增 11 项全通过；tsc 基线对比零新增错误。
+
+---
+
+## §47 【重点标记·bug修复】世界书长条目被模型 500 拒收 → 统一入口超长截断（2026-10-19）
+
+### 现象（用户报障）
+
+世界书 60 余条向量化后只剩 28 条。日志定位：
+
+```
+[WorldBookService] vectorizeWorldBook: completed - entriesVectorized=28, entriesFailed=36
+...vectorization failed: API 请求失败 (500): {"error":{"message":"input (551 tokens) is too large to process. increase the physical batch size (current batch size: 512)"}}
+```
+
+### 根因
+
+- 世界书条目向量化文本 = `key + keysecondary + secondary_keys + comment + content` 全段拼接（worldBookService.vectorizeWorldBook）。
+- 用户的 EmbeddingGemma-440M 模型**输入上限 512 token**，超长条目被服务端 500 拒收 → 36 条失败，仅 28 条成功。
+- 本质：**embedding 模型输入上限是模型属性**，但 `EmbeddingService.generateEmbedding`（统一入口）此前对输入长度零防护，任何超长文本都会透传给模型被拒。
+
+### 修复：统一入口按 token 预算截断
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/EmbeddingService.ts` | ① 新增 `truncateToTokenBudget(text, maxTokens)`：无 tokenizer 启发式估算（ASCII≈0.25 token/字符、CJK/其它≈1 token/字符，CJK 按 1:1 是保守下界不低估），超预算在边界截断，`maxTokens<=0` 不截断。② `generateEmbedding` 在缓存查询**前**按 `vectorConfig.embeddingMaxInputTokens ?? 480` 截断，缓存键用截断后文本（同输入同向量，语义正确）。世界书/知识库检索/聊天向量化全部受益。 |
+| `src/main/types/vectorConfig.ts` | 新增 `embeddingMaxInputTokens?: number`（模型输入 token 预算）。 |
+| `src/shared/settingDefaults.ts` | `buildDefaultSetting` + `DEFAULT_VECTOR_CONFIGS.remote/local` 均加默认 480。 |
+| `VectorConfigManager` / `ConfigCleanupService` / `storageService` | 字段白名单加 `embeddingMaxInputTokens`（保证持久化）。 |
+| `src/renderer/.../VectorConfigPanel.tsx` + `renderer/types/{vectorConfig,setting}.ts` | 通用配置组新增「模型输入上限（tokens）」InputNumber 字段（64–32768），tooltip 说明按模型设置（EmbeddingGemma=512→建议 480、bge-m3=8192→8000、Qwen3=32768→32000）。 |
+
+### 关键设计决策
+
+- **截断只影响 embedding 文本，不影响注入内容**：完整 `content` 仍存于向量元数据 `entryContent`，命中检索后注入 prompt 的是完整内容；截断仅让用于计算相似度的 embedding 文本适配模型上限。
+- **放在统一入口而非 worldBookService**：所有单条向量化路径（世界书/知识库/检索/聊天）一次性获得防护，符合「统一入口」原则（§45）。批量路径（tagRag 标签名）天然短，无需截断。
+- **可配置而非写死**：不同模型上限差异大（512 vs 8192 vs 32768），写死 480 会无谓截断大上下文模型；做成配置项，默认 480 适配 512 上限模型，用户按模型上调。
+
+### 验证
+
+- 新增 3 项单测（截断生效/预算内不截断/截断文本作缓存键）+ 既有 11 项全通过（共 14 项）。
+- `EmbeddingCache` 18 项、配置相关测试全通过无回归。
+- `tsc` 我改动的文件零新增错误（VectorConfigPanel 848 行 `loading` 与 rendererEmbeddingService 报错均为预存，行号被推移）。
+- dev server 重启后实机加载新 chunk。
+
+**用户操作**：重新对世界书执行「向量化」，63 条将全部成功（超长条目按 480 token 截断 embedding，完整内容保留）。如换用大上下文模型，可在 设置→向量与 RAG→通用配置 调高「模型输入上限」。
+
+---
+
+## §48 【重点标记·bug修复】标签 RAG 搜索"无匹配"误导 → 未启用/无匹配/分数分布可诊断（2026-10-19）
+
+### 现象（用户报障）
+
+世界书向量化后，在设置页用世界书 key 测试标签 RAG 检索，报「所有标签的相似度均低于阈值（minScore），或索引为空」。
+
+### 根因（配置 + 代码 UX 缺陷叠加）
+
+- **直接根因（配置）**：`settings.tagRag.enabled = false`——标签 RAG 根本没启用。索引其实是好的（31.7 万向量、768 维、模型正确、status=ready），但 `searchRelevantTags` 在 `if (!config.enabled) return []` 处**静默短路**返回空数组。
+- **代码 UX 缺陷**：① `searchRelevantTags` 对 enabled=false / 原始结果空 / 分数低三种情况**一律返回 [] 且无日志**，无法定位；② UI 把"未启用"和"检索了但无匹配"混为一谈，统一显示误导性的"相似度低于阈值或索引为空"——用户索引明明是好的，却被提示"索引为空"。
+
+### 修复
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/tagRagService.ts` | ① `enabled=false` 短路时打 `logger.warn('检索跳过：tagRag.enabled=false...')`。② 向量库检索后新增诊断日志：原始结果为空时 warn（含 query/topK/queryDim/indexDim/indexStatus），有结果时 info（含 top3 分数 + maxScore）。一次性区分「索引/路由返回空」vs「有结果但分数低于阈值」。 |
+| `src/renderer/components/Settings/TagRagSettings.tsx` | ① 新增 `searchSkippedDisabled` 状态。② `handleSearch` 先读 `form.getFieldValue('enabled')`，未启用则拦截：置 `searchSkippedDisabled`、`message.warning('标签 RAG 未启用，请先勾选...')`、提前返回。③ alert 区新增「标签 RAG 未启用」warning（说明并非索引空/相似度低），原「无匹配结果」info 仅在已启用且真无匹配时显示。 |
+
+### 验证
+
+- `tsc` 改动文件零新增错误（TagRagSettings 4 处 `Divider orientation` 报错为预存，行号被推移）。
+- dev server 重启后实机加载新 chunk。
+
+**用户操作**：设置页 → 标签 RAG → 勾选「启用 RAG 标签库注入」→ 重新测试检索。若启用后仍无匹配，日志会给出 top3 分数与 maxScore，可据此判断是查询词与标签语义不符还是需降低 minScore。
+
+---
+
+## §49 【重点标记·bug修复】标签 RAG 搜索 sourceId 错位 → 永远查到空库（2026-10-19）
+
+### 现象（用户报障）
+
+启用标签 RAG 后，检索测试输入「白色毛发的犬耳少女」仍返回 0 条，提示「相似度均低于 minScore 阈值」。
+
+### 根因（§48 诊断日志定位的真凶）
+
+§48 加的诊断日志显示：**向量库 `search()` 本身就返回 0 条原始结果**（非 minScore 过滤）：
+
+```
+[EmbeddingService] Embedding done, magnitude: 1.000000, dim: 768
+[tag-rag-service] 检索原始结果为空：query="白色毛发的犬耳少女", topK=40, queryDim=768, indexDim=768, indexStatus=ready
+```
+
+排查 DB 文件布局发现 sourceId 错位：
+
+| 路径 | 大小 | 说明 |
+| --- | --- | --- |
+| `vectors/tag_library/242be99188bab00b/768/vectors.db` | **1030.9 MB** | 向量化写入的数据（sourceId=csvHash） |
+| `vectors/tag_library/tag_library/768/vectors.db` | **0 MB** | 搜索实际查的库（sourceId=sourceType，空） |
+
+- **写**：`tagRagService` 向量化用 `sourceId = currentCsvHash`（CSV 内容 sha256 前 16 位），数据落在 `tag_library/<csvHash>/`。
+- **读**：`searchRelevantTags` 走 `vectorStoreService.search({sourceType: TAG_LIBRARY})` → `SourceTypeSearchStrategy.search` 硬编码 `searchSource(sourceType, sourceType, ...)`，即 `sourceId = sourceType = "tag_library"`，落到空库 `tag_library/tag_library/`。
+
+结果：31 万向量在 `<csvHash>` 库里，搜索却查 `tag_library` 空库，永远 0 条。**标签 RAG 自上线起检索链路就是断的**（注入 prompt 的 `buildRagReferenceSection` 同走 searchRelevantTags，也一并是空的）。
+
+### 修复（tagRagService.searchRelevantTags）
+
+弃用 `vectorStoreService.search({sourceType})`，改为用向量化时**同样的 sourceId=csvHash** 直接定位 backend 再搜：
+
+```ts
+const csvHash = currentState.meta?.csvHash;
+const backend = vectorStoreService.getVecstoreStoreForSource(VectorSourceType.TAG_LIBRARY, csvHash);
+if (!backend.initialized) await backend.initialize({ source: VectorSourceType.TAG_LIBRARY, sourceId: csvHash });
+const searchResults = await backend.search(embResult.vector, topK);
+```
+
+与向量化写路径（`getVecstoreStoreForSource(TAG_LIBRARY, currentCsvHash)`）完全对齐。`buildRagReferenceSection` / `buildRagReferenceWithDebug` 复用 searchRelevantTags，一处修复覆盖所有检索入口。
+
+### 教训
+
+- 向量库按 `source:<sourceId>` 分库，**写与读的 sourceId 必须同源**。用"内容哈希"做 sourceId 时，读路径绝不能回退成"用 sourceType 当 sourceId"的默认假设。
+- `SourceTypeSearchStrategy` 的 `sourceId=sourceType` 假设对 worldbook（sourceId=世界书名/路径）成立，对 tag RAG（sourceId=csvHash）不成立——通用路由策略的隐式假设要在每个数据源接入时显式核对。
+- 排查"搜不到"先分清**原始结果为空**（路由/分库/维度问题）还是**有结果但分数低**（阈值/语义问题）——§48 的诊断日志正是为此。
+
+### 验证
+
+- `tsc` tagRagService.ts 零错误。
+- dev server 重启后实机加载新 chunk。
+- 用户重新测试「白色毛发的犬耳少女」，日志将显示 top3 分数与 maxScore（不再"原始结果为空"），应返回 white_fur / dog_girl / animal_ears 等标签。
+
+### 同类问题修复：角色聊天记录向量化（ChatVectorizationService，2026-10-19）
+
+排查中发现同款 sourceId 错位（写读不同源）：
+
+- **写**：`vectorizeChat` 用 `sourceId=characterId` 把向量存进 `character_chat:<characterId>` 独立库（`VectorRepository.resolveBackendByMetadata` 按 source+sourceId 路由）。
+- **读**：`searchChatMessages` / `retrieveChatHistory` 原走 `vectorStoreService.search({filter: {source, characterId}})` → 默认策略查 **default 库**，而 default 库无聊天向量 → 永远搜不到。
+
+修复：新增私有 `getChatBackend(characterId)`（`getVecstoreStoreForSource(CHARACTER_CHAT, characterId)` + 按需 initialize），两处搜索改用它直接查正确的库，写读对齐。该功能此前无实际数据（DB 无 character_chat 库文件），属潜伏 bug，修复后才真正可用。
+
+> 审计结论：素材管理的 tag 解析（characterTraitAIService 的 RAG 参考注入 + L4 KNN 标签审计）均汇聚到 §49 已修的 `searchRelevantTags`，无独立 sourceId 错位，随 tag RAG 修复一并生效。
+
+---
+
+## §46 数值版本持久化回退 + 标签效果统一抽象 + 记忆表格 SQLite 化（Spec: add-state-version-rollback-and-tag-effect-abstraction，2026-10-19）
+
+### 背景与问题
+
+- **⚠️ 重点标记·回退脱节缺陷**：用户点击「卷回到输入框」/「重新生成」按钮时，消息列表与表格快照会回退，但**角色数值状态（characterState）不回退**——数值服务只存当前值，无历史版本，回退后数值仍是"未来"的值。用户明确要求用 SQLite 记录每次数值变动，且可能一次性回退大量聊天记录，需**逐项卷回**。
+- **⚠️ 重点标记·跨标签污染缺陷**（本规格开发前已修，此处存档）：AI 回复中表情/状态解析器尾部括号清理 `replace(/[<>_]{2,}\s*$/, '')` 会吃掉相邻标签的闭合 `>>>`（ceroba 对话中 "UPDATE" 碎片污染表情标签）。守卫：清理前检查是否含 `/<<<[A-Z_][A-Z_]*>/` 结构，有则不剥离。该守卫内建于原解析器，迁移时随原解析器一起搬入 effect 得以保留。
+- **⚠️ 重点标记·整文件重写易损缺陷**：记忆表格此前以整文件 JSON（`{chatlog}/{safeChatId}.json`）读写，行级操作 = 读整文件 → 改内存 → 写整文件，中途崩溃/断电会损坏整个表格文件；且多处调用点各自直接 readFileSync/writeFileSync，存储路径发散。
+- **标签处理散落**：AI 回复中的 `<<<STATE>>>` / 表情标签 / `<<<OPTIONS>>>` 三套「解析→剥离→落库/store」逻辑手写在 onComplete 里约 140 行，未来还会扩展（数据、表情、状态、表格……），需统一抽象为公共方法。
+
+### 轨道 A：数值版本持久化 + 回退联动（Task 1-4）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/StateVersionService.ts`（新增） | SQLite 版本库（`state_versions` 表，WAL）。`recordVersion`：每轮状态变动记录一条**不可变全快照行**（chatId + 时间戳 + 全量数值 JSON）；`getSnapshotBefore`：按目标消息时间戳取最近更早快照。better-sqlite3 打开失败时降级为内存 no-op（不阻断对话）。 |
+| `src/main/services/characterStateService.ts` | 变动点旁路调用 `recordVersion`：update/decay/reset 后记录新版本，不改变原有返回语义。 |
+| `messageVersionService.ts`（渲染层） | `restoreStateSnapshot` 纯函数：输入目标消息 + 版本列表，输出应回退到的数值快照（可单测，无 Electron 依赖）。 |
+| `CharacterDialogueChat.hooks.ts` | 「卷回到输入框」与「重新生成」两条回退路径在截断消息后调用 `restoreStateSnapshot`，将数值服务状态写回目标快照。**逐项卷回**：版本库按时间戳定位，跨大量消息回退也只需一次查询取最近快照（全快照语义，天然支持任意距离回退）。 |
+| IPC | 主进程暴露快照查询通道 + preload 桥接 + 渲染层 service。 |
+
+### 轨道 B：标签效果统一抽象（Task 5-6）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/renderer/components/Character/CharacterDialogueChat/tagEffects.ts`（新增） | `TagEffect<T> { id; parse(content) → {payload, cleanedContent, matched}; apply(payload, ctx); strippedFlagKey? }` 接口 + `runTagEffects` 编排器：按注册顺序执行，**前一 effect 的 cleanedContent 作为后一输入**（逐层剥离），汇总剥离标志（strippedFlags），单 effect 异常不阻断后续。内置三个 effect：`optionsEffect`（`<<<OPTIONS>>>`，门控 assist_mode）、`expressionEffect`（表情标签，无条件）、`stateEffect`（`<<<STATE>>>`，门控 dialogue + stateDefs 非空）。 |
+| `CharacterDialogueChat.hooks.ts` | onComplete 中三处手写解析块（约 140 行）收敛为单次 `runTagEffects` 调用。消费点零改动：内容保护检查（`!optionsStripped && !emotionStripped && !stateTagStripped`）、消息更新（suggestedOptions/emotion）、世界书触发（onStateApplied → triggeredWorldBookPaths）、诊断日志全部保留。 |
+
+**扩展方式**：新增一种 AI 标签（如数据/表格调整）只需实现一个 `TagEffect` 并加入 `tagEffectsList`，无需触碰 onComplete 主流程。
+
+### 轨道 C：记忆表格 SQLite 化（Task 7）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/memory/MemoryTableStore.ts`（新增） | SQLite 行级表格存储（`table_sheets` + `table_rows` 两表，行以 row_seq 定位，整行 JSON）。**同步 API**（better-sqlite3 require 同步，匹配既有全同步调用链）：`load`（DB 优先，旧 JSON 一次性迁移；无 DB 降级读 JSON）、`save`（整表事务替换）、`replaceSheet`（单 sheet 事务替换）、`appendRows`、`upsertRow`、`deleteRow`、`clear`（DB + 旧 JSON）。DB key 用 `getSafeChatId`。 |
+| 读写路径全量改道（7 个文件） | `tableFileRepository`（读/单 sheet 写/AI 结果追加/存在性判定）、`tableTemplateService`（行级读写枢纽 readJsonFile/saveJsonFile 改道）、`associationRepository`（clear）、`aiPromptBuilder`（提示词读路径）、`tableOperationExecutor`（executeTableEditCommands 存在性判定 + executeTableOperations 读/写）、`memoryTableHandlers`（快照恢复写回）、`organizeOrchestrator`（缓存读/刷新/备份读/错误回滚/两种 prepareTableFile）。`characterChatHandlers` 联动版本快照读同步改道。原 `rollbackTableData` 函数删除（回滚内联进编排器错误分支经 store.save 写回）。 |
+| 测试 | `MemoryTableStore.test.ts` 6 项（整表往返/JSON 一次性迁移不重复导入/行级 upsert+delete 原子性/按 (chat_id,sheet) 检索/事务回滚崩溃安全/clear）；`TableRestore.test.ts` 更新为断言 store.save 写回。 |
+
+### ⚠️ 重点标记：better-sqlite3 ABI 陷阱（测试范式）
+
+better-sqlite3 原生模块按 Electron ABI（NODE_MODULE_VERSION 130）编译，纯 node vitest（ABI 137）加载即 `was compiled against a different Node.js version` 失败。因此 `StateVersionService`/`MemoryTableStore` 的测试均用**构造器注入内存 fake DB 工厂**（Map 模拟表 + 事务快照回滚 + POISON 值触发崩溃），不直连真实 native 模块。fake DB 需特判 `INSERT OR IGNORE ... VALUES(?,?,NULL,?)`（headers 为字面量 NULL 时只有 3 个绑定参数）。
+
+### 验证
+
+- 规格相关测试子集 40 文件 **697/697 全绿**（memory 服务 / Character 对话 / shared/characterState / TableRestore / StateVersionService / tagEffects / restoreStateSnapshot）。
+- 全量套件 1872 通过；3 个失败文件（`PromptBuilder.chapterBoundary` / `skills` / `agentModeService`）均为**本规格之外的工作流预存失败**（writing PromptBuilder 章节概要文案、内置 SKILL.md frontmatter、agent memoryStore mock 缺 `isMemoryStoreInitialized` 导出），与本规格改动文件零交集。
+- 所有改动文件 IDE 诊断零错误；dev server 重启后主进程正常初始化存活。
+
+## §50 ai-handler 请求日志收敛（Spec: fix-ai-handler-request-logging，2026-10-19）
+
+### 背景与问题
+
+- **设计初衷**：`ai-handler`（`src/main/ipc/handlers/aiHandlers.ts`，IPC 通道 `ai:request` 通用转发器）应记录**每一次通过该组件请求 AI 引擎的完整输入与完整输出**，便于排查参数、管线问题。
+- **⚠️ 重点标记·偏离初衷缺陷**：原实现每次流式请求都把**原始 SSE 分片**（`data: {...}` 累积文本，最多 50KB）以 INFO 级 `logger.info` 落盘，而真正有意义的 AI 回复反而被 `truncateForLog` **截断到 20KB**。结果是日志塞满传输层噪音、快速打满 10MB 轮转（`logger.ts` 每模块 10MB×5 文件），完整入参/出参被稀释甚至"看似不记录"。同时入参处还有 `请求头`（debug）、`请求体摘要`（debug）等冗余条目，以及 `开始读取流式响应数据...`、`正在发送流式请求`、`收到响应，状态码`、`流式数据读取完成` 等噪音/重复统计日志。
+
+### 修复方案（收敛为「入参 / 出参 / 统计」三类）
+
+每次 `ai:request` 请求，日志收敛为 **1 条完整入参 + 1 条完整出参 + 1 条精简统计**，全部带 `requestId` 关联（`req-xxxxxxxxxxxx`），直观且高性能（每请求仅 3 次有意义的磁盘写入，无 50KB 原始流 dump）。
+
+| 日志 | 格式 | 说明 |
+| --- | --- | --- |
+| **入参**（INFO） | `[req-xxx] ▶ 入参 \| POST <url> \| model=<m> \| streaming=<b> \| timeout=<t>` + details=完整美化 JSON 请求体 | 原「收到AI请求+请求头+请求体摘要+请求体」4 条合并为 1 条；不截断；`api_key` 脱敏为 `[REDACTED]`；保留思考模式 max_tokens 预算守卫 warn |
+| **出参**（INFO） | `[req-xxx] ◀ 出参 \| AI完整回复（N 字符）` + details=完整回复内容 | 流式=所有 `delta.content` 累加后的完整文本（SSE 正常/合并/恢复三分支均不截断）；非流式=美化 JSON 的完整 `data`；**取消 20KB 截断**；移除无意义的 `parsedData`（最后一个 SSE 分片行，实为单个增量片段） |
+| **统计**（INFO） | `[req-xxx] 统计 \| status=<s> \| ttfb=<ms> \| stream_read=<ms> \| total=<ms> \| chunks=<n> \| bytes=<n> \| backpressure_pauses=<n>` | 原「收到响应，状态码」「流式数据读取完成」「流式响应完成」3 条统计合并为 1 条精简统计；非流式分支为 `status/total/bytes` |
+
+- **原始流数据仅解析失败时保留**：成功路径 MUST NOT 落盘原始 SSE 数据；仅 `解析响应数据失败` 的 `logger.error` 路径保留 `accumulatedData`（截断 50KB + `rawDataLength` 总长度）用于诊断。`MAX_RAW_LOG_SIZE` 常量仅服务于该错误路径。
+
+### 改动文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/ipc/handlers/aiHandlers.ts` | ① 入参日志 4→1（删 `sanitizedHeaders`/`请求头`/`请求体摘要`，合并为 `▶ 入参` + 完整美化 JSON）；② 删除 `开始读取流式响应数据...`、`正在发送流式请求`、`正在发送请求`、`收到响应，状态码`、`流式数据读取完成`；③ 流式成功路径删 `流式响应原始数据`（50KB SSE dump）+ `truncateForLog`/`MAX_CONTENT_LOG_SIZE`/`rawDataToLog`；④ 出参三分支（SSE 正常/合并/恢复）+ 非流式出参取消截断、移除 `parsedData`；⑤ 统计合并为 1 条精简统计（含 ttfb/stream_read/total/chunks/bytes/backpressure_pauses）。**功能逻辑（背压、超时、取消、SSE 解析、恢复、requestId 串扰修复）零改动**。 |
+
+### 验证
+
+- `tsc --noEmit` 本次文件零新增错误（其余为基线预存错误，均在 renderer 组件，与本改动无交集）。
+- 解析失败错误路径仍保留原始数据（截断 50KB）+ 总长度；超长回复（>20KB）完整落盘、无 `[截断，总长度: ...]` 标记。
+- 每请求日志条目从「4 入参 + 4~6 过程/统计 + 1 出参（截断）+ 1 原始 SSE（50KB）」收敛为「1 入参 + 1 出参（完整）+ 1 统计」，磁盘 I/O 显著降低。
+
+### §50 补充：AIService 路径补全日志（同日延伸，修复主对话零日志）
+
+- **⚠️ 重点标记·根本原因**：主对话走 **agent 模式**（`agent:run` → AgentLifecycle → `AIService.streamChatAPI`，主进程**直接 fetch**），**完全绕过 ai-handler（`ai:request`）**；而 `src/main/services/AIService.ts` 此前**零日志**（连 logger 都没导入）。导致对话及所有走 AIService 的主进程 AI 请求（世界书规划/撰写/审计、剧情检查、对话质检、风格学习、提示词模板）完整入参/出参从未落盘——这正是「对话日志没持久化到本地」的根因。
+- **两套 AI 交互路径**（非重复造轮子，角色不同）：
+  - **ai-handler（`ai:request`）= 哑代理**：渲染进程构建完整请求，主进程只转发 fetch。用于角色对话**旧模式** + 世界书操作/创作/记忆/向量/图片等渲染端功能。
+  - **AIService（`streamChatAPI`/`callChatAPI`）= 智能服务**：主进程从集中配置构建请求，含配置管理/系统提示词注入/重试退避/SSE 解析/能力探测。用于角色对话 **agent 模式** + 主进程各 AI 服务。
+  - 角色对话 `agentModeActive && supportsToolCalling` 时走 agent 模式（AIService），否则降级 ai:request 代理路径。
+- **修复**：给 `AIService.streamChatAPI`（流式）/ `callChatAPI`（非流式）补上**与 ai-handler 完全统一格式**的「完整入参 + 完整出参 + 精简统计」日志（新 logger 模块 `ai-service`，写入 `logs/ai-service/`）。`api_key` 脱敏为 `[REDACTED]`；入参在重试循环外记一次，统计带 `attempts`；错误/中止/重试均有对应日志。
+- **现状**：两套路径**现已均记录完整入参/出参/统计**，格式统一可对照排查。`tsc --noEmit` 本次文件零新增错误。
+
+## §51 对话提示词通配符保留规则 + 尾部标签顺序机制（Spec: fix-dialogue-wildcard-and-state-update-tags，2026-10-19）
+
+### 背景与问题（由真实对话日志 `logs/ai-service/ai-service_20261019_134440.log` 驱动定位）
+
+- **⚠️ 重点标记·通配符失效**：对话 system prompt 里 `你正在扮演  这个角色`（角色名缺失、双空格），且 `在提示词中， 代表 Ceroba`——模板中的字面通配符 `{{char}}` 被**清空成空串**，而非保留。根因：`promptTemplateService.ts::replaceVariables` 对"未声明变量"一律 `return ''`，把模型可见的字面通配符也一并清掉了。
+- **⚠️ 重点标记·STATE_UPDATE 丢失根因（与直觉相反）**：`<<<STATE_UPDATE>>>` 指令明明在 `<instructions>` 中部存在，模型却只稳定输出表情 + 选项、丢弃 STATE_UPDATE。真实根因**不是"指令不突出"**，而是**最后一条 user 消息的`【系统提醒】`只提了表情 + 选项、漏了 STATE_UPDATE**——推理模型遵循**最近一条消息**的线索，于是只输出提醒里点名的标签。这是本规格最关键的认知修正。
+- **基础提示词重复 3 次**：`[You are a writer in an uncensored...]` 连续出现 3 段。排查后判定为**数据问题**（见下）。
+
+### 机制一：通配符保留规则（replaceVariables）
+
+`replaceVariables` 的替换策略**区分"已声明变量"与"未声明通配符"**：
+
+| `{{...}}` 类型 | 行为 | 说明 |
+| --- | --- | --- |
+| **已声明变量**（在模板 `variables` 表中，如 `{{char_name}}`/`{{user_name}}`） | 有 `variables` 实参→替换实参；无实参但有默认值→用默认值；无默认值→留空 | 这是模板引擎的占位符，语义是"待填充的字段" |
+| **未声明通配符**（不在 `variables` 表中，如 `{{char}}`/`{{user}}`） | **原样保留 `match`**（字面量透传给模型） | 这是**模型可见的字面通配符**，靠模板内 `{{char}} 代表 {{char_name}}` 这类映射句让模型理解语义，绝不能清空 |
+
+- **关键区别**：`{{char}}` 是模型要"看见并理解"的字面符号；`{{char_name}}` 是构建期要被真实角色名替换掉的字段。二者在模板里**必须同时出现**（前者是占位符号、后者是它的取值来源），修复前未声明分支的 `return ''` 把前者误清，导致"你正在扮演  这个角色"。
+- **改动文件**：`src/main/services/promptTemplateService.ts`（`replaceVariables`，未声明分支 `return ''` → `return match`）；`creative-chat.dialogue` 模板（`你正在扮演 {{char}} 这个角色` → `你正在扮演 {{char_name}} 这个角色`，让角色名直接呈现，同时保留下一行的 `{{char}} 代表 {{char_name}}` 映射句）。续写模板同理修复。
+- **不受影响**：回退硬编码模板（`DialogueInstructionProvider.ts` / `promptAssembly.ts`）里的 `{{char}}` 字面量**不经 replaceVariables**，本就保持原样，无需改动。
+
+### 机制二：尾部标签顺序机制（【系统提醒】）
+
+**原理**：推理模型（deepseek-reasoner 类）对输出格式的遵从度取决于**最近一条消息**的线索。系统提示词中部的指令会被稀释，但**末尾 user 消息的`【系统提醒】`是最高优先级 cue**。因此三类回复末尾标签（状态更新 / 选项 / 表情）必须**在同一个末尾提醒里按固定顺序点名**，缺一项模型就丢一项。
+
+- **统一末尾顺序**：`【系统提醒】`按 **STATE_UPDATE → 选项（辅助模式）→ 表情** 的固定顺序构造，只列**实际启用**的标签：
+  - `stateDrivenEnabled = promptType === 'dialogue' && stateDefsForRound.length > 0`（dialogue 模式下 `stateDefsForRound` 至少含默认 affinity，恒非空，故 dialogue 恒启用 STATE_UPDATE）
+  - `assistModeEnabled` 为真时才列选项块
+  - 表情标签恒列
+- **注入位置**：追加到 `messagesToSendFinal` 的**最后一条 user 消息**末尾（system 消息会被 `sanitizeChatHistory` 剔除，不可用）。
+- **改动文件**：`src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts`（活跃对话路径——组件 `import { useCharacterDialogueChat } from './CharacterDialogueChat.hooks'`，非 `hooks.new.ts`）；`dialogueRules.ts::buildStateUpdateInstruction`（指令强化到与表情/选项同等突出度：明确【必须】+ 格式块 + 度量衡 + 示例）。
+- **⚠️ 重点标记·管线未接入**：`PromptComposer` + Provider 注册管线（`DialogueInstructionProvider` 等）**只在 `hooks.new.ts` 实例化，未接入活跃路径**，故本规格**不新建 pipeline Provider**，而是直接重建活跃路径 hooks.ts 的`【系统提醒】`。若未来管线被启用，需把"尾部标签顺序"逻辑迁移到管线末尾 Provider。
+
+### 机制三：基础提示词重复 3 次（数据问题，不改代码）
+
+- **排查**：`activeEngine.system_prompt`（引擎全局设置，来自 `setting.aiEngines`，`getActiveEngineConfig` line 826）在 hooks.ts line 1363 **只被代码 prepend 一次**；"You are a writer..." 文本**全仓库仅出现在 docs 与 test 数据文件中，代码默认模板不含它**。
+- **判定**：3 次重复来自**存储值本身**——引擎 `system_prompt` 字段被存了 3 份。代码侧无需去重，**不改代码**，提示用户到设置里编辑该引擎的 `system_prompt` 手动去重。
+
+### 改动文件汇总
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/main/services/promptTemplateService.ts` | `replaceVariables` 未声明 `{{...}}` 由 `return ''` 改为 `return match`（保留字面通配符） |
+| `src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts` | `buildStateUpdateInstruction` 强化（【必须】+ 格式块 + 度量衡分级 + 示例） |
+| `src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts` | `【系统提醒】`重建为"STATE_UPDATE → 选项 → 表情"统一末尾顺序，条件化生成，注入末尾 user 消息 |
+| 模板 `creative-chat.dialogue` / 续写模板 | `你正在扮演 {{char_name}} 这个角色`（角色名直接呈现），保留 `{{char}}` 字面映射句 |
+
+### 验证
+
+- `tsc --noEmit` 本次 3 个改动文件零新增错误（其余为基线预存错误，均在 renderer 组件，与本改动零交集）。
+- `statePrompt.test.ts` 单测 15/15 通过。
+- dev server 已重启（VITE ready）。
+- **真实对话日志验证**（待用户发起对话后确认）：入参 `你正在扮演 Ceroba 这个角色`（角色名非空）、`{{char}}` 保留字面；出参含 `<<<STATE_UPDATE>>>...<<<END_STATE_UPDATE>>>`（或 none），且表情/选项仍在。
+
+### §51 补充（2026-10-19 续）：通配符发送前全局替换 + 日志按天 + 引擎 sp 去重
+
+用户进一步要求：`{{char}}`/`{{user}}` 要像 `{{char_name}}` 一样**在发给引擎前（日志层面）就替换成真实名字**，而非上一轮的"保留字面透传"；且日志文件应按天分隔。本轮据此修正并新增三处机制。
+
+**修正机制一（通配符）**：上一轮让 `{{char}}`/`{{user}}` 作为字面通配符**保留**透传给模型（靠映射句理解）。用户不想要日志里的字面 `{{char}}`，要求发送前替换。最终改为**发送前全局替换**（机制四）；`replaceVariables` 的 `return match`（保留字面）保留作模板引擎安全兜底，但活跃对话路径的最终 system prompt 会被 hooks.ts + AIService 双重替换为真实名。
+
+**修正机制三（基础提示词重复）**：上一轮判定"3 次重复纯为数据问题（引擎 system_prompt 存了 3 份）"。本轮真实日志证明**还有代码层面的重复注入**：agent 对话路径经 `AIServiceAdapter.streamChat` → `streamChatAPI` → `enrichSystemPrompt`，在发送时把 `config.systemPrompt`（引擎 sp）**再 prepend 一次**到 system message 前。故"3 段"= 存储的引擎 sp（2 段，数据问题）+ AIService 重复注入（1 段）。去重后降为 2 段，剩余 2 段仍是数据重复。
+
+**机制四：`{{char}}`/`{{user}}` 发送前全局替换**
+- 真实对话走 `promptAssembly.ts` 硬编码回退（`${charName}`/`${userName}` 是 JS 插值、`{{char}}`/`{{user}}` 是字面量），且**角色卡正文里也大量含 `{{char}}`/`{{user}}`**（`{{char}}将避免…`、`{{char}}绝不会替{{user}}说话`）。故须对**所有来源**在发引擎前统一替换。
+- **渲染进程**：`CharacterDialogueChat.hooks.ts` 在 `engine.sendMessage` 前对 `effectiveSystemPrompt` + 所有消息 content 做 `{{char}}`→`characterInfo.characterCardName`、`{{user}}`→`selectedPersona?.name || 'User'` 的字面替换（`split/join`，避免角色名含正则元字符的转义问题）。
+- **主进程**：`AIService.enrichSystemPrompt` 从已替换的 system message 用正则反推真实角色名/用户名（AIService 是通用服务、拿不到当前角色名），替换引擎 sp 里的 `{{char}}`/`{{user}}`。charM 正则匹配「你正在扮演 X 这个角色」（末字"色" U+8272），userM 匹配「与 Y 进行角色扮演对话」。
+- **⚠️ 重点标记·正则末字错字**：charM 正则末字曾把"色"(U+8272) 误写成别的字，导致 `{{char}}` 未替换而 `{{user}}` 正常（userM 正确）。用 PowerShell 按 Unicode 码点精确修正。**教训：中文正则的末字必须用码点核验，肉眼不可靠。**
+
+**机制五：日志按天分隔**
+- `logger.ts::getFileTimestamp`（返回 `YYYYMMDD_HHMMSS`）改为 `getFileDateStamp`（返回 `YYYYMMDD`），文件名从 `moduleName_YYYYMMDD_HHMMSS.log` 变为 `moduleName_YYYYMMDD.log`——同一天持续追加、一天一个文件。
+- 同日文件超过 `MAX_FILE_SIZE`（10MB）时，`createNewLogFile` 追加序号 `_1`/`_2` 避免覆盖当日数据。
+
+**机制六：引擎 system_prompt 去重（AIService.enrichSystemPrompt）**
+- prepend 前先对 `engineSystemPrompt` 做 `{{char}}`/`{{user}}` 替换（机制四的正则反推），替换后若 system message 已以引擎 sp 开头（`startsWith`）则**跳过重复 prepend**——角色对话 effectiveSystemPrompt 正是"引擎sp + 业务指令"，已在渲染进程替换完毕，替换后与引擎 sp 一致，去重成立。既消除残留 `{{char}}`，又把重复注入从 3 段降为 2 段。多模态数组 content 保留原行为。
+
+**补充改动文件汇总**
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts` | 发送引擎前对 `effectiveSystemPrompt` + 全部消息 content 做 `{{char}}`/`{{user}}` 字面替换 |
+| `src/main/services/AIService.ts` | `enrichSystemPrompt` 正则反推 charName/userName 替换引擎 sp + `startsWith` 去重 |
+| `src/main/services/logger.ts` | `getFileTimestamp`→`getFileDateStamp`（按天），`createNewLogFile` 同日超限加序号 |
+
+**补充验证（真实对话日志 `ai-service_20261019.log`，4 轮对话驱动定位）**
+- 第 4 次对话：`roleplay with` 全 Genny、`situation of` 全 Ceroba、`{{char}}`/`{{user}}` 残留 **0**、引擎 sp 段数 3→2、STATE_UPDATE 正常输出。三项修复全部生效。
+- `tsc --noEmit` 改动文件零新增错误；dev server 每轮修复后重启，`dist/main` 确认编译进最新正则。
+- 剩余 2 段 "You are a writer" 是引擎 `system_prompt` 存储的 2 份（数据重复），均已替换、无残留；彻底去重需用户在设置里编辑该引擎 system_prompt。
+
+### §51 补充 2（2026-10-19 续）：管线统一 + 死代码清理
+
+承接 `propose-unified-prompt-structure-format` 建议书"实际重构另立独立 Spec"，按「清理 + 统一注入」档落地（Spec: unify-prompt-injection-and-remove-dead-pipeline）。
+
+**死代码清理**：`CharacterDialogueChat.hooks.new.ts` + 整套 `pipeline/`（DialoguePipeline/PromptComposer/Provider/Plugin/Task，50 文件）从未接线、无任何组件 import，是历史遗留死代码，已删除。唯一被活跃 `hooks.ts` 引用的纯函数 `buildForbiddenWordsPrompt` 迁移到 `forbiddenWordsPrompt.ts`（含单测迁移）。
+
+**`{{char}}`/`{{user}}` 单一替换语义**：统一为「发送前替换变量」。`hooks.ts replaceWildcards` 是渲染进程的**单一权威替换点**（覆盖模板输出/硬编码回退/角色卡正文/引擎 sp 本进程副本）；`promptTemplateService.replaceVariables` 对未声明 `{{char}}` 保持 `return match`（保留待下游替换，非字面透传）；`AIService.enrichSystemPrompt` 仅对主进程 `config.systemPrompt` 这份跨进程副本做正则反推兜底替换。三处不再各有独立语义，是同一「替换变量」语义下按进程边界的分工。
+
+**引擎 system_prompt 单一注入**：引擎 sp 由渲染进程单一注入（`effectiveSystemPrompt = 引擎sp + 业务指令`），`AIService.enrichSystemPrompt` 的 prepend 降级为「调用方已注入则 `startsWith` 跳过」的兜底去重，不重复注入。
+
+**AGENTS.md 新增三约束**：废弃代码自检规则（重构/新功能前自检移除无引用旧代码，防屎山）、更新日期注释规则（`[YYYY-MM-DD]` 标注）、删除/重构后必须 TRAE-debugger 验证（日志/断言/截图）。
+
+**验证**：`tsc --noEmit` 改动文件零新增错误、无残留 import；`forbiddenWordsPrompt.test.ts` 11/11 通过；dev server 重启应用启动无崩溃、无对已删模块的运行时引用报错。真实对话日志验证待用户发起。
+
+## §52 全项目历史遗留死代码审计（Spec: audit-legacy-dead-code-and-output-remediation-list，2026-10-19）
+
+承接 §51 的单点清理，本次做**全项目**死代码审计（**只读**，未删任何代码）。产出：[屎山代码清除整改清单](file:///g:/AI/creative-cafe/docs/屎山代码清除整改清单.md)。
+
+**审计方法（三重交叉验证）**：
+1. **mtime 反查**——按 `LastWriteTime` 排序找滞后于活跃演进的旧文件。
+2. **零外部引用扫描**——把 src 全量 735 个 `.ts/.tsx` 拼接为语料，统计每个「文件名主干」在全语料中的出现次数；出现次数 ≤ 其自身文件内次数 ⇒ 无外部引用。命中 105 个，其中 **93 个是 `__tests__/*.test.ts`（vitest 按路径约定发现，非死代码）**，真实候选 12 个。
+3. **活跃替换对比**——确认「原功能 → 现功能替换」，必要时取 `logs`/CODE_WIKI/CHANGELOG 佐证。
+
+**高可信度死代码（零引用+明确活跃替换）**：
+- `AgentCenter/AgentQuestionModal.tsx` + `.css`（已从 AgentDialogueModal 移除，CODE_WIKI:1973-1982 记载"文件本身未删除"）
+- `WorldBook/WorldBookEntryList.tsx` → 由 `WorldBookEntryTable.tsx`(09-08)/`WorldBookManager.tsx`(10-04) 取代
+- `Common/ChatMessageList/ChatStreamRenderer.tsx` → 由 `ChatMessageList.tsx` 取代
+- `agent/llm/{mediaCodec,multimodalMessage,streamAdapter}.ts`（07-30，头部注明"来源：spec §二 Task 6.2"的未接线备用实现）→ 活跃为 `llmProvider.ts`(08-02)
+- `renderer/hooks/useModal.ts`（src 中最早文件之一，05-04）→ 现组件直接用 antd Modal
+
+**中可信度（需确认）**：`RerankerWorkerService.ts`（可能被 worker 路径动态引用）、`renderer/hooks/useSettingChanged.ts`(10-14，疑未接线新功能)、`Creative/WorldBookEditor.tsx`(10-14)、三个无引用的运行时临时目录（`.runtime/`92MB、`.tmp-card-data/`、`.dbg/`——`.gitignore` 声明"运行时临时产物只准放 tmp/"，三者均不在 tmp 且零代码引用）、`release/`(1040MB，05-25 后未更新，可重新生成)、`scripts/` 一次性生成物与手动测试脚本（`optimize-expression-prompts.ts` 输出已落地到 `emotionPromptMaps.ts`）、根目录 `debug-config-panel-scroll.md`。
+
+**低可信度（默认保留）**：`perfBaseline.ts`（dev-only 有意常驻）、`png-modules.d.ts`（全局类型声明）、`vitest.debug.*` 与 `src/main/debug/*.debug.test.ts`（由 `test:debug` 活跃引用）、`build/*.png`、`package/*.tar.gz`、`dist/`、`appData`/`database`/`models`/`data`/`knowledge_base`（gitignore §3 标注为活跃数据根）、`sillytavern-source`（参考语料）、`android-client`（真实客户端）。
+
+**关键结论**：`__tests__/*.test.ts` 天然"零外部引用"，**不可**作为死代码判据（本次 105 命中中 89% 是测试文件）；执行删除须另立 Spec、逐项复核证据后再删。
+
+## §53 高可信度死代码清除 + 根目录垃圾/历史文件移除（2026-10-19）
+
+落地上文 §52 审计清单中「高可信度 + 根目录垃圾/历史文件」部分。清单见 [屎山代码清除整改清单](file:///g:/AI/creative-cafe/docs/屎山代码清除整改清单.md)（新增「〇、执行结果」节）。
+
+**删除（H1~H5，逐项 Grep 复核零外部引用 + 明确活跃替换）**：
+- `AgentCenter/AgentQuestionModal.tsx` + `.css`、`WorldBook/WorldBookEntryList.tsx`、`Common/ChatMessageList/ChatStreamRenderer.tsx`
+- `agent/llm/{mediaCodec,multimodalMessage,streamAdapter}.ts`、`renderer/hooks/useModal.ts`
+
+**根目录垃圾/历史文件**：删除 `debug-config-panel-scroll.md`（一次性调试笔记）、`.tmp-card-data/`（3 张临时卡 JSON）、`.dbg/`（遗留调试日志）、`release/`（1040MB，可由 `electron:build` 重生成）。
+
+**`scripts/` 归档（非删除）**：7 个一次性脚本/生成物 → `scripts/archive/`；`scripts/test-output/` 运行时产物删除。
+
+**⚠️ 更正 §52 对 `.runtime/` 的误判**：§52 将 `.runtime/`(92MB) 列为「无代码引用」死目录——**结论错误**。零引用扫描语料只覆盖 `.ts/.tsx`，**漏查 `.bat/.sh`**；[start.bat](file:///g:/AI/creative-cafe/start.bat#L18)、[start.sh](file:///g:/AI/creative-cafe/start.sh#L23) 将 `.runtime/` 作为**便携 Node 运行时**引用（系统缺 Node 时下载解压 `.runtime/node` 并前置 PATH）。故 `.runtime/` 属**活跃**，**保留**。教训见 [LRN-20261019-022](file:///g:/AI/creative-cafe/.learnings/LEARNINGS.md)。
+
+**AGENTS.md 规则强化**：《废弃代码自检规则》补充「引用扫描必须覆盖全部文件类型（`.bat/.sh/.ps1/.json/.mjs/.yml` 等）」。
+
+**验证**：`tsc --noEmit` 547 条错误全部为基线预存、**0 条引用任何已删模块**；dev server 重启后 main/preload 构建成功、Electron 启动日志 160 行**零 error**、向量/存储/设置服务初始化正常。**真实对话回归已于 2026-10-20 确认**：`logs/ai-service/ai-service_20261020.log`（00:42:46）4 组入参/出参完整、三类尾部标签（STATE_UPDATE/选项/表情）齐全、status=200、零 error、零已删模块引用、`你正在扮演` 双空格异常 0 次（通配符修复仍生效）。
+
+### §53 补充 2：中可信度处置（2026-10-20）
+
+- **删除 M1 [RerankerWorkerService.ts](file:///g:/AI/creative-cafe/src/main/services)**：Qwen3-Reranker worker 服务（350 行）。二次全文件类型复核零引用——`reranker:init/rerank/test/checkModelStatus` 四个 IPC 通道在 [preload.ts](file:///g:/AI/creative-cafe/src/main/preload.ts) **从未暴露**、渲染层零调用方、`vector.rerankerModel` 无配置入口、`registerIpcHandlers()` 无人调用。rerank 功能从未接线，备用实现死代码。
+- **删除 M3 `Creative/WorldBookEditor.tsx`**：旧版单文件世界书编辑器（455 行），零引用；活跃替代为 [CreativeManager.tsx:62](file:///g:/AI/creative-cafe/src/renderer/components/Creative/CreativeManager.tsx#L62) 渲染的 `WorldBookListPage`/`WorldBookEditPage` 页面体系。
+- **⚠️ 保留 M2 [useSettingChanged.ts](file:///g:/AI/creative-cafe/src/renderer/hooks/useSettingChanged.ts)（判定为待接线新功能，非死代码）**：审计标"新写待接线、误删风险高"。复核证据指向**保留**——主进程 `setting:changed` 广播活跃（[settingHandlers.ts:35](file:///g:/AI/creative-cafe/src/main/ipc/handlers/settingHandlers.ts#L35)、[VectorConfigManager.ts:59](file:///g:/AI/creative-cafe/src/main/services/VectorConfigManager.ts#L59) `SETTING_CHANGED_EVENT`），preload `setting.onChanged` 已暴露（[preload.ts:136-140](file:///g:/AI/creative-cafe/src/main/preload.ts#L136-L140)，Spec `settings-feature-optimization-report` M-16/N5），仅渲染层消费者（本 Hook）缺位。后续接线设置变更刷新逻辑时直接使用，勿再当作死代码。
+- **验证**：`tsc --noEmit` 537 条错误全部为基线预存、**0 条引用任何已删模块**（较上轮 547 减少 10 条 = 两个已删文件内预存错误消失）；dev server 重启后 Electron 4 进程运行、启动日志 160 行**零 error**。**本构建真实对话回归待用户发起**（上轮 H1~H5 清理的对话回归已由 2026-10-20 00:42 日志确认，见 §53 验证）。
+
+### §53 补充 3：可达性复扫清理 31 项强死代码（2026-10-20）
+
+**方法升级（本轮核心）**：§52 审计用「文件名主干在全语料出现次数」判零引用，存在两类系统性误差，导致**真实死代码漏网**。本轮改用**从应用入口做 BFS 可达性分析**：
+
+1. **入口集合** = `src/main/index.ts`、`src/main/preload.ts`、`src/renderer/main.tsx`；测试入口 = 全部 `*.test.ts`（用于把「测试专用」与「强死代码」分开）。
+2. **必须解析 tsconfig/vite 路径别名** `@/*`、`@main/*`、`@renderer/*`、`@shared/*`——不解析会产生大量假阴性（`avatarLoader`/`traitDedup`/`sdConfigLoader`/`sdRequestQueue`/`exportContent` 实际经 `@shared/*` 被活跃引用）。
+3. **三类引用都要覆盖**：静态 import、字面量动态 `import('...')`（`main/index.ts` 内 `import('./ipc')` 等已被扫描覆盖）、**字符串注册类动态引用**（`registerAdapter` / worker 入口路径 / tool registry）须单独核查。
+4. 产出分两类：**[A] 应用与测试均不可达 = 强死代码（31 个）**；**[B] 应用不可达但被测试引用 = 测试专用（106 个，其中约 100 为 `*.test.ts`）——保留**。
+
+**⚠️ 两类误差（本轮教训）**：
+- **子串误判**：旧判据用「文件名主干」匹配，`WorldBookListPage` 含 `WorldBookList` 子串 → 真实死代码 `WorldBookList.tsx` 被误判为「有引用」而漏网。
+- **单层被引用计数产生假活跃**：只被**已死桶文件**引用的子模块会被误判为活跃（如 `SkillQuickAccess.tsx` 只被自身死桶 `index.ts` 引用）。可达性 BFS 一次性暴露此类。
+
+**删除（31 项，含上轮删除 RerankerWorkerService 后的连带孤立）**：
+
+| 分组 | 文件 | 判定 |
+|---|---|---|
+| 主进程服务 | `services/ConfigCleanupService.ts` | 零可达引用；其 `FORBIDDEN_VECTOR_FIELDS` 已抽到 `shared/types/vectorConfigSchema.ts`（注释明写来源），属被取代模块 |
+| 主进程服务 | `services/settingService.ts`（44 行） | 旧设置服务，由 `settingHandlers.ts`(IPC)+`storageService` 取代 |
+| 主进程服务 | `services/modelFileValidator.ts` | **连带孤立**——上轮删 `RerankerWorkerService.ts` 后其唯一 App 消费者消失（`EmbeddingWorkerService.ts:83` 用的是自身私有同名方法，非导入） |
+| 主进程服务 | `services/__tests__/modelFileValidator.test.ts` | 上述模块唯一引用方，随模块删除 |
+| agent 死桶 | `agent/{core,infra,skills,worldbook,memory}/index.ts` | 5 个「统一出口 barrel」，内部真实模块经其他路径活跃，删桶安全 |
+| agent 死模块 | `agent/core/context.ts` | 仅被已删 `core/index.ts` 引用 |
+| agent 死模块 | `agent/memory/memoryPromptPrepare.ts` | 仅被已删 `memory/index.ts` 引用 |
+| agent 死模块 | `agent/memory/adapters/{worldBookAdapter,characterAdapter,chatHistoryAdapter,chapterAdapter}.ts` | `MemoryStore.registerAdapter(adapter)` 全仓**无任何调用**（仅 `memoryStore.ts:96` 定义），适配器桥接从未接线 |
+| 其他 barrel | `services/ai/index.ts`、`services/vector/index.ts` | 零消费方 re-export 桶 |
+| 渲染层 | `CharacterDialogueChat/ExpressionManagerModal.tsx`(1053 行) | 旧表情管理弹窗，被 `AssetManagerModal.tsx` 取代（后者注释明写"重构自 ExpressionManagerModal"） |
+| 渲染层 | `CharacterDialogueChat/ExpressionGenerateModal.tsx`(1606 行) | 仅被上述已删文件引用；被 `AssetGenerateModal.tsx` 取代 |
+| 渲染层 | `components/Chat/index.ts` | 桶文件（含 "Backward compatibility aliases"），零消费方 |
+| 渲染层 | `Common/ChatEngine/index.ts` | 桶死；**注意 `ChatEngine` 类本身活跃**（`CharacterDialogueChat.hooks.ts:23` 以直接文件路径引用） |
+| 渲染层 | `Common/SkillQuickAccess/{SkillQuickAccess.tsx,index.ts}` | 整模块死（组件只被自身桶引用） |
+| 渲染层 | `Creative/FormatExport/{FormatExport.tsx,CharacterCardExport.tsx,WorldBookExport.tsx}` | 整文件夹死；世界书导出走 `WorldBookEditPage.tsx` 自有流程 |
+| 渲染层 | `WorldBook/{WorldBookList.tsx,WorldBookCreateModal.tsx,WorldBookAddEntryModal.tsx}` | 旧世界书组件，`WorldBookManager.tsx` 不引用 |
+| 渲染层 | `renderer/types/index.ts` | 旧类型文件，已被 `shared/types` 体系取代 |
+| shared | `shared/types/vector.ts` | 兼容 shim，自注释声明「后续消费方迁移至 `@shared/types` 后可移除」，零引用 |
+
+**明确保留**：[useSettingChanged.ts](file:///g:/AI/creative-cafe/src/renderer/hooks/useSettingChanged.ts)（待接线新功能，同 §53 补充 2 结论）、`utils/perfBaseline.ts`（dev-only 有意保留）、[B] 测试专用 106 项（含 `src/main/debug/*`（`test:debug` 引用）、`agent/learning/__tests__/fakeBackend.ts`、`agent/tools/builtin/webSearchTools.ts`（仅测试引用、未接线））。
+
+**验证**：全文件类型（`.ts/.tsx/.json/.mjs/.js/.bat/.sh/.ps1/.yml/.html`）复核零外部引用——非 src 文件仅命中 `scripts/archive/repro-gguf-embedding.mjs:13` 一句关于 modelFileValidator 逻辑的过时注释，无真实引用。`tsc --noEmit` 错误数 537 → **509**（-28，已删文件自身错误随之消失），逐项精确转义匹配已删文件名 **0 HIT**，TS2307（Cannot find module）计数与基线一致（2 条，指向预存的 `characterTrait.types`、`memory` 缺失）。dev server 重启后 Electron 4 进程 + 5174 端口监听 + 启动日志 163 行**零 error**。
+
+**本构建真实对话回归已确认（2026-10-20 01:22:38，req-mvfiv9zf-zsfmko）**：`ai-service_20261020.log` 7 组入参/出参/统计全部 `status=200 / finish=stop / attempts=1`，出参 723 字符三类尾部标签齐全（`<<<STATE_UPDATE>>>` / `<<<SUGGESTED_OPTIONS>>>` / `<<<EXPRESSION>>>desire`）；**0 条 ERROR、0 条 WARN**；20 个已删模块名在 ai-service 与 dev-server 两份日志中**均 0 命中**（无运行时引用报错）；`你正在扮演` 双空格异常 0 次。dev-server 实时链路完整：`[WorldBookService]` 关键词匹配 5 条、`[EmbeddingService]` 缓存持久化就绪、`[PromptTemplateService]` 构建 `creative-chat.dialogue`、`[AgentLifecycle] run ended finishReason=stop iterations=1`、`[ChatStorage] Chat saved`、`[ExpressionService]` 正常。
+
+**⚠️ 顺带观测（log-only，非本轮回归，未修）**：dev-server 日志中 `[ai-handler] Sending ai:stream:complete event to renderer (content length: 0 chars, data is null: false)` 对**流式**响应恒为 0——[aiHandlers.ts:666-669](file:///g:/AI/creative-cafe/src/main/ipc/handlers/aiHandlers.ts#L666-L669) 的「【重点标记】修复」取的是 `data.choices[0].message.content`（非流式形状），而流式 `data` 是 delta 片段（`choices[0].delta.content`），故该项日志始终 0。**仅日志诊断误导，不影响功能**：同请求实测 `chunks=563 / bytes=412451`，出参 723 字符，前端逐 delta 累积正常、对话已落库。属历史遗留的日志字段选择错误，与本轮死代码删除无关。
+
+---
+
+### §53 补充 4：mtime × 可达性交叉复扫（2026-10-20 续）
+
+> 本轮用户指令：「根据根目录下文件的修改时间，判断还有哪些是屎山代码」。**mtime 只作线索，定性仍以入口可达性 BFS 为准**。
+
+**⚠️【重点标记】工具自身 bug（拦下一次潜在误删）**：首版扫描脚本在 `resolveSpec()` 中把 `let base` 声明在**别名分支的块作用域**内：
+
+```js
+if (别名分支) { let base = null; ... }   // 块作用域，出了块即失效
+else { base = path.resolve(...) }          // 非严格模式下创建全局 base
+const cands = [base, ...]                  // 别名分支读到的其实是上一次的相对路径（陈旧值）
+```
+
+后果：**所有路径别名 import 边被静默丢弃**（解析返回 `null`），[A] 表被虚增到 **15 项**，其中 `src/shared/types/index.ts` 实际被 **16 个活跃文件**（`SkillConfigPanel.tsx`、`characterTraitStore.ts`、`useAgentMode.ts` …）经 `@shared/types` 引用。把 `base` 提到函数作用域后重跑：[A] **15 → 5**、`APP REACHABLE` 611 → **621**、`TEST REACHABLE` 325 → **432**。**若按错误结果删除将直接造成误删。**
+
+**最终 [A] 判定（5 项）与处置**：
+
+| 文件 | 判定 | 依据 |
+|---|---|---|
+| `renderer/styles/table-common.css`（603 行） | **删除** | 全仓零 `import`（全文件类型 grep）；`git log --all -S"table-common.css"` 证明历史提交亦零引用；antd 表格/分页覆盖样式已由活跃 `global.css:765/1039` 取代 |
+| `png-modules.d.ts` | 保留 | ambient `declare module 'png-chunks-extract'/'png-chunk-text'/'*.png'`，声明文件天然不入 import 图；实现方 3 处（`characterHandlers.ts`/`characterService.ts`/`characterWrite.ts`）活跃 |
+| `renderer/types/electron.d.ts`（73KB） | 保留 | ambient 全局 IPC 类型声明 |
+| `renderer/hooks/useSettingChanged.ts` | 保留 | 待接线新功能（同 §53 补充 2） |
+| `renderer/utils/perfBaseline.ts` | 保留 | dev-only 有意保留 |
+
+**顺带处置（非 [A]，经评估/授权后执行）**：
+- `agent/tools/builtin/webSearchTools.ts` + `__tests__/webSearchTools.test.ts` —— **[B] 中唯一的"非测试模块"**（其余 101 项均为 `*.test.ts` 或 `src/main/debug/*`）。该模块完整且有单测，但**从未注册进 ToolRegistry**：`agentHandlers.ts` 零 `webSearch`/`fetchUrl` 命中、`getToolProvider()` 未追加 `registerWebSearchTools`、`tools/index.ts` 桶未导出。**⚠️【重点标记】CHANGELOG 旧条目声称该注册已实现（`getToolProvider()` 追加 `registerWebSearchTools(registry, createWebSearchToolServices())`），但 `createWebSearchToolServices` 全仓无定义 —— 属"声称已接线、实际未接线"的文档-实现漂移。** worldbook 编排侧 webSearch 走 `worldbookAuthoringService.ts:2053` 自有实现，不受影响。
+- `.trae/specs/propose-unified-prompt-structure-format/backup/pre-refactor/` 6 个 `.ts` 重构前副本 → 均已被现行 `src/**` 同名活跃文件取代，整目录删除。
+
+**mtime 复核结论（老旧 ≠ 死代码）**：src 中最早一批文件逐个核查 import 方与导出符号调用后**全部活跃**——`optimizerService.ts`(04-28，被 `characterService.ts:387`/`worldBookService.ts:430` 调用)、`milkdownTheme.ts`(04-28，被 `MarkdownEditor.utils.ts:11` 引用)、`milkdownFixes.css`(04-29，被 `MarkdownEditor.tsx:19` import)、`renderer/settings.ts`(04-28，被 `settingStore.ts:2` 引用)、`TableSnapshotService.ts`(05-26)、`writing/LogicCheckRecorder.ts`(05-30)。根目录散落文件全部为活跃配置/文档。**重复 basename 组**（`PromptBuilder`×2、`logger`×2、`settings`×2、`exportContent`×2、`vectorConfig`×2、`WritingPipelineService`/`writingPipelineService`）分属主/渲染进程或不同职责，均活跃。
+
+**验证**：删除后重跑 BFS —— 总文件 730 → **727**，[A] 5 → **4**（全为保留/ambient），[B] 104 → **102**，**无连带孤立**；`tsc --noEmit` **509 条**（基线持平）、TS2307 **2**（基线一致）、命中已删模块名 **0**；dev server（旧进程全终止后重启）5174 端口监听、启动日志 **160 行**、除预存 `[agent-handlers] Learning services init failed (degrading...)`（旧日志同样存在）外**零 error**。
+

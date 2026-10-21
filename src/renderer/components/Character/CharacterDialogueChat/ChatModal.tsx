@@ -9,7 +9,14 @@
  * - 组合 ChatMessageArea / ChatConfigSidebar / ChatOverlays
  */
 import React, { Suspense, lazy, useEffect } from 'react';
-import { Modal } from 'antd';
+import { ConfigProvider, Modal } from 'antd';
+// [2026-10-20] 对话配色：CSS 变量类名（作用域容器）+ antd token 覆盖（嵌套 ConfigProvider）
+import {
+  useChatPaletteStore,
+  getChatPaletteClassName,
+  buildChatPaletteToken,
+} from '../../../stores/chatPaletteStore';
+import { useUIStore } from '../../../stores/uiStore';
 import ChatMessageArea from './ChatMessageArea';
 import ChatConfigSidebar from './ChatConfigSidebar';
 import ChatOverlays from './ChatOverlays';
@@ -46,6 +53,17 @@ const ChatModal: React.FC<ChatModalProps> = ({
   characterInfo, open, onClose, avatarPath, characters, onCharacterSelect,
   chat, imageGen, inputActions, exportActions, configActions, commandPaletteItems,
 }) => {
+  // [2026-10-20] 对话配色：paletteId 持久化于 chatPaletteStore；
+  // 暗色判定与 ThemeProvider 写入 body 的 class 规则保持一致（auto 跟随系统偏好）。
+  const paletteId = useChatPaletteStore(s => s.paletteId);
+  const themeMode = useUIStore(s => s.theme);
+  const isDarkTheme = themeMode === 'dark'
+    || (themeMode === 'auto'
+      && typeof window !== 'undefined'
+      && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const paletteClassName = getChatPaletteClassName(paletteId);
+  const paletteToken = buildChatPaletteToken(paletteId, isDarkTheme);
+
   const isFullscreen = useChatUIStore(s => s.isFullscreen);
   const windowWidth = useChatUIStore(s => s.windowWidth);
   const setWindowWidth = useChatUIStore(s => s.setWindowWidth);
@@ -100,6 +118,9 @@ const ChatModal: React.FC<ChatModalProps> = ({
   };
 
   return (
+    /* [2026-10-20] 嵌套 ConfigProvider：与外层主题合并，仅覆盖 colorPrimary，
+       使对话模式下所有 antd 控件（含 portal 到 body 的子弹窗）统一换色 */
+    <ConfigProvider theme={{ token: paletteToken }}>
     <Modal
       open={open && !isFullscreen}
       onCancel={onClose}
@@ -130,6 +151,11 @@ const ChatModal: React.FC<ChatModalProps> = ({
         wrapper: isFullscreen ? { padding: 0, maxWidth: '100%' } : {},
       }}
     >
+      {/* [2026-10-20] 配色作用域容器：display:contents 不产生盒子（不影响 Modal body 的
+          flex 布局），但 CSS 自定义属性可正常继承给全部后代，
+          从而整片切换 --chat-* / --config-panel-* / --color-primary 变量。
+          类名与颜色映射见 styles/chat-palettes.css。 */}
+      <div className={paletteClassName} style={{ display: 'contents' }}>
       {showSelectorPanel && (
         <Suspense fallback={LazyFallback}>
           <LazyCharacterSelectorPanel
@@ -174,7 +200,9 @@ const ChatModal: React.FC<ChatModalProps> = ({
         exportActions={exportActions}
         commandPaletteItems={commandPaletteItems}
       />
+      </div>
     </Modal>
+    </ConfigProvider>
   );
 };
 

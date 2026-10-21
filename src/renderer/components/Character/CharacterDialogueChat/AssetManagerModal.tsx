@@ -662,7 +662,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
       }
 
       const baseBorder = isDefault
-        ? 'var(--primary-color, #6366f1)'
+        ? 'var(--color-primary, #6366f1)'
         : 'rgba(255, 255, 255, 0.1)';
 
       return (
@@ -679,7 +679,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
             transition: 'border-color 0.2s',
           }}
           onMouseEnter={(e) => {
-            e.currentTarget.style.borderColor = 'var(--primary-color, #6366f1)';
+            e.currentTarget.style.borderColor = 'var(--color-primary, #6366f1)';
           }}
           onMouseLeave={(e) => {
             e.currentTarget.style.borderColor = baseBorder;
@@ -790,7 +790,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
                     type="text"
                     icon={<UploadOutlined />}
                     onClick={() => handleUploadClick(emotionKey, isCustom, label)}
-                    style={{ color: 'var(--primary-color, #6366f1)' }}
+                    style={{ color: 'var(--color-primary, #6366f1)' }}
                   />
                 </Tooltip>
                 {/* AI 生成入口（placeholder，Task 11 接入） */}
@@ -803,7 +803,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
                       e.stopPropagation();
                       handleSingleGenerate(emotionKey, label);
                     }}
-                    style={{ color: 'var(--primary-color, #6366f1)' }}
+                    style={{ color: 'var(--color-primary, #6366f1)' }}
                   />
                 </Tooltip>
                 {hasImage && (
@@ -879,7 +879,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
             borderRadius: '50%',
             overflow: 'hidden',
             flexShrink: 0,
-            border: '1px solid var(--primary-color, #6366f1)',
+            border: '1px solid var(--color-primary, #6366f1)',
             background: '#0f0f1a',
             display: 'flex',
             alignItems: 'center',
@@ -1150,7 +1150,7 @@ const AssetCard = React.memo(
           transition: 'border-color 0.2s',
         }}
         onMouseEnter={(e) => {
-          e.currentTarget.style.borderColor = 'var(--primary-color, #6366f1)';
+          e.currentTarget.style.borderColor = 'var(--color-primary, #6366f1)';
         }}
         onMouseLeave={(e) => {
           e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.1)';
@@ -1231,7 +1231,7 @@ const AssetCard = React.memo(
                 icon={<SwapOutlined />}
                 onClick={() => onReplaceCardImage(dataUrl)}
                 loading={replacingCardImage}
-                style={{ color: 'var(--primary-color, #6366f1)' }}
+                style={{ color: 'var(--color-primary, #6366f1)' }}
               />
             </Tooltip>
           )}
@@ -2085,7 +2085,7 @@ const ThreeViewTabContent: React.FC<ThreeViewTabContentProps> = ({
           transition: 'border-color 0.2s',
         }}
         onMouseEnter={(e) => {
-          e.currentTarget.style.borderColor = 'var(--primary-color, #6366f1)';
+          e.currentTarget.style.borderColor = 'var(--color-primary, #6366f1)';
         }}
         onMouseLeave={(e) => {
           e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.1)';
@@ -2265,7 +2265,7 @@ const ThreeViewTabContent: React.FC<ThreeViewTabContentProps> = ({
                 fontWeight: 600,
                 marginBottom: 8,
                 color: 'var(--text-primary, #e2e8f0)',
-                borderLeft: '3px solid var(--primary-color, #6366f1)',
+                borderLeft: '3px solid var(--color-primary, #6366f1)',
                 paddingLeft: 8,
               }}
             >
@@ -3523,7 +3523,7 @@ const CharacterTraitTabContent: React.FC<{
           onBlur={() => handleSaveEdit(trait.id)}
           style={{
             background: '#0f0f1a',
-            border: '1px solid var(--primary-color, #6366f1)',
+            border: '1px solid var(--color-primary, #6366f1)',
             borderRadius: 4,
             color: 'var(--text-primary, #e2e8f0)',
             padding: '2px 8px',
@@ -3550,7 +3550,7 @@ const CharacterTraitTabContent: React.FC<{
             ? 'rgba(99, 102, 241, 0.18)'
             : 'rgba(30, 30, 46, 0.5)',
           border: trait.enabled
-            ? '1px solid var(--primary-color, #6366f1)'
+            ? '1px solid var(--color-primary, #6366f1)'
             : '1px solid rgba(255, 255, 255, 0.12)',
           color: trait.enabled
             ? 'var(--text-primary, #e2e8f0)'
@@ -4324,7 +4324,7 @@ const CharacterTraitTabContent: React.FC<{
             }}
           >
             <div style={{
-              color: 'var(--primary-color, #6366f1)',
+              color: 'var(--color-primary, #6366f1)',
               fontSize: 14,
               fontWeight: 600,
               marginBottom: 4,
@@ -4359,7 +4359,7 @@ const CharacterTraitTabContent: React.FC<{
                     const updated = characterLoras.filter((_, i) => i !== index);
                     saveCharacterLoras(characterCardId, updated);
                   }}
-                  style={{ background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.8))', border: '1px solid var(--primary-color, #6366f1)', color: 'var(--text-primary, #e2e8f0)', padding: '2px 8px', borderRadius: 4, fontSize: 13 }}
+                  style={{ background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.8))', border: '1px solid var(--color-primary, #6366f1)', color: 'var(--text-primary, #e2e8f0)', padding: '2px 8px', borderRadius: 4, fontSize: 13 }}
                 >
                   {lora.name} ({lora.weight})
                 </Tag>

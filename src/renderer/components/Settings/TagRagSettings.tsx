@@ -43,6 +43,7 @@ import {
   DatabaseOutlined,
   PlayCircleOutlined,
   StopOutlined,
+  PauseCircleOutlined,
   DeleteOutlined,
   SearchOutlined,
   ReloadOutlined,
@@ -87,6 +88,8 @@ interface TagRagStateSnapshot {
   startedAt?: number;
   finishedAt?: number;
   lastError?: string;
+  /** 是否处于暂停态（vectorizing 且所有 worker 挂起） */
+  paused?: boolean;
   meta: {
     csvHash: string;
     dimension: number;
@@ -102,7 +105,7 @@ interface TagRagStateSnapshot {
 
 /** 进度事件（tagRag:progress 推送的载荷类型） */
 interface TagRagProgressSnapshot {
-  phase: 'starting' | 'embedding' | 'storing' | 'finalizing' | 'done' | 'error' | 'cancelled';
+  phase: 'starting' | 'embedding' | 'storing' | 'finalizing' | 'paused' | 'done' | 'error' | 'cancelled';
   current: number;
   total: number;
   percentage: number;
@@ -155,7 +158,7 @@ function getStatusDisplay(status: TagRagStateSnapshot['status']): {
         color: 'processing',
         icon: <CloudUploadOutlined spin />,
         label: '向量化中',
-        description: '正在批量向量化标签库，进度条实时显示。可点击「取消向量化」中止（已写入数据保留）',
+        description: '正在批量向量化标签库，进度条实时显示，完成后发送系统通知。可点击「暂停向量化」挂起（已写入数据保留），或「取消向量化」中止（已写入数据保留，可断点续跑）',
       };
     case 'ready':
       return {
@@ -208,12 +211,20 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
   const [canceling, setCanceling] = useState(false);
   // 清空按钮 loading 态
   const [clearing, setClearing] = useState(false);
+  // 暂停按钮 loading 态
+  const [pausing, setPausing] = useState(false);
+  // 继续按钮 loading 态
+  const [resuming, setResuming] = useState(false);
 
   // 检索测试区状态
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<TagRagSearchResultItemSnapshot[] | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
+  // 【bug修复】标记"因未启用而跳过检索"，与"检索了但无匹配"区分。
+  // 之前 enabled=false 时 searchRelevantTags 静默返回空数组，UI 误显示
+  // "相似度低于阈值或索引为空"，实际根因是 RAG 未启用（索引其实是好的）。
+  const [searchSkippedDisabled, setSearchSkippedDisabled] = useState(false);
 
   // 进度事件订阅注销函数（组件卸载时调用）
   const unsubscribeProgressRef = useRef<(() => void) | null>(null);
@@ -321,6 +332,42 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
     }
   }, []);
 
+  /** 暂停向量化按钮回调（当前批次结束后挂起，已写入数据保留） */
+  const handlePauseVectorization = useCallback(async () => {
+    setPausing(true);
+    try {
+      const result = await window.electronAPI.tagRag.pauseVectorization();
+      if (result.success) {
+        message.success(result.message || '暂停请求已提交');
+      } else {
+        message.warning(result.message || '当前无进行中的向量化任务');
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : '未知错误';
+      message.error(`暂停向量化异常：${errorMsg}`);
+    } finally {
+      setPausing(false);
+    }
+  }, []);
+
+  /** 继续向量化按钮回调（挂起的 worker 立即恢复） */
+  const handleResumeVectorization = useCallback(async () => {
+    setResuming(true);
+    try {
+      const result = await window.electronAPI.tagRag.resumeVectorization();
+      if (result.success) {
+        message.success(result.message || '任务已恢复');
+      } else {
+        message.warning(result.message || '任务未处于暂停态');
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : '未知错误';
+      message.error(`继续向量化异常：${errorMsg}`);
+    } finally {
+      setResuming(false);
+    }
+  }, []);
+
   /** 清空索引按钮回调 */
   const handleClearIndex = useCallback(async () => {
     // 二次确认（避免误操作）
@@ -352,14 +399,26 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
       return;
     }
 
+    // 【bug修复】先检查 RAG 是否启用：enabled=false 时 searchRelevantTags 会静默返回空数组，
+    // 若不在此拦截，UI 会误显示"相似度低于阈值或索引为空"（实际索引是好的，只是没启用）。
+    const enabled = form.getFieldValue('enabled');
+    if (!enabled) {
+      setSearchSkippedDisabled(true);
+      setSearchResults([]);
+      setSearchError(null);
+      message.warning('标签 RAG 未启用，请先勾选「启用 RAG 标签库注入」再测试检索');
+      return;
+    }
+
     setSearching(true);
     setSearchError(null);
+    setSearchSkippedDisabled(false);
     try {
       const result = await window.electronAPI.tagRag.search({ query });
       if (result.success) {
         setSearchResults(result.results);
         if (result.results.length === 0) {
-          message.info('未检索到相关标签（可能索引未就绪或相似度都低于阈值）');
+          message.info('未检索到相关标签（相似度均低于 minScore 阈值，可降低阈值重试）');
         }
       } else {
         setSearchError(result.error || '检索失败');
@@ -372,18 +431,20 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
     } finally {
       setSearching(false);
     }
-  }, [searchQuery]);
+  }, [searchQuery, form]);
 
   // 渲染状态卡片
   const renderStatusCard = () => {
     if (!status) return null;
     const display = getStatusDisplay(status.status);
     // ⚠️ 进度条显示条件：status 报告 vectorizing，或按钮处于 vectorizing loading 态，
-    // 或 progress 事件处于活跃阶段（starting/embedding/storing/finalizing）
+    // 或 progress 事件处于活跃阶段（starting/embedding/storing/finalizing/paused）
     const isActiveProgress =
       vectorizing ||
       status.status === 'vectorizing' ||
-      (progress !== null && ['starting', 'embedding', 'storing', 'finalizing'].includes(progress.phase));
+      (progress !== null && ['starting', 'embedding', 'storing', 'finalizing', 'paused'].includes(progress.phase));
+    // 暂停态：进度条停止动画，展示「已暂停」标识
+    const isPausedProgress = progress?.phase === 'paused' || (status.status === 'vectorizing' && !!status.paused);
     const isVectorizing = isActiveProgress;
     const isReady = status.status === 'ready';
     const isStale = status.status === 'stale';
@@ -438,12 +499,13 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
               <div style={{ marginTop: 12 }}>
                 <Progress
                   percent={progress.percentage}
-                  status="active"
+                  status={isPausedProgress ? 'normal' : 'active'}
                   format={() => `${progress.current} / ${progress.total}`}
                 />
                 <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>
+                  {isPausedProgress && <Tag color="warning" style={{ marginRight: 8 }}>已暂停</Tag>}
                   {progress.message}
-                  {progress.eta !== undefined && progress.eta > 0 && `（预计剩余 ${progress.eta}s）`}
+                  {!isPausedProgress && progress.eta !== undefined && progress.eta > 0 && `（预计剩余 ${progress.eta}s）`}
                   {progress.failedCount > 0 && `（失败 ${progress.failedCount} 条）`}
                 </div>
               </div>
@@ -460,7 +522,9 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
     const isVectorizing =
       vectorizing ||
       status?.status === 'vectorizing' ||
-      (progress !== null && ['starting', 'embedding', 'storing', 'finalizing'].includes(progress.phase));
+      (progress !== null && ['starting', 'embedding', 'storing', 'finalizing', 'paused'].includes(progress.phase));
+    // 暂停态判定：进度事件 phase='paused' 或 getStatus 返回 paused=true（面板重载后兜底）
+    const isPaused = progress?.phase === 'paused' || (status?.status === 'vectorizing' && !!status.paused);
 
     return (
       <Form.Item>
@@ -484,14 +548,34 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
               </Button>
             </>
           ) : (
-            <Button
-              danger
-              icon={<StopOutlined />}
-              onClick={handleCancelVectorization}
-              loading={canceling}
-            >
-              取消向量化
-            </Button>
+            <>
+              {isPaused ? (
+                <Button
+                  type="primary"
+                  icon={<PlayCircleOutlined />}
+                  onClick={handleResumeVectorization}
+                  loading={resuming}
+                >
+                  继续向量化
+                </Button>
+              ) : (
+                <Button
+                  icon={<PauseCircleOutlined />}
+                  onClick={handlePauseVectorization}
+                  loading={pausing}
+                >
+                  暂停向量化
+                </Button>
+              )}
+              <Button
+                danger
+                icon={<StopOutlined />}
+                onClick={handleCancelVectorization}
+                loading={canceling}
+              >
+                取消向量化
+              </Button>
+            </>
           )}
           <Button
             danger
@@ -505,9 +589,11 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
         </Space>
         <div style={{ marginTop: 8 }}>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            向量化是异步长任务（远程 API 并发 3 × 批大小 500 约 20 分钟，本地 ONNX 约 2.5 小时），进度条实时显示。
+            向量化是异步长任务（远程 API 并发 3 × 批大小 500 约 20 分钟，本地 ONNX 约 2.5 小时），进度条实时显示，完成后会发送系统通知。
             <br />
-            「增量向量化」：指纹匹配则跳过；「强制重新向量化」：忽略指纹重新建立索引。
+            「增量向量化」：指纹匹配则跳过；「强制重新向量化」：忽略指纹重新建立索引；「暂停/继续」：暂停后随时恢复，已写入数据不丢。
+            <br />
+            <strong>断点续跑：</strong>任务被取消或应用重启后，再次「开始向量化」会自动跳过已写入的标签，不重复推理。
             <br />
             <strong>速度优化提示：</strong>增大「远程 API 并发数」可线性提升速度，但需注意 API 的 RPM/TPM 速率限制。
           </Text>
@@ -593,7 +679,16 @@ const TagRagSettings = forwardRef<TagRagSettingsRef, TagRagSettingsProps>(({ onD
           />
         )}
 
-        {searchResults && searchResults.length === 0 && !searchError && (
+        {searchSkippedDisabled && (
+          <Alert
+            type="warning"
+            message="标签 RAG 未启用"
+            description="当前「启用 RAG 标签库注入」开关为关闭状态，检索被直接跳过（并非索引为空或相似度低）。请在上方勾选该开关后重新测试。"
+            showIcon
+          />
+        )}
+
+        {searchResults && searchResults.length === 0 && !searchError && !searchSkippedDisabled && (
           <Alert
             type="info"
             message="无匹配结果"

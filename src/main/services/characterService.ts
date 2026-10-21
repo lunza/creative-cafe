@@ -8,6 +8,8 @@ import PNGtext from 'png-chunk-text';
 import { crc32 } from 'crc';
 import { pathService } from './pathService';
 import { getStorageService } from './storageService';
+import { resolveStateDefs } from '../../shared/characterState/presets';
+import type { CharacterStateDef } from '../../shared/characterState/types';
 
 /**
  * Encodes PNG chunks into a PNG file format buffer.
@@ -528,6 +530,66 @@ class CharacterService {
       return await this.setWorldBookRelations(characterFilePath, filtered);
     } catch (error) {
       console.error('Failed to remove world book relation:', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
+    }
+  }
+
+  // ========== 数值驱动角色状态（character_state 字段，Task 7.1） ==========
+  // 与 worldBooks 同模式：raw 读写保留非标准字段，旧卡无字段时回退内置好感度态。
+
+  /**
+   * 读取角色卡的状态定义列表。
+   * 旧角色卡（无 character_state 字段）→ 回退内置好感度态 [AFFINITY_STATE_DEF]。
+   * 全局状态模板（settings.characterStateTemplate）→ 角色卡缺失的状态键用模板补齐，
+   * 同键以角色卡定义为准（resolveStateDefs 第二参数）。
+   * 返回的数组始终非空（含内置态），可直接用于 UI / 提示词注入 / 运行时状态初始化。
+   */
+  async getCharacterState(characterFilePath: string): Promise<CharacterStateDef[]> {
+    // 全局模板读取独立兜底：settings 损坏/缺失不影响角色卡自身状态解析
+    let template: CharacterStateDef[] | null = null;
+    try {
+      const settings: any = await getStorageService().getSettingsAsync();
+      if (settings && Array.isArray(settings.characterStateTemplate)) {
+        template = settings.characterStateTemplate;
+      }
+    } catch {
+      template = null;
+    }
+    try {
+      // raw 读取，避免 toSpecV3 白名单过滤丢弃 character_state（同 worldBooks §7.55）
+      const data: any = await this.readRawCardData(characterFilePath);
+      if (!data || !data.data) return resolveStateDefs(null, template);
+      const raw = data.data.character_state;
+      if (!Array.isArray(raw) || raw.length === 0) return resolveStateDefs(null, template);
+      // 逐项校验（key 字符串 + stages 数组），剔除损坏项后走 resolveStateDefs 兜底内置态
+      const valid = raw.filter((d: any) => d && typeof d.key === 'string' && Array.isArray(d.stages));
+      return resolveStateDefs(valid, template);
+    } catch (error) {
+      console.error('Failed to get character state:', error);
+      return resolveStateDefs(null, template);
+    }
+  }
+
+  /**
+   * 写入角色卡的状态定义列表（整组替换 character_state 字段）。
+   * @param defs 完整状态定义数组（须含内置好感度态，由调用方 resolveStateDefs 保证）
+   */
+  async setCharacterState(characterFilePath: string, defs: CharacterStateDef[]): Promise<{ success: boolean; error?: string }> {
+    try {
+      // raw 读取，保留 character_state / worldBooks 等非标准字段后整组替换
+      const data: any = await this.readRawCardData(characterFilePath);
+      if (!data || !data.data) {
+        return { success: false, error: '无法读取角色卡数据' };
+      }
+      data.data.character_state = defs;
+      const result = await this.writeCharacter(characterFilePath, data);
+      if (!result || !result.success) {
+        const err: unknown = result ? result.error : 'writeCharacter 返回空';
+        return { success: false, error: err instanceof Error ? err.message : (typeof err === 'string' ? err : 'Unknown error') };
+      }
+      return { success: true };
+    } catch (error) {
+      console.error('Failed to set character state:', error);
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
     }
   }

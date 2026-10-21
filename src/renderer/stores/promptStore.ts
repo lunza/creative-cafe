@@ -16,7 +16,7 @@ interface PromptStoreState {
   saveTemplate: (template: PromptTemplate, changeSummary: string) => Promise<boolean>;
   resetTemplate: (moduleId: string) => Promise<boolean>;
   getHistory: (moduleId: string) => Promise<PromptHistoryRecord[]>;
-  rollback: (moduleId: string, version: number) => Promise<boolean>;
+  rollback: (moduleId: string, recordId: string) => Promise<boolean>;
   clearHistory: (moduleId: string) => Promise<boolean>;
   validateTemplate: (template: PromptTemplate) => Promise<ValidationResult | null>;
 }
@@ -105,10 +105,10 @@ export const usePromptStore = create<PromptStoreState>((set, get) => ({
     }
   },
 
-  rollback: async (moduleId, version) => {
+  rollback: async (moduleId, recordId) => {
     set({ loading: true, error: null });
     try {
-      const result = await window.electronAPI.prompt.rollback(moduleId, version, MODIFIED_BY);
+      const result = await window.electronAPI.prompt.rollback(moduleId, recordId, MODIFIED_BY);
       if (result.success && result.data) {
         const rolled = result.data as PromptTemplate;
         const templates = get().templates.map((t) => (t.moduleId === moduleId ? rolled : t));

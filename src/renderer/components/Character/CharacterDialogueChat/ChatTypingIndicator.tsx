@@ -29,7 +29,7 @@ const ChatTypingIndicator: React.FC<ChatTypingIndicatorProps> = ({
           overflow: 'hidden',
           flexShrink: 0,
           boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-          border: '2px solid var(--secondary-color, #8b5cf6)',
+          border: '2px solid var(--accent-purple, #8b5cf6)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -63,7 +63,7 @@ const ChatTypingIndicator: React.FC<ChatTypingIndicatorProps> = ({
             alignItems: 'center',
             gap: '8px',
           }}>
-            <LoadingOutlined style={{ fontSize: '16px', color: 'var(--secondary-color, #8b5cf6)' }} spin />
+            <LoadingOutlined style={{ fontSize: '16px', color: 'var(--accent-purple, #8b5cf6)' }} spin />
             <span style={{ color: 'var(--text-secondary, #9ca3af)', fontSize: '14px' }}>
               Typing...
             </span>

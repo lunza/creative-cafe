@@ -38,15 +38,12 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
-// 生成 YYYYMMDD_HHMMSS 格式的时间戳，用于日志文件名
-function getFileTimestamp(date: Date): string {
+// 生成 YYYYMMDD 格式的日期戳，用于日志文件名（按天分隔，每天一个文件）
+function getFileDateStamp(date: Date): string {
   const year = date.getFullYear();
   const month = pad2(date.getMonth() + 1);
   const day = pad2(date.getDate());
-  const hours = pad2(date.getHours());
-  const minutes = pad2(date.getMinutes());
-  const seconds = pad2(date.getSeconds());
-  return `${year}${month}${day}_${hours}${minutes}${seconds}`;
+  return `${year}${month}${day}`;
 }
 
 // 生成 YYYY-MM-DD HH:mm:ss 格式的可读时间戳，用于日志行
@@ -68,11 +65,23 @@ export function createLogger(moduleName: string): Logger {
   // 当前日志实例正在写入的文件路径，首次写入或轮转时创建
   let currentLogPath: string | null = null;
 
-  // 根据当前时间生成新的日志文件路径
+  // 根据当前日期生成日志文件路径：moduleName_YYYYMMDD.log（每天一个文件，同一天内持续追加）
+  // 若当日文件已存在且达到大小上限，则追加序号（_1、_2…）避免覆盖当日数据
   function createNewLogFile(): string {
-    const timestamp = getFileTimestamp(new Date());
-    const fileName = `${moduleName}_${timestamp}.log`;
-    return path.join(getModuleLogDir(moduleName), fileName);
+    const dateStamp = getFileDateStamp(new Date());
+    const baseName = `${moduleName}_${dateStamp}`;
+    const logDir = getModuleLogDir(moduleName);
+    let fileName = `${baseName}.log`;
+    let seq = 1;
+    try {
+      while (fs.existsSync(path.join(logDir, fileName)) && fs.statSync(path.join(logDir, fileName)).size >= MAX_FILE_SIZE) {
+        fileName = `${baseName}_${seq}.log`;
+        seq++;
+      }
+    } catch (e) {
+      // 忽略文件系统异常，回退使用基础文件名
+    }
+    return path.join(logDir, fileName);
   }
 
   // 清理旧日志文件，为新文件腾出空间，保留最多 MAX_FILES 个

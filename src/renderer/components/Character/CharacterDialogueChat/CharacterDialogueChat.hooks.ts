@@ -12,7 +12,7 @@ import { useChatGenerationStore } from './stores/useChatGenerationStore';
 import { useChatUIStore } from './stores/useChatUIStore';
 import { useChatSessionStore } from './stores/useChatSessionStore';
 // 【Phase 1 / H1】IPC 统一服务封装，组件/hook 禁止直接裸调 window.electronAPI
-import { avatar as avatarService, characterConfig as characterConfigService, characterChat as characterChatService, ai as aiService, character as characterService, context as contextService, chatHistory as chatHistoryService, memory as memoryService, chatVersion as chatVersionService, asset as assetService } from '../../../services/characterChatService';
+import { avatar as avatarService, characterConfig as characterConfigService, characterChat as characterChatService, ai as aiService, character as characterService, context as contextService, chatHistory as chatHistoryService, memory as memoryService, chatVersion as chatVersionService, asset as assetService, characterState as characterStateService, worldBook as worldBookService } from '../../../services/characterChatService';
 // 表情显示系统状态（Spec: add-character-expression-system / Task 9）
 // 使用 useExpressionStore.getState() 在非 React 上下文（requestAIResponse 回调内）命令式读取可用情绪键
 import { useExpressionStore } from '../../../stores/expressionStore';
@@ -23,14 +23,24 @@ import { ChatEngineFactory } from '../../Common/ChatEngine/ChatEngine.factory';
 import { ChatEngine } from '../../Common/ChatEngine/ChatEngine';
 import { AIEngineConfig, AIResponse, getDefaultEngineCapabilities } from '../../Common/ChatEngine/ChatEngine.types';
 import { usePromptBuilder } from './usePromptBuilder';
-import { buildAssistModePrompt, buildAsyncTableOrganizeInstructions, buildStopSequences, buildRoleAnchorMessage, buildContinueNudgePrompt, buildLengthGuidancePrompt, buildLanguagePrompt, buildUserReplySystemPrompt, buildStopSequencesForUserReply, buildPolishInputSystemPrompt, buildExpressionPrompt, parseExpressionFromContent } from './PromptBuilder';
+import { buildAssistModePrompt, buildAsyncTableOrganizeInstructions, buildStopSequences, buildRoleAnchorMessage, buildContinueNudgePrompt, buildLengthGuidancePrompt, buildLanguagePrompt, buildUserReplySystemPrompt, buildStopSequencesForUserReply, buildPolishInputSystemPrompt, buildExpressionPrompt, buildNarrativeAgencyPrompt, buildStateBehaviorPrompt, buildStateUpdateInstruction } from './PromptBuilder';
+// Spec: optimize-dialogue-state-system-and-coordination / Task 9（数值状态系统注入层）
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 6（标签效果统一抽象：选项/表情/状态收敛为 TagEffect + runTagEffects）
+import { runTagEffects, optionsEffect, expressionEffect, stateEffect, TagEffect } from './tagEffects';
+import { AFFINITY_STATE_DEF } from '../../../../shared/characterState/presets';
+import { isFirstRound, validateMatchedInitialValues, defaultValuesFrom, buildPersonaMatchPrompt, parsePersonaMatchResult } from '../../../../shared/characterState/initialValueMatcher';
+import type { PersonaMatchKind } from '../../../../shared/characterState/initialValueMatcher';
+import type { CharacterStateDef, RuntimeState } from '../../../../shared/characterState/types';
+// Spec: optimize-dialogue-state-system-and-coordination / Task 12（跨阶段世界书触发 + 可选衰减）
+import { triggeredWorldBookPaths, buildTriggeredWorldBookPrompt } from '../../../../shared/characterState/stateTrigger';
+import { stageIndex, getScale } from '../../../../shared/characterState/stageCalc';
 import { TokenCounter, ContextTruncator, DEFAULT_MAX_TOKENS } from './TokenManagement';
 // Spec: analyze-llamacpp-model-compatibility（兜底值与模型系列模板同源）
 import { GENERIC_MODEL_PARAMS, getModelSeriesPreset } from '../../../../shared/modelParameterPresets';
 // Spec: enforce-forbidden-words-and-dialogue-naturalness（对话自然度：去AI味词表注入）
 import { withHumanizerDialogueRules } from '../../../../shared/prompts/humanizerPolish';
 // Spec: enforce-forbidden-words-and-dialogue-naturalness（禁词线上接线 + 输出合规硬执行）
-import { buildForbiddenWordsPrompt } from './pipeline/providers/ForbiddenWordsPromptProvider';
+import { buildForbiddenWordsPrompt } from './forbiddenWordsPrompt';
 import {
   checkCompliance,
   replaceForbiddenWords,
@@ -54,6 +64,7 @@ import {
   normalizeVersionMessages,
   buildPendingAssistantMessage,
   restoreTableSnapshot,
+  restoreStateSnapshot,
 } from './messageVersionService';
 import { nGramJaccard, overlapRate } from './utils/similarityUtils';
 import { stripThinkingTags } from './utils/messageProcessor';
@@ -284,6 +295,14 @@ export function migrateLegacyImageMessages(messages: ChatMessage[]): { messages:
 // ==================== 角色配置 Hook ====================
 
 const STORAGE_KEY_PREFIX = 'character-session-';
+
+// [2026-10-20] 角色状态变更事件：任何状态落库路径（首轮初始化 / AI 每轮更新 / 清空重置 / 版本回退）
+// 派发后，StatePanel 监听并静默重拉快照，修复「数值更新后角色状态页签不及时刷新」的问题。
+export const CHARACTER_STATE_UPDATED_EVENT = 'creative-cafe:character-state-updated';
+
+function dispatchStateUpdated(chatId: string): void {
+  window.dispatchEvent(new CustomEvent(CHARACTER_STATE_UPDATED_EVENT, { detail: { chatId } }));
+}
 
 function getStoredConfig(characterCardId: string) {
   try {
@@ -578,6 +597,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   const messagesRef = useRef<ChatMessage[]>([]);
   const firstMessageSentRef = useRef(false);
   const initialContentRef = useRef('');
+  // 跨阶段世界书触发注入（Task 12.2）：上一轮回写后记录触发路径，本轮注入后即清空
+  const stateWorldBookTriggerRef = useRef<string[]>([]);
   const streamContentRef = useRef('');
   // 思考增量累积缓冲（Spec: reasoning-content-display-for-llamacpp / Task 2）
   // 与 streamContentRef 同构：engine.onReasoning 累积 delta.reasoning_content 全文，
@@ -754,26 +775,12 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
             await saveChatToStore(migratedMessages);
             addLog('[CharacterDialogueChat] migrated legacy image messages to imageAttachment format', 'info');
           }
-        } else if (characterInfo.first_mes && characterInfo.first_mes.trim()) {
-          console.log('[CharacterDialogueChat] Setting first_mes as initial message');
-          const firstMessage: ChatMessage = {
-            id: 'first-' + Date.now(),
-            role: 'assistant',
-            content: characterInfo.first_mes,
-            timestamp: Date.now(),
-            status: 'sent',
-            speakerName: characterInfo.characterCardName,
-          };
-          dispatch({ type: 'UPDATE_MESSAGES', messages: [firstMessage] });
-          messagesRef.current = [firstMessage];
-          await saveChatToStore([firstMessage]);
-          addLog(`[CharacterDialogueChat] First message loaded from character card (${characterInfo.first_mes.length} chars)`, 'info');
-        } else {
-          // 【Bug 修复】无聊天历史且无 first_mes 时，显式初始化 currentTestChat 为空对话占位对象。
-          // 否则 currentTestChat 永远为 null，sessionTraits 相关 action（分类选择框 / 新增 tag）
-          // 因 `if (!current) return` 静默 no-op，用户反馈「右侧角色特征分类选择框不生效 + 新增 tag 按钮不生效」。
-          // 占位对象 messages 为空数组（与实际状态一致），后续用户编辑特征时 setSessionTraits 会调
-          // saveTestChat 将其持久化到后端；用户发送首条消息时 saveChatToStore 也会正常工作。
+        } else if (isFirstRound(savedChat?.messages?.length ?? 0)) {
+          // 真首轮（chatId 消息数 = 0）：Spec: optimize-dialogue-state-system-and-coordination / Task 10.3
+          // 显式初始化空对话占位（sessionTraits action 依赖，原 Bug 修复逻辑保留），
+          // 打开强制人设选择弹窗（不可跳过）；first_mes 的加载延迟到
+          // handleFirstRoundPersonaSelected 完成人设匹配 + 状态初始值落库之后。
+          // 非首轮（已有历史）走上方分支，运行时状态从 per-chatId 存储加载（Task 9 注入层）。
           setCurrentTestChat({
             id: `temp-${characterInfo.creativeId}-${characterInfo.characterCardId}`,
             creativeId: characterInfo.creativeId,
@@ -783,7 +790,9 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
             createdAt: Date.now(),
             updatedAt: Date.now(),
           } as any);
-          addLog(`[CharacterDialogueChat] No chat history and no first_mes, showing empty state`, 'info');
+          setFirstRoundInitError(null);
+          setFirstRoundPersonaOpen(true);
+          addLog('[CharacterDialogueChat] 真首轮（消息数=0），打开强制人设选择弹窗（数值状态系统初始化）', 'info');
         }
       } catch (error) {
         addLog(`[CharacterDialogueChat] Failed to load chat history: ${error}`, 'error');
@@ -832,6 +841,111 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     }
     return setting.aiEngines[0] as AIEngineConfig;
   }, [setting]);
+
+  // ===== 首轮初始化：强制人设选择 + AI 人设匹配（Spec: optimize-dialogue-state-system-and-coordination / Task 10.3） =====
+  // 声明在 getActiveEngineConfig / saveChatToStore 之后（TDZ 依赖），loadChatHistory effect 先于本渲染
+  // 完成 store 置位（setFirstRoundPersonaOpen），本回调仅由弹窗点击触发。
+  const firstRoundPersonaOpen = useChatUIStore(s => s.firstRoundPersonaOpen);
+  const setFirstRoundPersonaOpen = useChatUIStore(s => s.setFirstRoundPersonaOpen);
+  const firstRoundInitBusy = useChatUIStore(s => s.firstRoundInitBusy);
+  const setFirstRoundInitBusy = useChatUIStore(s => s.setFirstRoundInitBusy);
+  const firstRoundInitError = useChatUIStore(s => s.firstRoundInitError);
+  const setFirstRoundInitError = useChatUIStore(s => s.setFirstRoundInitError);
+
+  /**
+   * 首轮人设选择完成回调：
+   * 1. 记录所选人设（非通用 → 更新 selectedPersonaId）
+   * 2. 通用人设 → neutral（角色卡默认值）；非通用 → AI 判定 conflict/compatible 并输出各键初始值
+   * 3. AI 调用失败/输出越界 → 回退角色卡默认值（不阻断对话）
+   * 4. 运行时状态初始值落库（per-chatId）
+   * 5. 加载 first_mes（首轮问候延迟到此，确保状态先于对话就绪）
+   */
+  const handleFirstRoundPersonaSelected = useCallback(async (persona: UserPersona | null) => {
+    const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+    if (persona && !persona.isGeneric && persona.id !== characterConfig?.selectedPersonaId) {
+      updateConfig({ selectedPersonaId: persona.id });
+    }
+    setFirstRoundInitBusy(true);
+    setFirstRoundInitError(null);
+    try {
+      // 角色状态定义（旧卡无 character_state 字段回退内置好感度态）
+      let defs: CharacterStateDef[] = [AFFINITY_STATE_DEF];
+      try {
+        const cardDefs = await characterService.getCharacterState(characterInfo.characterCardId);
+        if (Array.isArray(cardDefs) && cardDefs.length > 0) defs = cardDefs;
+      } catch { /* 回退内置好感度态 */ }
+
+      let values = defaultValuesFrom(defs);
+      let kind: PersonaMatchKind = 'neutral';
+      if (persona && !persona.isGeneric) {
+        const engineConfig = getActiveEngineConfig();
+        if (engineConfig) {
+          try {
+            const profile = `${characterInfo.personality || ''} ${characterInfo.scenario || ''}`.trim().slice(0, 500);
+            const prompt = buildPersonaMatchPrompt(
+              characterInfo.characterCardName || 'Character',
+              profile,
+              persona.name,
+              persona.description || '',
+              defs
+            );
+            const engine = new ChatEngine();
+            const text = await new Promise<string>((resolve) => {
+              let settled = false;
+              const done = (v: string) => { if (!settled) { settled = true; resolve(v); } };
+              engine.onError(() => done(''));
+              engine.onComplete((resp: AIResponse) => done(resp?.content || ''));
+              setTimeout(() => done(''), 30000);
+              engine.sendMessage(
+                [{ id: `persona-match-${Date.now()}`, role: 'user' as const, content: '请判定开局匹配关系并输出 JSON。', timestamp: Date.now() }],
+                prompt,
+                engineConfig
+              ).catch(() => done(''));
+            });
+            const parsed = parsePersonaMatchResult(text);
+            if (parsed) {
+              kind = parsed.kind;
+              values = validateMatchedInitialValues(defs, parsed.kind, parsed.values);
+            } else {
+              addLog('[CharacterDialogueChat] AI 人设匹配输出不可解析，回退角色卡默认初始值', 'warn');
+              setFirstRoundInitError('AI 人设匹配输出不可解析，已使用角色卡默认初始值');
+            }
+          } catch (matchErr) {
+            addLog(`[CharacterDialogueChat] AI 人设匹配失败，回退角色卡默认初始值: ${matchErr instanceof Error ? matchErr.message : String(matchErr)}`, 'warn');
+            setFirstRoundInitError('AI 人设匹配失败，已使用角色卡默认初始值');
+          }
+        }
+      }
+
+      // 运行时状态初始值落库（失败不阻断对话）
+      try {
+        await characterStateService.save({ chatId, values, updatedAt: Date.now() });
+        dispatchStateUpdated(chatId); // [2026-10-20] 通知 StatePanel 刷新
+      } catch (saveErr) {
+        addLog(`[CharacterDialogueChat] 状态初始值落库失败（不阻断对话）: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`, 'warn');
+      }
+
+      // first_mes 延迟到此处加载（状态先于对话就绪）
+      if (characterInfo.first_mes && characterInfo.first_mes.trim()) {
+        const firstMessage: ChatMessage = {
+          id: 'first-' + Date.now(),
+          role: 'assistant',
+          content: characterInfo.first_mes,
+          timestamp: Date.now(),
+          status: 'sent',
+          speakerName: characterInfo.characterCardName,
+        };
+        dispatch({ type: 'UPDATE_MESSAGES', messages: [firstMessage] });
+        messagesRef.current = [firstMessage];
+        await saveChatToStore([firstMessage]);
+        addLog(`[CharacterDialogueChat] First message loaded from character card (${characterInfo.first_mes.length} chars)`, 'info');
+      }
+      addLog(`[CharacterDialogueChat] 首轮初始化完成（匹配类型: ${kind}，初始值: ${JSON.stringify(values)}）`, 'info');
+    } finally {
+      setFirstRoundInitBusy(false);
+      setFirstRoundPersonaOpen(false);
+    }
+  }, [characterInfo, characterConfig, updateConfig, getActiveEngineConfig, dispatch, saveChatToStore, addLog, setFirstRoundInitBusy, setFirstRoundInitError, setFirstRoundPersonaOpen]);
 
   const { buildCompleteSystemPrompt, buildDialoguePrompt, buildContinuationPrompt } = usePromptBuilder(characterInfo, selectedPersona || undefined);
 
@@ -1259,6 +1373,94 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       ? globalSystemPrompt + '\n\n' + finalSystemPrompt
       : finalSystemPrompt;
 
+    // 结构化指令区开标签（Spec: propose-unified-prompt-structure-format / 阶段 4）
+    // 把后续所有指令层（状态驱动/叙事主动/长度/语言/辅助/表情/禁词/humanizer/风格规避）
+    // 包进 <instructions> 边界，与 <role_identity>（区 A）、<reference_materials readonly>（区 B）显式分离。
+    // 优先级顺序已在角色设定区 <priority_note>（primacy 位）声明，此处仅补指令栈结构边界。
+    effectiveSystemPrompt += '\n\n<instructions>';
+
+    // ==================== 提示词分层注入（Spec: optimize-dialogue-state-system-and-coordination / Task 2.4） ====================
+    // 六层优先级顺序（越靠前优先级越高，替换原 10+ 层无序追加）：
+    //   第 1 层 character-core       角色核心（finalSystemPrompt 内模板指令 + 角色上下文 + 人设 + 冲突处理规则）
+    //   第 2 层 state-driven         状态驱动（数值状态系统当前阶段行为指令）
+    //   第 3 层 narrative-agency     叙事主动性（主动推进剧情）
+    //   第 4 层 expression-style     表达风格（长度引导 / 语言 / 辅助模式 / 表情 / 禁词 / humanizer / 风格规避与创意轮换）
+    //   第 5 层 format               格式（对话引号 / 动作星号，已内嵌于第 1 层模板，injectDialogueFormatInstructions 守卫）
+    //   第 6 层 background-knowledge 背景知识（buildFinalSystemPrompt 区域 1/2/3，最低优先级，仅供参考）
+    // 【第 2 层：状态驱动】（Spec: optimize-dialogue-state-system-and-coordination / Task 9.3）
+    // 请求前加载角色卡状态定义（character_state 字段）与 per-chatId 运行时状态，
+    // 注入当前阶段行为指令 + 度量衡更新指令。仅 dialogue 模式（continuation 续写
+    // 需与原文风格一致，不附加状态标签指令）。加载失败不阻断对话（状态系统降级为无注入）。
+    // stateDefsForRound / stateRuntimeForRound 供 onComplete 闭包复用（回写链路）。
+    let stateDefsForRound: CharacterStateDef[] = [];
+    let stateRuntimeForRound: RuntimeState | null = null;
+    let stateMaxDeltaForRound = 10;
+    let stateDecayForRound: { enabled: boolean; step: number } | null = null;
+    let statePrevStages: Record<string, number> | null = null;
+    if (promptType === 'dialogue') {
+      const stateChatId = characterInfo.characterCardName || characterInfo.characterCardId;
+      try {
+        const cardDefs = await characterService.getCharacterState(characterInfo.characterCardId);
+        stateDefsForRound = Array.isArray(cardDefs) && cardDefs.length > 0
+          ? cardDefs
+          : [AFFINITY_STATE_DEF];
+        stateRuntimeForRound = await characterStateService.load(stateChatId, stateDefsForRound);
+        // 单轮 delta 钳制上限：全局设置 dialogueNaturalness.stateMaxDelta（默认 10）
+        stateMaxDeltaForRound = useSettingStore.getState().setting?.dialogueNaturalness?.stateMaxDelta ?? 10;
+        // 可选衰减（Task 12.4）：全局设置 dialogueNaturalness.stateDecay（默认关闭，步长 2）
+        const decayCfg = useSettingStore.getState().setting?.dialogueNaturalness?.stateDecay;
+        stateDecayForRound = decayCfg
+          ? { enabled: !!decayCfg.enabled, step: typeof decayCfg.step === 'number' && decayCfg.step > 0 ? decayCfg.step : 2 }
+          : null;
+        // 本轮更新前各键阶段索引（Task 12.2 跨阶段世界书触发判定用）
+        statePrevStages = {};
+        for (const d of stateDefsForRound) {
+          const v = stateRuntimeForRound?.values?.[d.key];
+          if (typeof v === 'number' && Number.isFinite(v)) statePrevStages[d.key] = stageIndex(v, getScale(d));
+        }
+        const behaviorPrompt = buildStateBehaviorPrompt(stateRuntimeForRound, stateDefsForRound);
+        if (behaviorPrompt) {
+          effectiveSystemPrompt += behaviorPrompt;
+        }
+        effectiveSystemPrompt += buildStateUpdateInstruction(stateMaxDeltaForRound, stateDefsForRound);
+        addLog(`[CharacterDialogueChat] 状态驱动层已注入（分层结构第 2 层，${stateDefsForRound.length} 个数值，maxDelta=${stateMaxDeltaForRound}）`, 'info');
+        // 跨阶段世界书触发注入（Task 12.2）：上一轮数值跨阶段触发的世界书，本轮强制注入后清空
+        if (stateWorldBookTriggerRef.current.length > 0) {
+          try {
+            const entriesByPath: Record<string, { name: string; content: string }[]> = {};
+            for (const wbPath of stateWorldBookTriggerRef.current) {
+              // H1：渲染层经 characterChatService.worldBook 封装走 IPC worldBook:read（禁直接 import 主进程 service）
+              const wbData = await worldBookService.read(wbPath);
+              if (wbData?.entries && typeof wbData.entries === 'object') {
+                const entries = Object.values(wbData.entries).map((e: any) => ({
+                  name: String(e?.name || e?.key || ''),
+                  content: String(e?.content || ''),
+                })).filter((e: { name: string; content: string }) => e.content.trim());
+                if (entries.length > 0) entriesByPath[wbPath] = entries;
+              }
+            }
+            const triggerPrompt = buildTriggeredWorldBookPrompt(entriesByPath);
+            if (triggerPrompt) {
+              effectiveSystemPrompt += triggerPrompt;
+              addLog(`[CharacterDialogueChat] 跨阶段世界书已强制注入（${stateWorldBookTriggerRef.current.length} 条路径）`, 'info');
+            }
+          } catch (wbErr) {
+            addLog(`[CharacterDialogueChat] 跨阶段世界书读取失败（跳过注入）: ${wbErr instanceof Error ? wbErr.message : String(wbErr)}`, 'warn');
+          }
+          stateWorldBookTriggerRef.current = [];
+        }
+      } catch (stateErr) {
+        addLog(`[CharacterDialogueChat] 状态系统加载失败，本轮跳过状态注入: ${stateErr instanceof Error ? stateErr.message : String(stateErr)}`, 'warn');
+      }
+    }
+
+    // 【第 3 层：叙事主动性】（根因 R2 修复：原管线无任何主动推进指令，剧情完全依赖用户引导）
+    {
+      const charName = characterInfo.characterCardName || 'Character';
+      effectiveSystemPrompt += buildNarrativeAgencyPrompt(charName);
+      addLog('[CharacterDialogueChat] 叙事主动性层已注入（分层结构第 3 层）', 'info');
+    }
+
     // Spec: fix-ai-response-length-degradation / Task 3.4 + Task 4.2
     // 注入回复长度引导约束：读取 customParameters.min_response_chars（默认 300），
     // 并基于 responseLengthHistoryRef 判定是否启用强化模式（连续 3 轮短回复时 strengthenLength=true）。
@@ -1358,6 +1560,9 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       const rotationSeed = hashString(lastUserMessage) + (dedupConfig?.retryCount ?? 0) * 97;
       effectiveSystemPrompt += buildCreativeRotationPrompt(rotationSeed);
     }
+
+    // 结构化指令区闭合标签（Spec: propose-unified-prompt-structure-format / 阶段 4）
+    effectiveSystemPrompt += '\n</instructions>';
 
     // Debug: 显示提示词末尾（背景知识注入位置）
     const promptTail = effectiveSystemPrompt.substring(Math.max(0, effectiveSystemPrompt.length - 500));
@@ -1608,25 +1813,43 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       {
         const assistModeNow = characterConfig?.customParameters?.assist_mode === true;
         const contentUpper = finalContent.toUpperCase();
+        // 【debug: dialogue-state-tag-loss】STATE_UPDATE 与表情/选项同等纳入补发检测——
+        //   真实日志（ai-service_20261019_154224.log）证明主回复可能 0 标签（finish=stop），
+        //   原补发只救表情+选项、漏状态更新标签，导致数值系统每轮停摆。此处把状态标签补进兜底集合。
+        const stateDrivenNow = promptType === 'dialogue' && stateDefsForRound.length > 0;
+        const missingStateUpdate = stateDrivenNow && !contentUpper.includes('STATE_UPDATE');
         const missingExpression = !contentUpper.includes('EXPRESSION');
         const missingOptions = assistModeNow && !contentUpper.includes('OPTIONS');
-        if (missingExpression || missingOptions) {
+        if (missingExpression || missingOptions || missingStateUpdate) {
           if (finishReason === 'length') {
             addLog('[CharacterDialogueChat] 标签缺失定性：输出预算截断（finish_reason=length）导致标签丢失，不发起补发。建议提升 max_tokens 或请求级关闭思考', 'warn');
           } else {
-            addLog(`[CharacterDialogueChat] 标签缺失定性：模型未生成（缺表情=${missingExpression}, 缺选项=${missingOptions}），发起一次标签补发`, 'warn');
+            addLog(`[CharacterDialogueChat] 标签缺失定性：模型未生成（缺表情=${missingExpression}, 缺选项=${missingOptions}, 缺状态=${missingStateUpdate}），发起一次标签补发`, 'warn');
             try {
               const availableEmotionKeys = useExpressionStore.getState().getAvailableEmotionKeys();
               const contentTail = finalContent.substring(Math.max(0, finalContent.length - 400));
               const repairUserParts: string[] = [
                 '以下是一段 AI 回复的结尾，它缺少系统要求的标签。请只输出标签行，不要输出任何正文、解释或其他文字：',
                 '',
-                '1. 必须输出表情标签：<<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>>',
-                `   情绪键名必须从中选择：${availableEmotionKeys.join(', ')}（情绪中性时用 neutral）`,
               ];
+              // 按 STATE_UPDATE → 选项 → 表情 的末尾顺序编号，与【系统提醒】声明的标签集合对齐
+              let repairStep = 1;
+              if (missingStateUpdate) {
+                const stateLabels = stateDefsForRound.map(d => `${d.label}(${d.key})`).join('、');
+                repairUserParts.push(
+                  `${repairStep++}. 必须输出状态更新标签：<<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>`,
+                  `   可调整的键：${stateLabels}（本轮剧情无实质影响的键值输出 none）`,
+                );
+              }
               if (missingOptions) {
                 repairUserParts.push(
-                  '2. 必须输出选项块：<<<SUGGESTED_OPTIONS>>> 换行 3 个选项（每行一个） 换行 <<<END_OPTIONS>>>',
+                  `${repairStep++}. 必须输出选项块：<<<SUGGESTED_OPTIONS>>> 换行 3 个选项（每行一个） 换行 <<<END_OPTIONS>>>`,
+                );
+              }
+              if (missingExpression) {
+                repairUserParts.push(
+                  `${repairStep++}. 必须输出表情标签：<<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>>`,
+                  `   情绪键名必须从中选择：${availableEmotionKeys.join(', ')}（情绪中性时用 neutral）`,
                 );
               }
               repairUserParts.push('', '--- 回复结尾 ---', contentTail);
@@ -1647,11 +1870,15 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
                   repairConfig
                 ).catch(() => done(null));
               });
-              if (repairText && repairText.toUpperCase().includes('EXPRESSION')) {
+              const repairUpper = (repairText || '').toUpperCase();
+              const repairedState = missingStateUpdate && repairUpper.includes('STATE_UPDATE');
+              const repairedOptions = missingOptions && repairUpper.includes('OPTIONS');
+              const repairedExpression = missingExpression && repairUpper.includes('EXPRESSION');
+              if (repairText && (repairedState || repairedOptions || repairedExpression)) {
                 finalContent = `${finalContent}\n\n${repairText.trim()}`;
-                addLog(`[CharacterDialogueChat] 标签补发成功（${repairText.trim().length} chars），已追加至正文交由解析器处理`, 'info');
+                addLog(`[CharacterDialogueChat] 标签补发成功（状态=${repairedState}, 选项=${repairedOptions}, 表情=${repairedExpression}，${repairText.trim().length} chars），已追加至正文交由解析器处理`, 'info');
               } else {
-                addLog('[CharacterDialogueChat] 标签补发失败或仍无标签，保持现状（不循环重试）', 'warn');
+                addLog(`[CharacterDialogueChat] 标签补发失败或仍缺标签（需补: 状态=${missingStateUpdate}, 选项=${missingOptions}, 表情=${missingExpression}），保持现状（不循环重试）`, 'warn');
               }
             } catch (repairErr) {
               addLog(`[CharacterDialogueChat] 标签补发异常: ${repairErr instanceof Error ? repairErr.message : 'Unknown error'}`, 'warn');
@@ -1660,105 +1887,68 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         }
       }
 
-      // ===== 辅助模式：解析推荐选项（Spec: add-assist-mode-options） =====
-      // 【重点标记】修复：原仅匹配 HTML 注释格式，多数 AI 模型不生成 HTML 注释导致功能失效。
-      // 改用多格式容错匹配：优先匹配 <<<SUGGESTED_OPTIONS>>> 文本标记格式，
-      // 回退匹配 HTML 注释、纯标签、方括号等变体。
-      // 【重点标记】修复：增加对缺少结束标记的半截选项块的容错提取，
-      // 以及更多编号格式（①②③、-、*、()等）的支持。
+      // ===== 标签效果统一执行：选项 → 表情 → 状态（Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 6） =====
+      // 原三处手写"解析标签 → 剥离 → 应用/落库"收敛为 TagEffect + runTagEffects（见 tagEffects.ts）。
+      // 注册顺序与迁移前一致（options → expression → state），逐层剥离，前一 effect 的 cleanedContent 作为后一输入。
+      //   - optionsEffect：仅辅助模式开启时注册（原 if (assistModeEnabled) 门控）
+      //   - expressionEffect：表情系统永久开启，始终注册（原无条件块）
+      //   - stateEffect：仅 dialogue 轮且存在状态定义时注册（原 if (promptType==='dialogue' && stateDefsForRound.length>0) 门控）
+      // 跨标签污染守卫已内建于 parseExpressionFromContent / parseStateUpdateTag，复用原解析器即保留。
+      // 剥离标志 optionsStripped/emotionStripped/stateTagStripped 由 runTagEffects 汇总，供下方内容保护检查跳过。
+      // suggestedOptions/parsedEmotion 经 applyOptions/applyExpression 回写，供消息更新与持久化。
+      // 下方 tableEdit（8 种正则 + 异步整理）较复杂，暂不迁移，作为后续 TagEffect 扩展点。
       let suggestedOptions: string[] = [];
-      const assistModeEnabled = characterConfig?.customParameters?.assist_mode === true;
-      if (assistModeEnabled) {
-        // 多格式正则匹配，按优先级排列
-        const optionPatterns = [
-          // 主格式：<<<SUGGESTED_OPTIONS>>> ... <<<END_OPTIONS>>>
-          { regex: /<<<SUGGESTED_OPTIONS>>>\s*([\s\S]*?)<<<END_OPTIONS>>>/i, name: 'text-marker' },
-          // 容错：仅有开始标记 <<<SUGGESTED_OPTIONS>>> 到文本末尾（AI 遗漏结束标记或被截断）
-          { regex: /<<<SUGGESTED_OPTIONS>>>\s*([\s\S]*?)$/i, name: 'text-marker-unclosed' },
-          // ⚠️【重点标记 - Bug 修复 - SSE 跨 chunk 标签损坏防御】
-          // 兜底：匹配含 OPTIONS 关键字的损坏 <<<...>>> 标记（如 <<<SUGGED_OPTIONS>>>）
-          // 根因已在 ChatEngine.handleStream 修复，此处为防御性兜底处理旧消息
-          { regex: /<<<[^>]*OPTIONS[^>]*>>>\s*([\s\S]*?)<<<[^>]*END[^>]*OPTIONS[^>]*>>>/i, name: 'text-marker-corrupted' },
-          { regex: /<<<[^>]*OPTIONS[^>]*>>>\s*([\s\S]*?)$/i, name: 'text-marker-corrupted-unclosed' },
-          // 兼容旧格式：<!-- <suggestedOptions> ... </suggestedOptions> -->
-          { regex: /<!--\s*<suggestedOptions>([\s\S]*?)<\/suggestedOptions>\s*-->/i, name: 'html-comment' },
-          // 容错：仅有 <suggestedOptions> 开始标签到末尾
-          { regex: /<suggestedOptions>([\s\S]*?)$/i, name: 'plain-tag-unclosed' },
-          // 兼容变体：纯标签 <suggestedOptions> ... </suggestedOptions>
-          { regex: /<suggestedOptions>([\s\S]*?)<\/suggestedOptions>/i, name: 'plain-tag' },
-          // 兼容变体：方括号 [suggested_options] ... [/suggested_options]
-          { regex: /\[suggested_options\]\s*([\s\S]*?)\[\/suggested_options\]/i, name: 'bracket-tag' },
-        ];
-
-        let matchedOptions: string | null = null;
-        let matchedPatternName = '';
-        let matchedFullText = '';
-        for (const pattern of optionPatterns) {
-          pattern.regex.lastIndex = 0;
-          const m = finalContent.match(pattern.regex);
-          if (m) {
-            matchedOptions = m[1];
-            matchedFullText = m[0];
-            matchedPatternName = pattern.name;
-            break;
-          }
-        }
-
-        if (matchedOptions) {
-          // 解析选项行，支持多种编号格式：1. / 1) / ① / - / * / ()
-          suggestedOptions = matchedOptions
-            .split('\n')
-            .map(line => line
-              .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, '')
-              .replace(/^\d+[\.\)、\)]\s*/, '')
-              .replace(/^[-\*]\s*/, '')
-              .replace(/^\(\d+\)\s*/, '')
-              .trim()
-            )
-            .filter(line => line.length > 0 && !/^<<<|^<!--|^<suggestedOptions|^<\/suggestedOptions|^\[\/?suggested|^<<<END/i.test(line))
-            .slice(0, 3);
-          // 从显示内容和最终内容中剥离选项块
-          finalContent = finalContent.replace(matchedFullText, '').trim();
-          // 【重点标记】修复：设置 optionsStripped 标志，供后续内容保护检查跳过此场景，
-          // 否则剥离后 displayContent 变短会触发内容保护检查导致状态不更新、UI 卡死。
-          optionsStripped = true;
-          addLog(`[CharacterDialogueChat] 辅助模式：通过 [${matchedPatternName}] 格式解析到 ${suggestedOptions.length} 个推荐选项`, 'info');
-        } else {
-          addLog(`[CharacterDialogueChat] 辅助模式已开启但未匹配到选项块，回复末尾 200 字: ${finalContent.substring(Math.max(0, finalContent.length - 200))}`, 'warn');
-        }
-      }
-
-      // ===== 表情显示：解析情绪标记（Spec: add-character-expression-system / Task 9.3 + 9.4 + 9.5） =====
-      // 【重点标记】修复：增加 emotionStripped 标志，供后续内容保护检查跳过此场景，
-      // 否则剥离标记后 displayContent 变短会触发内容保护检查导致状态不更新、UI 卡死。
-      // 模式参照 thinkTagsStripped / optionsStripped。
-      // 【重点标记 - 反复修复】增强诊断日志：返回 matchedPattern 用于定位正则匹配情况，
-      // 解决用户反复反馈"从第 3 条消息起表情渲染失效"时无法定位根因的问题。
-      let emotionStripped = false;
       let parsedEmotion: string | null = null;
-      // 表情系统永久开启，始终解析表情标记
-      {
-        const { emotion, cleanedContent, matchedPattern } = parseExpressionFromContent(finalContent);
-        if (emotion) {
-          parsedEmotion = emotion;
-          const beforeStripLen = finalContent.length;
-          finalContent = cleanedContent;
-          if (finalContent.length !== beforeStripLen) {
-            emotionStripped = true;
+      let emotionStripped = false;
+      let stateTagStripped = false;
+      const assistModeEnabled = characterConfig?.customParameters?.assist_mode === true;
+      const tagEffectsList: TagEffect<any>[] = [];
+      if (assistModeEnabled) tagEffectsList.push(optionsEffect);
+      tagEffectsList.push(expressionEffect);
+      if (promptType === 'dialogue' && stateDefsForRound.length > 0) tagEffectsList.push(stateEffect);
+      const { cleanedContent, strippedFlags } = await runTagEffects(finalContent, tagEffectsList, {
+        chatId: characterInfo.characterCardName || characterInfo.characterCardId,
+        addLog,
+        stateDefs: stateDefsForRound,
+        stateMaxDelta: stateMaxDeltaForRound,
+        stateDecay: stateDecayForRound,
+        statePrevValues: stateRuntimeForRound?.values,
+        characterStateUpdate: (cid, defs, deltas, maxDelta, decay) =>
+          characterStateService.update(cid, defs, deltas, maxDelta, decay),
+        onStateApplied: (_prevValues, newValues) => {
+          // [2026-10-20] 每轮 AI 状态更新落库后通知 StatePanel 实时刷新
+          dispatchStateUpdated(characterInfo.characterCardName || characterInfo.characterCardId);
+          // 跨阶段世界书触发（Task 12.2）：本轮数值跨阶段且配置了关联世界书 → 记录路径，下一轮强制注入
+          if (statePrevStages) {
+            const triggerPaths = triggeredWorldBookPaths(
+              stateDefsForRound,
+              stateRuntimeForRound?.values ?? {},
+              newValues
+            );
+            if (triggerPaths.length > 0) {
+              stateWorldBookTriggerRef.current = triggerPaths;
+              addLog(`[CharacterDialogueChat] 状态跨阶段触发世界书（${triggerPaths.length} 条），下轮强制注入: ${triggerPaths.join(', ')}`, 'info');
+            }
           }
-          addLog(`[CharacterDialogueChat] 表情系统：解析到情绪键 "${emotion}"（匹配模式: ${matchedPattern}）`, 'info');
-        } else {
-          // 【重点标记 - 反复修复】详细诊断日志：输出末尾 300 字 + 是否含 EXPRESSION 字样
-          // 用于区分"AI 未生成标记"和"生成了标记但正则未匹配"两种场景
-          const tailContent = finalContent.substring(Math.max(0, finalContent.length - 300));
-          const hasExpressionKeyword = finalContent.includes('EXPRESSION') || finalContent.includes('expression');
-          addLog(
-            `[CharacterDialogueChat] 未匹配到情绪标记，回退默认表情。` +
-            `含 EXPRESSION 关键字: ${hasExpressionKeyword}，回复末尾 300 字: ${JSON.stringify(tailContent)}`,
-            'warn'
-          );
-          console.warn('[ExpressionParse] 未匹配到情绪标记。末尾 300 字:', JSON.stringify(tailContent));
-        }
+        },
+        applyExpression: (emotion) => { parsedEmotion = emotion; },
+        applyOptions: (options) => { suggestedOptions = options; },
+      });
+      finalContent = cleanedContent;
+      optionsStripped = strippedFlags.includes('options');
+      emotionStripped = strippedFlags.includes('emotion');
+      stateTagStripped = strippedFlags.includes('stateTag');
+      // 【重点标记 - 反复修复】诊断日志：未匹配到情绪标记时输出末尾 300 字 + 是否含 EXPRESSION 字样，
+      // 用于区分"AI 未生成标记"与"生成了标记但正则未匹配"两种场景（迁移前位于表情块内，现迁移至此）。
+      if (parsedEmotion === null) {
+        const tailContent = finalContent.substring(Math.max(0, finalContent.length - 300));
+        const hasExpressionKeyword = finalContent.includes('EXPRESSION') || finalContent.includes('expression');
+        addLog(
+          `[CharacterDialogueChat] 未匹配到情绪标记，回退默认表情。` +
+          `含 EXPRESSION 关键字: ${hasExpressionKeyword}，回复末尾 300 字: ${JSON.stringify(tailContent)}`,
+          'warn'
+        );
+        console.warn('[ExpressionParse] 未匹配到情绪标记。末尾 300 字:', JSON.stringify(tailContent));
       }
 
       // ===== 异步整理模式：检测并执行tableEdit命令（保留原始内容，HTML注释对用户不可见） =====
@@ -2088,7 +2278,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       const stopTruncated = existingContent.length > 0
         && displayContent.length < existingContent.length
         && displayContent.length >= existingContent.length * 0.3;
-      if (!isAsyncMode && !thinkTagsStripped && !optionsStripped && !emotionStripped && !stopTruncated && existingContent.length > 0 && displayContent.length < existingContent.length) {
+      if (!isAsyncMode && !thinkTagsStripped && !optionsStripped && !emotionStripped && !stateTagStripped && !stopTruncated && existingContent.length > 0 && displayContent.length < existingContent.length) {
         addLog(`[CharacterDialogueChat] Content protection: preventing content loss (${existingContent.length} -> ${displayContent.length})`, 'error');
         return;
       }
@@ -2352,13 +2542,22 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     //（模板曾禁止标签但表情提示词要求输出）。
     if ((promptType === 'dialogue' || promptType === 'continuation') && messagesToSendFinal.length > 0) {
       const assistModeEnabled = characterConfig?.customParameters?.assist_mode === true;
-      const tagReminderParts: string[] = [
-        '\n\n【系统提醒】请在回复正文末尾严格按格式输出 <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>> 标签。',
-      ];
-      if (assistModeEnabled) {
-        tagReminderParts.push('并在表情标签之前输出 <<<SUGGESTED_OPTIONS>>> 选项块（3个选项，含 <<<END_OPTIONS>>> 结束标记）。');
+      // 【Spec: fix-dialogue-wildcard-and-state-update-tags / Task 2】按"回复末尾标签顺序"构造提醒：
+      //   STATE_UPDATE → 选项（辅助模式）→ 表情，只列实际启用的标签。
+      //   此前提醒只提表情+选项、漏了 STATE_UPDATE——推理模型遵循最近一条消息的线索，
+      //   于是只输出表情+选项、丢弃 STATE_UPDATE。把 STATE_UPDATE 纳入同一末尾顺序提醒后，
+      //   三类标签每轮稳定返回。stateDrivenEnabled 用第 1877 行同款判定（dialogue 且存在状态定义；
+      //   dialogue 模式下 stateDefsForRound 至少含默认 affinity，恒非空）。
+      const stateDrivenEnabled = promptType === 'dialogue' && stateDefsForRound.length > 0;
+      const tagOrder: string[] = [];
+      if (stateDrivenEnabled) {
+        tagOrder.push('状态更新标签 <<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>（无实质影响时键值输出 none）');
       }
-      const tagReminder = tagReminderParts.join('');
+      if (assistModeEnabled) {
+        tagOrder.push('选项块 <<<SUGGESTED_OPTIONS>>>…<<<END_OPTIONS>>>（3个选项，含结束标记）');
+      }
+      tagOrder.push('表情标签 <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>>');
+      const tagReminder = '\n\n【系统提醒】请在回复正文末尾严格按以下顺序、严格格式逐行输出启用的标签（每个标签单独成行，不要额外解释）：\n' + tagOrder.map((t, i) => `${i + 1}. ${t}`).join('\n');
 
       // 找到最后一条 user 消息并追加提醒
       let lastUserIdx = -1;
@@ -2375,7 +2574,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
           ...lastMsg,
           content: lastMsg.content + tagReminder,
         };
-        addLog(`[CharacterDialogueChat] 已注入标签输出提醒到末尾 user 消息 (${tagReminder.length} chars, assistMode=${assistModeEnabled})`, 'info');
+        addLog(`[CharacterDialogueChat] 已注入标签输出提醒到末尾 user 消息 (${tagReminder.length} chars, stateUpdate=${stateDrivenEnabled}, assistMode=${assistModeEnabled})`, 'info');
       }
     }
 
@@ -2400,6 +2599,27 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         };
         addLog(`[Compliance] 违规反馈已注入到末尾 user 消息 (${dedupConfig.complianceFeedback.length} chars)`, 'info');
       }
+    }
+
+    // 【{{char}}/{{user}} 单一权威替换点】（Spec: unify-prompt-injection-and-remove-dead-pipeline，2026-10-19）
+    // 这是渲染进程对 {{char}}/{{user}} 通配符的【唯一】替换位置——统一语义为「发送前替换变量」，
+    // 覆盖所有来源：模板输出（replaceVariables 对未声明 {{char}} 保留待替换）+ 硬编码回退
+    // （promptAssembly.ts 的 {{char}} 字面量）+ 角色卡正文 + 世界书 + 引擎 sp（本进程副本）。
+    // 分工契约：本处处理渲染进程能拿到 charName/userName 的全部文本；主进程 AIService.enrichSystemPrompt
+    // 仅对 config.systemPrompt 这份「跨进程副本」做正则反推兜底替换（它拿不到角色名）。二者非重复，
+    // 是同一「替换变量」语义下按进程边界的分工。用 split/join 做字面替换，避免角色名含正则元字符的转义问题。
+    {
+      const charNameForReplace = characterInfo.characterCardName || 'Character';
+      const userNameForReplace = selectedPersona?.name || 'User';
+      const hasWildcard = (s: string): boolean => s.includes('{{char}}') || s.includes('{{user}}');
+      const replaceWildcards = (s: string): string =>
+        s.split('{{char}}').join(charNameForReplace).split('{{user}}').join(userNameForReplace);
+      if (hasWildcard(effectiveSystemPrompt)) {
+        effectiveSystemPrompt = replaceWildcards(effectiveSystemPrompt);
+      }
+      messagesToSendFinal = messagesToSendFinal.map(m =>
+        typeof m.content === 'string' && hasWildcard(m.content) ? { ...m, content: replaceWildcards(m.content) } : m
+      );
     }
 
     try {
@@ -3073,8 +3293,22 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       previousResponse: existingMessage.content || '',
     };
 
+    // ===== 数值状态跟随回退（Spec: add-state-version-rollback / Task 4）=====
+    // 重新生成某条 assistant 消息前，把状态回退到该消息所在轮次之前（即上一条消息时间点），
+    // 使重生成从干净的状态点出发。与表格行为解耦（本路径本就不回退表格）。
+    {
+      const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+      const lastTs = messagesBeforeRetry.length > 0 ? messagesBeforeRetry[messagesBeforeRetry.length - 1].timestamp : undefined;
+      await restoreStateSnapshot(
+        chatId,
+        { targetTimestamp: lastTs },
+        { restoreFromVersion: (cid, opts) => characterStateService.restoreFromVersion(cid, opts), addLog }
+      );
+      dispatchStateUpdated(chatId); // [2026-10-20] 回退后通知 StatePanel 刷新
+    }
+
     await requestAIResponse(messagesBeforeRetry, messageId, '', 'dialogue', dedupConfig);
-  }, [state.isStreaming, requestAIResponse]);
+  }, [state.isStreaming, requestAIResponse, characterInfo, addLog]);
 
   const clearChat = useCallback(async () => {
     if (state.isStreaming) {
@@ -3088,8 +3322,19 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     messagesRef.current = [];
     await saveChatToStore([]);
     addLog('[CharacterDialogueChat] Chat cleared', 'info');
+    // 新对话状态重置（Task 12.3）：清空历史后运行时状态回退角色卡默认初始值（失败不阻断）
+    try {
+      const stateChatId = characterInfo.characterCardName || characterInfo.characterCardId;
+      const cardDefs = await characterService.getCharacterState(characterInfo.characterCardId);
+      const resetDefs = Array.isArray(cardDefs) && cardDefs.length > 0 ? cardDefs : [AFFINITY_STATE_DEF];
+      await characterStateService.reset(stateChatId, resetDefs);
+      addLog('[CharacterDialogueChat] 状态系统已重置为角色卡默认初始值（新对话）', 'info');
+      dispatchStateUpdated(stateChatId); // [2026-10-20] 重置后通知 StatePanel 刷新
+    } catch (stateResetErr) {
+      addLog(`[CharacterDialogueChat] 状态重置失败（不阻断清空）: ${stateResetErr instanceof Error ? stateResetErr.message : String(stateResetErr)}`, 'warn');
+    }
     message.success('对话已清空');
-  }, [state.isStreaming, getActiveEngineConfig, saveChatToStore, addLog]);
+  }, [state.isStreaming, getActiveEngineConfig, saveChatToStore, addLog, characterInfo]);
 
   // Task 21: 清除错误状态（错误恢复 UI 的「关闭」按钮使用）
   const clearError = useCallback(() => {
@@ -3366,6 +3611,15 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       { memoryService, fetchMemoryTableData, addLog }
     );
 
+    // ===== 数值状态跟随回退（Spec: add-state-version-rollback / Task 4）=====
+    // 按目标消息时间戳取该点之前最近的数值版本快照并写回，与表格回退并列、互不阻塞。
+    await restoreStateSnapshot(
+      chatId,
+      { versionIndex: versionIndexRef.current, targetTimestamp: targetMessage.timestamp },
+      { restoreFromVersion: (cid, opts) => characterStateService.restoreFromVersion(cid, opts), addLog }
+    );
+    dispatchStateUpdated(chatId); // [2026-10-20] 回退后通知 StatePanel 刷新
+
     return rolledBackContent;
   }, [state.isStreaming, cancelRequest, saveChatToStore, addLog, characterInfo, fetchMemoryTableData]);
 
@@ -3587,6 +3841,15 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         { memoryService, fetchMemoryTableData, addLog }
       );
 
+      // ===== 数值状态跟随回退（Spec: add-state-version-rollback / Task 4）=====
+      // 状态版本按 timestamp 记录（无 versionLinkId），故用版本时间戳走 restoreAt 取该点之前最近快照。
+      await restoreStateSnapshot(
+        chatId,
+        { targetTimestamp: versionData.timestamp },
+        { restoreFromVersion: (cid, opts) => characterStateService.restoreFromVersion(cid, opts), addLog }
+      );
+      dispatchStateUpdated(chatId); // [2026-10-20] 回退后通知 StatePanel 刷新
+
       const newEmptyMessage = buildPendingAssistantMessage(characterInfo.characterCardName);
 
       messagesRef.current = [...messagesBeforeRetry, newEmptyMessage];
@@ -3800,6 +4063,11 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     tokenUsage: state.tokenUsage,
     compressContext,
     isCompressing,
+    // 首轮初始化（Spec: optimize-dialogue-state-system-and-coordination / Task 10）
+    firstRoundPersonaOpen,
+    firstRoundInitBusy,
+    firstRoundInitError,
+    handleFirstRoundPersonaSelected,
   };
 }
 

@@ -7,6 +7,8 @@ import { useCharacterAIOperations } from './hooks/useCharacterAIOperations';
 import { useCharacterCardAssistant } from './hooks/useCharacterCardAssistant';
 import CharacterCardAssistant from './CharacterCardAssistant';
 import AssetManagerModal from './CharacterDialogueChat/AssetManagerModal';
+import CharacterStateConfigPanel, { AFFINITY_STATE_DEF } from './CharacterStateConfigPanel';
+import type { CharacterStateDef } from '@shared/characterState/types';
 import type { AIEngine } from '../../types/setting';
 
 /**
@@ -139,6 +141,28 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
       setImageChanged(false);
     }
   }, [open]);
+
+  // 角色状态配置（Spec: optimize-dialogue-state-system-and-coordination / Task 8.3-8.4）
+  // 打开弹窗时从角色卡读取 character_state 字段（raw 通道，绕过 toSpecV3 白名单）；
+  // 新建卡或旧卡无该字段时回退为内置好感度态，保存时统一写回角色卡。
+  const [characterStateDefs, setCharacterStateDefs] = useState<CharacterStateDef[]>([]);
+
+  useEffect(() => {
+    if (!open) {
+      setCharacterStateDefs([]);
+      return;
+    }
+    if (editingItem?.path) {
+      window.electronAPI.character.getCharacterState(editingItem.path)
+        .then((defs) => {
+          setCharacterStateDefs(Array.isArray(defs) && defs.length > 0 ? defs : [AFFINITY_STATE_DEF]);
+        })
+        .catch(() => setCharacterStateDefs([AFFINITY_STATE_DEF]));
+    } else {
+      // 新建角色卡：展示内置好感度态作为默认配置，用户可在保存前编辑
+      setCharacterStateDefs([AFFINITY_STATE_DEF]);
+    }
+  }, [open, editingItem?.path]);
 
   const aiOps = useCharacterAIOperations({
     formValues,
@@ -281,6 +305,10 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
           const relationsResult = await window.electronAPI.character.setWorldBookRelations(fullPath, relationsToSave);
           addLog(`[Character] setWorldBookRelations 返回结果: ${JSON.stringify(relationsResult)}`);
 
+          addLog(`[Character] 步骤5: 保存角色状态配置...`);
+          const stateResult = await window.electronAPI.character.setCharacterState(fullPath, characterStateDefs);
+          addLog(`[Character] setCharacterState 返回: ${JSON.stringify(stateResult)}`);
+
           addLog(`[Character] === 新建角色卡流程完成 ===`, 'info');
           message.success('角色卡创建成功');
 
@@ -346,6 +374,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
           filterTags: rel.filterTags
         }));
         await window.electronAPI.character.setWorldBookRelations(editingItem.path, relationsToSave);
+        await window.electronAPI.character.setCharacterState(editingItem.path, characterStateDefs);
 
         addLog(`[Character] 角色卡编辑保存成功: ${editingItem.name}`, 'info');
         message.success('编辑成功');
@@ -379,7 +408,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
       }
     }
   }, [
-    addLog, characterDir, editingContent, editingItem, formValues, imageChanged, onSaved,
+    addLog, characterDir, characterStateDefs, editingContent, editingItem, formValues, imageChanged, onSaved,
     originalValues, setEditingContent, setEditingItem, setFormValues,
     setOriginalValues, setUploadedImage, setUploadedImageName, uploadedImage,
     uploadedImageName, worldBookRelations,
@@ -737,6 +766,29 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     />
                   </div>
                 </div>
+              ),
+            },
+            {
+              key: 'state',
+              label: <span><RobotOutlined /> 状态配置</span>,
+              children: (
+                <CharacterStateConfigPanel
+                  value={characterStateDefs}
+                  onChange={setCharacterStateDefs}
+                  getActiveEngineConfig={getActiveEngineConfig}
+                  addLog={addLog}
+                  characterCardContext={editingItem?.path ? [
+                    formValues.name && `角色名称：${formValues.name}`,
+                    formValues.nickname && `昵称：${formValues.nickname}`,
+                    formValues.description && `描述：${formValues.description}`,
+                    formValues.personality && `个性：${formValues.personality}`,
+                    formValues.scenario && `场景：${formValues.scenario}`,
+                    formValues.first_mes && `开场白：${formValues.first_mes}`,
+                    formValues.mes_example && `示例对话：${formValues.mes_example}`,
+                    formValues.creator_notes && `创建者笔记：${formValues.creator_notes}`,
+                    formValues.tags && `标签：${formValues.tags}`,
+                  ].filter(Boolean).join('\n\n') : undefined}
+                />
               ),
             },
             {

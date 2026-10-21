@@ -173,6 +173,21 @@ deleteRow(表格索引, 行索引)
   // 动态追加表格结构信息（不纳入模板）
   let instructions = `\n\n` + baseInstructions;
 
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 4.2
+  // ⚠️【重点标记】事件行合并规则——动态追加而非写入模板，原因：
+  // mergeNewDefaultTemplates 不更新数据库中已存在的模板，存量会话的
+  // creative-chat.async-table-instructions 模板永远停留在旧版，只有代码侧
+  // 动态追加才能保证全量生效（与 stripLegacyDialogueRuleBlocks 同一策略）。
+  // 根因 R4 修复：原"增量更新策略"只覆盖同名实体/唯一 ID 匹配，
+  // 事件类记录（"朱迪调查案件"→"朱迪继续调查"）每次进展都 insertRow 追加新行，
+  // 事件表格无限膨胀且信息碎片化。
+  instructions += `\n\n【事件类记录合并规则 - 必须遵守】
+事件/互动类表格（社交表格、事件表格）中的记录具有时间延续性，必须合并而非追加：
+1. 当前消息描述的事件是表格中已有事件的延续、进展或后续（同一事件的后续阶段，如"开始调查"→"调查有新发现"→"案件告破"）时，必须用 updateRow 更新原事件行的描述与结果字段，禁止 insertRow 追加新行
+2. 只有与已有事件无延续关系的全新事件，才允许 insertRow 创建新记录
+3. 合并时保留事件最初的时间字段，更新描述、结果、影响等随进展变化的字段
+4. 判断依据：事件名高度相似、参与人相同、且描述存在因果或时序延续关系 → 同一事件，必须 updateRow 合并`;
+
   // 追加表格模板结构信息
   if (tableStructure && tableStructure.sheets && tableStructure.sheets.length > 0) {
     instructions += `\n\n【表格模板结构】\n`;
@@ -241,7 +256,10 @@ deleteRow(表格索引, 行索引)
     instructions += `   - 关键示例：\n`;
     instructions += `     * "中央公园发生抢劫案" → 放入事件表格（索引5）\n`;
     instructions += `     * "朱迪成功破获重大案件" → 放入事件表格（索引5）\n`;
-    instructions += `     * "朱迪和尼克一起吃午饭" → 放入社交表格（索引3），不是事件表格！\n\n`;
+    instructions += `     * "朱迪和尼克一起吃午饭" → 放入社交表格（索引3），不是事件表格！\n`;
+    // Spec: optimize-dialogue-state-system-and-coordination / Task 4.2
+    // 回退路径同样补上事件合并语义（模板路径由上方的动态追加规则覆盖）
+    instructions += `     * 同一事件的延续（如"开始调查"→"调查有新发现"）→ updateRow 合并原行，禁止 insertRow 追加\n\n`;
   }
 
   // 追加当前表格状态

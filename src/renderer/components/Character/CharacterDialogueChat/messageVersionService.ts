@@ -100,3 +100,45 @@ export async function restoreTableSnapshot(
     // 不阻塞卷回/重新生成主流程
   }
 }
+
+export interface StateSnapshotRestoreDeps {
+  restoreFromVersion: (
+    chatId: string,
+    opts: { versionLinkId?: string; targetTimestamp?: number }
+  ) => Promise<{ success: boolean; values?: Record<string, number>; error?: string }>;
+  addLog: (msg: string, level?: any, options?: any) => void;
+}
+
+/**
+ * 数值状态快照跟随恢复（统一 rollbackToMessage 与 retryMessage；Spec: add-state-version-rollback / Task 4）。
+ * 主锚点为 targetTimestamp（restoreFromVersion 内部按 timestamp<=target 取最近更早版本，即目标消息点之前的历史快照），
+ * 与表格回退并列、互不阻塞；versionLinkId 直配为可选精确锚点。内部捕获全部异常，不阻塞卷回/重新生成主流程。
+ */
+export async function restoreStateSnapshot(
+  chatId: string,
+  opts: {
+    versionLinkId?: string;
+    versionIndex?: { versions: any[] };
+    targetTimestamp?: number;
+  },
+  deps: StateSnapshotRestoreDeps
+): Promise<void> {
+  if (!chatId) return;
+  try {
+    const versionLinkId = opts.versionLinkId;
+    const targetTimestamp = opts.targetTimestamp;
+    if (!versionLinkId && targetTimestamp === undefined) {
+      deps.addLog('[CharacterDialogueChat] 卷回时未提供数值回退锚点，跳过数值回退', 'debug');
+      return;
+    }
+    const result = await deps.restoreFromVersion(chatId, { versionLinkId, targetTimestamp });
+    if (result.success) {
+      deps.addLog(`[CharacterDialogueChat] 数值状态回退成功${versionLinkId ? `（版本 ${versionLinkId}）` : `（时间点 ${targetTimestamp}）`}`, 'info');
+    } else {
+      deps.addLog(`[CharacterDialogueChat] 数值状态回退跳过：${result.error ?? '无匹配版本'}`, 'debug');
+    }
+  } catch (stateError) {
+    deps.addLog(`[CharacterDialogueChat] 数值回退异常: ${stateError}`, 'warn');
+    // 不阻塞卷回/重新生成主流程
+  }
+}

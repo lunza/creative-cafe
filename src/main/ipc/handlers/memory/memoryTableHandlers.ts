@@ -20,6 +20,8 @@ import { ipcMain, IpcMainInvokeEvent } from 'electron';
 import { tableTemplateService } from '../../../services/memory/tableTemplateService';
 import { tableEditParser } from '../../../services/memory/tableEditParser';
 import { chatLogService } from '../../../services/memory/chatLogService';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 快照恢复写回改道 SQLite
+import { memoryTableStore } from '../../../services/memory/MemoryTableStore';
 import { getUserDataPath } from '../../../utils/appPath';
 import { wrapHandler } from '../utils/wrapHandler';
 
@@ -204,17 +206,8 @@ export function registerMemoryTableHandlers(): void {
       const headers: Record<string, string[]> = snapshotData.headers || {};
       const data: Record<string, any[]> = snapshotData.data || {};
 
-      // 构建当前表格文件路径: {userDataPath}/data/memories/chatlog/{safeChatId}.json
-      const currentTablePath = path.join(userDataPath, 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-
-      // 确保目录存在
-      const chatlogDir = path.dirname(currentTablePath);
-      if (!fs.existsSync(chatlogDir)) {
-        fs.mkdirSync(chatlogDir, { recursive: true });
-      }
-
-      // 写入当前表格文件，格式与现有表格文件一致
-      fs.writeFileSync(currentTablePath, JSON.stringify({ sheets, headers, data, sheetDescriptions: {} }, null, 2), 'utf8');
+      // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 快照恢复写回改道 SQLite（整表事务替换）
+      memoryTableStore.save(chatId, { sheets, headers, data, sheetDescriptions: {} });
 
       console.log('[IPC] 表格快照恢复成功:', { chatId, versionLinkId, sheets, dataCount: Object.keys(data).length });
 

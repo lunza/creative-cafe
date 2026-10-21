@@ -818,11 +818,11 @@ const MarkdownAITools: React.FC<MarkdownAIToolsProps> = ({
             maxHeight: '120px',
             overflow: 'auto',
             padding: '12px',
-            backgroundColor: 'var(--card-bg-color, #f5f5f5)',
+            backgroundColor: 'var(--bg-container, #f5f5f5)',
             borderRadius: '6px',
             fontSize: '13px',
-            color: 'var(--text-color, #333)',
-            border: '1px solid var(--border-color, #e8e8e8)'
+            color: 'var(--text-primary, #333)',
+            border: '1px solid var(--border-base, #e8e8e8)'
           }}>
             {modalState.selectedText}
           </div>

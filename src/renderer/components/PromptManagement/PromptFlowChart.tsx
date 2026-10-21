@@ -1,8 +1,10 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import { Empty } from 'antd';
+import { Empty, Button, Space, Typography } from 'antd';
+import { ZoomInOutlined, ZoomOutOutlined, UndoOutlined } from '@ant-design/icons';
 import type { PromptTemplate, PromptPart, PromptVariable } from '../../../shared/types/promptTemplate.types';
 // Spec: settings-feature-optimization-report / N6, M-17（统一封装）
 import { getSettingAPI } from '../../services/settingServiceClient';
+import { useUIStore } from '../../stores/uiStore';
 
 interface PromptFlowChartProps {
   template: PromptTemplate;
@@ -18,8 +20,8 @@ const PADDING = 20;
 const OUTPUT_WIDTH = 200;
 const OUTPUT_HEIGHT = 80;
 
-// Color scheme
-const COLORS = {
+// Color scheme — 【P2 修复 UI-02/O-10】暗色模式双色板（参考 AssemblyView 的 isDark 写法）
+const COLORS_LIGHT = {
   fixedFill: '#f0f0f0',
   fixedStroke: '#d9d9d9',
   editableFill: '#e6f7ff',
@@ -32,6 +34,20 @@ const COLORS = {
   arrowFill: '#999',
   textPrimary: '#333',
   textSecondary: '#666',
+};
+const COLORS_DARK = {
+  fixedFill: '#2a2a2a',
+  fixedStroke: '#4a4a4a',
+  editableFill: '#112639',
+  editableStroke: '#1d4e6e',
+  variableFill: '#162312',
+  variableStroke: '#2d4a1e',
+  outputFill: '#2b2111',
+  outputStroke: '#5e4310',
+  lineStroke: '#5a5a5a',
+  arrowFill: '#888',
+  textPrimary: '#e6e6e6',
+  textSecondary: '#999',
 };
 
 /** Truncate text to fit within node width */
@@ -48,7 +64,9 @@ const loadEngineSystemPrompt = async (): Promise<string> => {
     if (result.success && result.setting) {
       const engines = result.setting.aiEngines || [];
       const activeEngineId = result.setting.activeEngineId;
-      const activeEngine = engines.find((e: any) => e.id === activeEngineId) || engines[0];
+      // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底，
+      // 与 Preview 行为统一，避免无活跃引擎时误显示第一个引擎的提示词）
+      const activeEngine = engines.find((e: any) => e.id === activeEngineId);
       return activeEngine?.system_prompt?.trim() || '';
     }
   } catch {}
@@ -63,6 +81,11 @@ interface NodePosition {
 }
 
 const PromptFlowChart: React.FC<PromptFlowChartProps> = ({ template }) => {
+  // 【P2 修复 UI-02/O-10】按主题选色板，覆盖下方所有 COLORS.* 引用
+  const theme = useUIStore(s => s.theme);
+  const COLORS = (theme === 'dark' ? COLORS_DARK : COLORS_LIGHT) as typeof COLORS_LIGHT;
+  // 【P3 修复 UI-06/O-15】缩放：变量多时图过宽溢出，支持缩放查看全貌
+  const [zoom, setZoom] = useState(1);
   const [engineSystemPrompt, setEngineSystemPrompt] = useState('');
   useEffect(() => {
     loadEngineSystemPrompt().then(setEngineSystemPrompt);
@@ -221,17 +244,34 @@ const PromptFlowChart: React.FC<PromptFlowChartProps> = ({ template }) => {
   ].join(' ');
 
   return (
-    <div
-      style={{
-        width: '100%',
-        overflow: 'auto',
-        padding: '16px 0',
-      }}
-    >
+    <div style={{ width: '100%' }}>
+      {/* 【P3 修复 UI-06/O-15】缩放工具栏 */}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+        <Space size="small">
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {Math.round(zoom * 100)}%
+          </Typography.Text>
+          <Button
+            size="small"
+            icon={<ZoomOutOutlined />}
+            onClick={() => setZoom((z) => Math.max(0.4, +(z - 0.1).toFixed(2)))}
+          />
+          <Button size="small" icon={<UndoOutlined />} onClick={() => setZoom(1)} />
+          <Button
+            size="small"
+            icon={<ZoomInOutlined />}
+            onClick={() => setZoom((z) => Math.min(1.5, +(z + 0.1).toFixed(2)))}
+          />
+        </Space>
+      </div>
+      <div style={{ width: '100%', overflow: 'auto', padding: '16px 0' }}>
       <svg
-        width="100%"
         viewBox={`0 0 ${layout.svgWidth} ${layout.svgHeight}`}
-        style={{ maxHeight: layout.svgHeight, minWidth: layout.svgWidth * 0.6 }}
+        style={{
+          width: layout.svgWidth * zoom,
+          height: 'auto',
+          display: 'block',
+        }}
       >
         <defs>
           <marker
@@ -435,6 +475,7 @@ const PromptFlowChart: React.FC<PromptFlowChartProps> = ({ template }) => {
           </text>
         </g>
       </svg>
+      </div>
     </div>
   );
 };

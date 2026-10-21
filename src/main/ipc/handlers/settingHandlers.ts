@@ -211,6 +211,16 @@ export function settingHandlers(): void {
         // 【重点标记】保存设置后重新评估 Agent 模式状态
         // 确保引擎切换或能力清单更新后，agentModeService 与缓存的能力清单保持同步
         reevaluateAgentModeFromSettings(setting);
+        // 【重点标记】vector 维度变更检测：设置页保存走 setting:save（不经过
+        // VectorConfigManager.saveVectorConfig），若不在此补发维度变更事件，
+        // 模型探查自动匹配新维度并保存后，向量后端不会重建 → 新维度写入失败。
+        // 复用 SubTask 3.11 事件链路：VectorStoreService 监听后重建所有 backend。
+        const oldDim = (oldSetting as any)?.vector?.dimension;
+        const newDim = (setting as any)?.vector?.dimension;
+        if (typeof oldDim === 'number' && typeof newDim === 'number' && oldDim !== newDim) {
+          logger.info('vector 维度变更，广播维度变更事件', undefined, { oldDim, newDim });
+          vectorConfigManager.emitDimensionChange(oldDim, newDim, 'setting-save');
+        }
         // 【M-16/N5】事件总线：写盘确认成功后才广播（报告 643 行时序裁定），
         // vector 缓存挂接在下方订阅中清除；lanApi 开关/端口变更热重启服务
         restartLanApiIfChanged(oldSetting, setting);

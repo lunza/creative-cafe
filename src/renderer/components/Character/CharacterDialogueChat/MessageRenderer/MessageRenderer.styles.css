@@ -1,24 +1,34 @@
 .message-renderer {
-  --mr-bg: var(--message-renderer-bg, transparent);
-  --mr-text: var(--message-renderer-text, inherit);
-  --mr-link: var(--message-renderer-link, #4a9eff);
-  --mr-link-hover: var(--message-renderer-link-hover, #6bb5ff);
-  --mr-code-bg: var(--message-renderer-code-bg, rgba(0, 0, 0, 0.3));
-  --mr-code-text: var(--message-renderer-code-text, #e0e0e0);
-  --mr-code-header-bg: var(--message-renderer-code-header-bg, rgba(0, 0, 0, 0.2));
-  --mr-blockquote-border: var(--message-renderer-blockquote-border, #4a9eff);
-  --mr-blockquote-bg: var(--message-renderer-blockquote-bg, rgba(74, 158, 255, 0.05));
-  --mr-table-border: var(--message-renderer-table-border, rgba(255, 255, 255, 0.1));
-  --mr-table-header-bg: var(--message-renderer-table-header-bg, rgba(0, 0, 0, 0.2));
-  --mr-table-stripe: var(--message-renderer-table-stripe, rgba(255, 255, 255, 0.02));
-  --mr-hr-color: var(--message-renderer-hr-color, rgba(255, 255, 255, 0.1));
-  --mr-heading-color: var(--message-renderer-heading-color, inherit);
-  --mr-list-marker: var(--message-renderer-list-marker, inherit);
+  /* [2026-10-20] 原实现为 `--mr-x: var(--message-renderer-x, #兜底)`，
+     但 `--message-renderer-*` 在全项目中从未被任何 CSS/TS 赋值
+     （Grep 全量核实），因此永远走兜底 hex，既无法随亮/暗主题变化，
+     也不随「对话配色」切换。现改为直接消费 --pal-* 核心色：
+     在对话容器内由 chat-palettes.css 提供，对话外则由兜底值保证可读。 */
+  --mr-bg: transparent;
+  --mr-text: inherit;
+  --mr-link: var(--pal-accent, #4a9eff);
+  --mr-link-hover: var(--pal-accent-2, #6bb5ff);
+  --mr-code-bg: color-mix(in srgb, var(--pal-text, #1a1a2e) 9%, transparent);
+  --mr-code-text: var(--pal-text, #1a1a2e);
+  --mr-code-header-bg: color-mix(in srgb, var(--pal-text, #1a1a2e) 6%, transparent);
+  --mr-blockquote-border: var(--pal-accent, #4a9eff);
+  --mr-blockquote-bg: color-mix(in srgb, var(--pal-accent, #4a9eff) 6%, transparent);
+  --mr-table-border: var(--pal-border, rgba(0, 0, 0, 0.1));
+  --mr-table-header-bg: color-mix(in srgb, var(--pal-text, #1a1a2e) 6%, transparent);
+  --mr-table-stripe: color-mix(in srgb, var(--pal-text, #1a1a2e) 3%, transparent);
+  --mr-hr-color: var(--pal-border, rgba(0, 0, 0, 0.1));
+  --mr-heading-color: inherit;
+  --mr-list-marker: inherit;
 
   background: var(--mr-bg);
   color: var(--mr-text);
-  font-size: 14px;
-  line-height: 1.6;
+  /* [2026-10-20] 排印改由阅读设置变量驱动（默认值来自 ui-variables.css），
+     原 14px / 1.6 的紧排印是「读起来累」的主因之一 */
+  font-family: var(--chat-reading-font-family, inherit);
+  font-size: var(--chat-reading-font-size, 16px);
+  line-height: var(--chat-reading-line-height, 1.85);
+  letter-spacing: var(--chat-reading-letter-spacing, 0.01em);
+  text-wrap: pretty;
   word-wrap: break-word;
   overflow-wrap: break-word;
   max-width: 100%;
@@ -53,8 +63,10 @@
 .message-renderer-content h6 { font-size: 0.85em; }
 
 .message-renderer-content p {
-  margin-top: 0.5em;
-  margin-bottom: 0.5em;
+  margin-top: 0;
+  margin-bottom: var(--chat-reading-para-gap, 0.85em);
+  /* [2026-10-20] 段落样式切换：首行缩进（中文传统排版）由设置面板控制 */
+  text-indent: var(--chat-reading-para-indent, 0);
 }
 
 .message-renderer-content a {
@@ -306,14 +318,17 @@
   margin-right: 8px;
 }
 
+/* [2026-10-20] 对白高亮：配色改由「阅读外观」设置变量驱动。
+   原 #E8A87C fallback 永不可达（--mr-quote-highlight-color 在 :root/.dark 均已定义），
+   且侧边色条 + 更饱满底色能给出更强的行内视觉锚点，降低整段旁白同质化带来的阅读疲劳。 */
 .message-renderer-quote-highlight {
-  color: var(--mr-quote-highlight-color, #E8A87C);
+  color: var(--chat-reading-dialogue-color, var(--mr-quote-highlight-color, #D97706));
   font-weight: 500;
-  background: var(--mr-quote-highlight-bg, rgba(255, 179, 71, 0.12));
-  border: 1px solid var(--mr-quote-highlight-border, rgba(255, 179, 71, 0.2));
-  padding: 0 4px;
-  border-radius: 4px;
-  transition: all 0.2s ease;
+  background: var(--chat-reading-dialogue-bg, rgba(217, 119, 6, 0.1));
+  border-radius: 0 4px 4px 0;
+  box-shadow: inset 3px 0 0 0 var(--chat-reading-dialogue-stripe, currentColor);
+  padding: 0 var(--chat-reading-dialogue-pad, 4px);
+  transition: background 0.2s ease;
 }
 
 .message-renderer-quote-highlight mark {
@@ -321,11 +336,6 @@
   padding: 0;
   font-weight: 500;
   color: inherit;
-}
-
-/* 暗色主题覆盖（使用 .dark 类与全局主题系统一致） */
-.dark .message-renderer-quote-highlight {
-  color: var(--mr-quote-highlight-color, #F0B670);
 }
 
 .message-renderer-content .edit-icon {
@@ -372,10 +382,12 @@
 }
 
 /* ===== 行为描述视觉区分（斜体内容） ===== */
+/* [2026-10-20] 配色改由「阅读外观」设置变量驱动，受 actionHighlight 开关控制 */
 .message-renderer-action {
   font-style: italic;
-  background: var(--mr-action-bg, rgba(168, 85, 247, 0.06));
-  padding: 0 8px;
+  background: var(--chat-reading-action-bg, rgba(124, 58, 237, 0.07));
+  padding: 0 var(--chat-reading-action-pad, 4px);
   border-radius: 4px;
-  color: var(--mr-action-color, #c4b5fd);
+  font-weight: 450;
+  color: var(--chat-reading-action-color, var(--mr-action-color, #6d28d9));
 }

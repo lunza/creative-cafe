@@ -199,7 +199,7 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
         key={lora.name}
         onClick={() => handleToggleSelect(lora.name)}
         style={{
-          border: `2px solid ${isSelected ? 'var(--primary-color, #6366f1)' : 'transparent'}`,
+          border: `2px solid ${isSelected ? 'var(--color-primary, #6366f1)' : 'transparent'}`,
           borderRadius: 6,
           overflow: 'hidden',
           cursor: 'pointer',
@@ -294,7 +294,7 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
           style={{
             cursor: 'pointer',
             background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.8))',
-            border: '1px solid var(--primary-color, #6366f1)',
+            border: '1px solid var(--color-primary, #6366f1)',
             color: 'var(--text-primary, #e2e8f0)',
             padding: '2px 8px',
             borderRadius: 4,

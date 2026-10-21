@@ -1,0 +1,242 @@
+/**
+ * 记忆插件管理组件样式
+ * 所有通用列表样式已移至 list-common.css
+ * 此文件仅包含记忆特定的样式
+ */
+
+.memory-chat-manager-container {
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
+}
+
+.memory-template-manager,
+.memory-chat-manager {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.template-manager-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--spacing-lg, 24px);
+  flex-wrap: wrap;
+  gap: var(--gap-sm, 12px);
+}
+
+.sheet-config {
+  margin-top: var(--spacing-md, 16px);
+}
+
+.sheet-headers {
+  padding: var(--spacing-md, 16px);
+  background: var(--bg-hover, #fafafa);
+  border-radius: var(--radius-sm, 4px);
+  margin-top: var(--spacing-xs, 8px);
+}
+
+.session-list-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs, 8px);
+  margin-bottom: var(--spacing-md, 16px);
+}
+
+/* 表格容器样式 */
+.table-container {
+  overflow: auto;
+}
+
+/* 卡片样式优化 */
+.ant-card {
+  margin-bottom: var(--spacing-md, 16px);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.ant-card-body {
+  flex: 1;
+  overflow: auto;
+}
+
+/* 表格样式优化 */
+.ant-table {
+  margin: 0;
+}
+
+/* 响应式设计 */
+@media (max-width: 1200px) {
+  .memory-chat-manager-container {
+    padding: var(--spacing-md, 16px);
+  }
+}
+
+@media (max-width: 992px) {
+  .ant-row {
+    flex-direction: column;
+  }
+  
+  .ant-col {
+    flex: 1;
+    max-width: 100%;
+    margin-bottom: var(--spacing-md, 16px);
+  }
+  
+  .template-manager-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  
+  .session-list-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (max-width: 768px) {
+  .memory-chat-manager-container {
+    padding: var(--spacing-xs, 12px);
+  }
+  
+  .ant-card {
+    margin-bottom: var(--spacing-xs, 12px);
+  }
+}
+
+/* 暗色模式适配 */
+.dark .sheet-headers {
+  background: var(--bg-container, #2c2c2c);
+}
+
+/* 角色卡聊天记录管理 */
+.chat-record-manager {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: var(--spacing-md, 16px);
+  gap: var(--spacing-xs, 8px);
+}
+
+.chat-record-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--spacing-md, 16px);
+  flex-wrap: wrap;
+  gap: var(--gap-sm, 12px);
+}
+
+.chat-record-header h4 {
+  margin: 0;
+  font-size: var(--font-size-xl, 18px);
+}
+
+.chat-record-table {
+  flex: 1;
+  overflow: hidden;
+}
+
+/* Table 样式优化 */
+.chat-record-table .ant-table {
+  background: transparent;
+}
+
+.chat-record-table .ant-table-container {
+  border-radius: var(--radius-lg, 12px);
+  overflow: hidden;
+}
+
+.chat-record-table .ant-table-thead > tr > th {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: rgba(255, 255, 255, 0.85);
+  font-weight: var(--font-weight-semibold, 600);
+  border-bottom: var(--border-width, 1px) solid rgba(255, 255, 255, 0.1);
+  padding: var(--spacing-sm, 12px) var(--spacing-md, 16px);
+}
+
+.chat-record-table .ant-table-tbody > tr > td {
+  background: rgba(255, 255, 255, 0.02);
+  border-bottom: var(--border-width, 1px) solid rgba(255, 255, 255, 0.06);
+  padding: var(--spacing-sm, 12px) var(--spacing-md, 16px);
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.chat-record-table .ant-table-tbody > tr:hover > td {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+
+.chat-record-table .ant-table-tbody > tr:last-child > td {
+  border-bottom: none;
+}
+
+.chat-record-table .ant-table-tbody > tr > td:first-child {
+  border-top-left-radius: var(--radius-base, 8px);
+}
+
+.chat-record-table .ant-table-tbody > tr > td:last-child {
+  border-top-right-radius: var(--radius-base, 8px);
+}
+
+/* Pagination 样式 */
+.chat-record-table .ant-pagination {
+  margin-top: var(--spacing-md, 16px);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-item {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-item a {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-item-active {
+  background: color-mix(in srgb, var(--color-primary) 20%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary) 40%, transparent);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-item-active a {
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-prev,
+.chat-record-table .ant-pagination .ant-pagination-next {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.chat-record-table .ant-pagination .ant-pagination-prev .ant-pagination-item-link,
+.chat-record-table .ant-pagination .ant-pagination-next .ant-pagination-item-link {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+/* Dark mode */
+.dark .chat-record-table .ant-table-thead > tr > th {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+
+.dark .chat-record-table .ant-table-tbody > tr > td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.dark .chat-record-table .ant-table-tbody > tr:hover > td {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .chat-record-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .chat-record-manager {
+    padding: var(--spacing-xs, 12px);
+  }
+}

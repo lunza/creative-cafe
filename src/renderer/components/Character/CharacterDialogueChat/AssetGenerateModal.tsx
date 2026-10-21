@@ -3026,7 +3026,7 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           }}
         >
           <CheckCircleOutlined
-            style={{ fontSize: 48, color: 'var(--primary-color, #6366f1)' }}
+            style={{ fontSize: 48, color: 'var(--color-primary, #6366f1)' }}
           />
           <div
             style={{
@@ -3329,7 +3329,7 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
               style={{
                 objectFit: 'cover',
                 borderRadius: 8,
-                border: '1px solid var(--primary-color, #6366f1)',
+                border: '1px solid var(--color-primary, #6366f1)',
               }}
               preview={{ mask: '点击查看大图' }}
             />

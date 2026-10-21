@@ -111,7 +111,7 @@ const SizeSelector: React.FC<SizeSelectorProps> = ({ width, height, onChange }) 
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <ColumnHeightOutlined style={{ color: 'var(--primary-color, #6366f1)', fontSize: 16 }} />
+          <ColumnHeightOutlined style={{ color: 'var(--color-primary, #6366f1)', fontSize: 16 }} />
           <span
             style={{ color: 'var(--text-primary, #e2e8f0)', fontSize: 13, fontWeight: 600 }}
           >

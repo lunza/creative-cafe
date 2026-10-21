@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Button, Select, Empty, Tag, Tooltip, Spin, Space } from 'antd';
 import { DatabaseOutlined, InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 const { Option } = Select;
 

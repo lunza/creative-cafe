@@ -94,6 +94,13 @@ export function useV2ShardGeneration({ project, chapter }: UseV2ShardGenerationP
       }
       const s = store.getState();
       s.beginPlanning(chapter.index);
+      // 剧情阶段输入（Spec: optimize-dialogue-state-system-and-coordination / Task 11）：
+      // 从大纲弧线推导本章阶段，非高潮阶段禁极端词，高潮阶段克制使用
+      const phaseParams = {
+        storyArc: project.outline?.storyLine?.storyArc,
+        chapterIndexForPhase: chapter.index,
+        totalChaptersForPhase: project.outline?.chapters?.length ?? 0,
+      };
       try {
         const result = await api.generateShardOutline({
           projectId: project.id,
@@ -112,6 +119,7 @@ export function useV2ShardGeneration({ project, chapter }: UseV2ShardGenerationP
             style: project.config.parameters.writingStyle || '',
             perspective: project.config.parameters.narrativePerspective,
             novelType: project.config.parameters.novelType,
+            ...phaseParams,
           },
           modelConfig: project.config.modelConfig,
           ...(customPrompt ? { customPrompt } : {}),
@@ -167,6 +175,10 @@ export function useV2ShardGeneration({ project, chapter }: UseV2ShardGenerationP
             style: project.config.parameters.writingStyle || '',
             perspective: project.config.parameters.narrativePerspective,
             novelType: project.config.parameters.novelType,
+            // 剧情阶段输入（Task 11）：与 planShards 同源的大纲弧线 + 章节位置
+            storyArc: project.outline?.storyLine?.storyArc,
+            chapterIndexForPhase: chapter.index,
+            totalChaptersForPhase: project.outline?.chapters?.length ?? 0,
           },
           modelConfig: project.config.modelConfig,
           ...(customPrompt ? { customPrompt } : {}),

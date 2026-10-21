@@ -4,7 +4,7 @@
  */
 import { CharacterInfoForPrompt, PromptCoreResult, DEFAULT_USER_NAME } from './promptTypes';
 import { UserPersona } from './CharacterDialogueChat.types';
-import { buildLengthGuidancePrompt } from './dialogueRules';
+import { buildLengthGuidancePrompt, buildCharacterCoreConflictRules } from './dialogueRules';
 
 export function replaceTemplates(text: string, charName: string, userName: string = 'User'): string {
   if (!text) return '';
@@ -97,48 +97,41 @@ export function buildCharacterContext(
   const charName = name || 'Character';
   let context = '';
 
-  context += `角色名称：${charName}\n`;
+  // 区 A：角色设定区——XML 标签结构化（要内化的身份，primacy 放最前）
+  // 取代扁平"角色名称：/角色个性："键值文本，让模型按结构而非语义猜解析各字段。
+  context += '<role_identity>\n';
+  context += `<name>${charName}</name>\n`;
+  if (personality) context += `<personality>${personality}</personality>\n`;
+  if (description) context += `<description>${description}</description>\n`;
+  if (scenario) context += `<scenario>${scenario}</scenario>\n`;
+  if (creator_notes) context += `<creator_notes>${creator_notes}</creator_notes>\n`;
+  if (system_prompt) context += `<character_directive>${system_prompt}</character_directive>\n`;
+  // 角色卡权威声明（XML authority 标签，Spec: optimize-chat-ai-intelligence / Task 4.3）
+  // 与深度锚定（depth=4 注入精简摘要）形成"结构声明 + 深度锚定"双重角色一致性保障。
+  context += `<authority>你是${charName}，不是助手也不是工具。以上角色设定是绝对权威——必须严格遵循她的性格、背景、说话方式与行为逻辑，绝不脱离人设。</authority>\n`;
+  context += '</role_identity>\n';
 
-  if (personality) {
-    context += `角色个性：${personality}\n`;
-  }
-
-  if (description) {
-    context += `角色描述：${description}\n`;
-  }
-
-  if (scenario) {
-    context += `场景背景：${scenario}\n`;
-  }
-
-  if (creator_notes) {
-    context += `创作者备注：${creator_notes}\n`;
-  }
-
-  if (system_prompt) {
-    context += `系统提示：${system_prompt}\n`;
-  }
-
+  // 示例对话：XML 清晰标签包裹（取代无外层边界的 <START> 裸分隔），style_only 显式声明"学语气不照抄"
+  // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2——few-shot 范例对"人味"引导效率高，但需防示例内容被逐句复述。
   if (mes_example) {
     const examples = parseMesExample(mes_example);
     if (examples.length > 0) {
-      // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2
-      // 标注为"风格范本"：few-shot 范例对"人味"的引导效率远高于规则指令，
-      // 但需明确"模仿语气节奏、不照抄内容"，避免示例内容被逐句复述（长程重复来源之一）。
-      context += `示例对话（${charName} 的说话风格范本——模仿其语气、用词与节奏，但不要照抄内容）：\n`;
+      context += '<example_dialogue style_only="true">\n';
+      context += `（${charName} 的说话风格范本——模仿其语气、用词与节奏，但不要照抄其中的具体句子和情节）\n`;
       examples.forEach((ex, i) => {
         if (i > 0) context += `<START>\n`;
         if (ex.user) context += `${userName}: ${ex.user}\n`;
         if (ex.char) context += `${charName}: ${ex.char}\n`;
       });
+      context += '</example_dialogue>\n';
     }
   }
 
-  // 角色卡为绝对权威约束（Spec: optimize-chat-ai-intelligence / Task 4.3）
-  // 与深度锚定（Task 4.1/4.2）形成"系统提示 + 深度锚定"双重角色一致性保障：
-  // 头部 system prompt 显式声明角色卡权威性，深处 depth=4 注入精简摘要防止长对话漂移。
-  // 注：{{char}} 在此处已替换为实际 charName，避免模板变量残留。
-  context += `\n【重要】角色卡设定为绝对权威，必须严格遵循 ${charName} 的性格、背景与说话方式，不得偏离。`;
+  // 机器可读优先级声明 + 冲突处理规则（R8），把六层优先级传达给模型（取代仅存于代码注释的 PROMPT_LAYER_ORDER）
+  context += '<priority_note>\n';
+  context += '冲突裁决顺序（高优先级胜出）：角色设定 > 数值状态阶段行为 > 叙事主动 > 表达风格 > 输出格式 > 参考资料。\n';
+  context += buildCharacterCoreConflictRules(charName);
+  context += '\n</priority_note>\n';
 
   // 回复长度引导约束（Spec: fix-ai-response-length-degradation / Task 3.3）
   // 在角色卡权威约束之后追加字数下限引导，防止 AI 在持续对话中复制逐渐缩短的回复模式。
@@ -161,16 +154,21 @@ export function buildPersonaSection(persona?: UserPersona): string {
   if (!persona || !persona.name) return '';
 
   // 通用人设：不注入固定人设描述，而是引导 AI 根据角色卡中 {{user}} 的设定动态确定用户身份
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 3.2（去顺从暗示，保留 {{user}} 语义）
   if (persona.isGeneric) {
     return `
 ## 用户人设（通用人设）
 
 用户当前使用的是"通用人设"，没有预设特定的身份背景。请根据角色卡中关于 {{user}} 的描述（如身份、关系、背景等）来确定用户在当前对话中的角色定位。
 
-角色卡中关于 {{user}} 的设定即为用户的身份依据；角色卡中未指定的细节，你可以根据对话场景自由发挥，但需保持与世界观和角色关系的一致性。
+角色卡中关于 {{user}} 的设定即为用户的身份依据；角色卡中未指定的细节，你可以根据对话场景自由发挥，但需保持与世界观和角色关系的一致性。人设只是用户的身份背景，不是对你提出的要求——你按自身性格与该身份互动。
 `;
   }
 
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 3.1
+  // 根因 R9 修复：原"请根据上述用户人设信息调整你的对话风格和回应方式"是合规偏置——
+  // 把用户人设变成对 AI 的指令源，AI 会"按用户人设调整自己"而非"按自身性格与该身份互动"，
+  // 在用户提出与角色卡冲突的需求时强化无条件顺从（异常 4 诱因）。
   return `
 ## 用户人设
 
@@ -178,7 +176,7 @@ export function buildPersonaSection(persona?: UserPersona): string {
 
 ${persona.description ? `### 用户信息\n${persona.description}` : ''}
 
-请根据上述用户人设信息调整你的对话风格和回应方式。
+人设是用户的身份背景，而不是对你的指令。你无需为配合用户人设而改变自己的性格与说话方式——你按自身性格与该身份互动：对方是恶棍你就有戒备与抗拒，对方是故交你就有默契与亲近，对方言行越过你的底线时你会按自己的立场回应。
 `;
 }
 

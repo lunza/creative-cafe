@@ -16,7 +16,7 @@ import ChatManager from './ChatManager';
 import { StoragePathDisplay } from '../common/StoragePathDisplay';
 import { useUIStore } from '../../stores/uiStore';
 import '../../styles/list-common.css';
-import './MemoryChatManager.css';
+import '../../styles/shared/MemoryChatManager.css';
 
 const { Text, Title } = Typography;
 

@@ -52,10 +52,10 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       chatHistoryItems
     );
 
-    expect(result).toContain('【区域 2：本会话相关历史片段】');
+    expect(result).toContain('<reference_materials readonly type="chat_history">');
     expect(result).toContain('历史片段 1 内容');
     expect(result).toContain('历史片段 2 内容');
-    expect(result).toContain('【区域 2 结束 - 以上历史片段仅供参考】');
+    expect(result).toContain('只用于回忆与衔接');
   });
 
   it('should format each history item with index and score percentage', async () => {
@@ -73,10 +73,8 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       chatHistoryItems
     );
 
-    expect(result).toContain('[历史片段 1]');
-    expect(result).toContain('[历史片段 2]');
-    expect(result).toContain('(相关度: 85.0%)');
-    expect(result).toContain('(相关度: 72.3%)');
+    expect(result).toContain('<entry type="chat_history" relevance="85.0%">');
+    expect(result).toContain('<entry type="chat_history" relevance="72.3%">');
   });
 
   it('should inject 区域 2 AFTER 区域 1 (vector context)', async () => {
@@ -96,8 +94,8 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       chatHistoryItems
     );
 
-    const area1Index = result.indexOf('【区域 1：相关背景知识】');
-    const area2Index = result.indexOf('【区域 2：本会话相关历史片段】');
+    const area1Index = result.indexOf('readonly type="knowledge"');
+    const area2Index = result.indexOf('readonly type="chat_history"');
 
     expect(area1Index).toBeGreaterThan(-1);
     expect(area2Index).toBeGreaterThan(-1);
@@ -120,8 +118,8 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       chatHistoryItems
     );
 
-    const area2Index = result.indexOf('【区域 2：本会话相关历史片段】');
-    const area3Index = result.indexOf('【区域 3：记忆表格数据】');
+    const area2Index = result.indexOf('readonly type="chat_history"');
+    const area3Index = result.indexOf('readonly type="memory"');
 
     expect(area2Index).toBeGreaterThan(-1);
     expect(area3Index).toBeGreaterThan(-1);
@@ -139,7 +137,7 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       undefined // 不传 chatHistoryItems
     );
 
-    expect(result).not.toContain('【区域 2：本会话相关历史片段】');
+    expect(result).not.toContain('readonly type="chat_history"');
   });
 
   it('should NOT inject 区域 2 when chatHistoryItems is empty array', async () => {
@@ -152,7 +150,7 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       [] // 空数组
     );
 
-    expect(result).not.toContain('【区域 2：本会话相关历史片段】');
+    expect(result).not.toContain('readonly type="chat_history"');
   });
 
   it('should rename old 区域 2 (memory table) to 区域 3', async () => {
@@ -167,9 +165,9 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       undefined
     );
 
-    expect(result).toContain('【区域 3：记忆表格数据】');
-    expect(result).toContain('【区域 3 结束 - 以上记忆表格数据仅供参考】');
-    // 不应再出现旧的"区域 2：记忆表格数据"
+    expect(result).toContain('<reference_materials readonly type="memory">');
+    expect(result).toContain('不要逐字引用或复述表格行');
+    // 不应再出现旧的"区域 2：记忆表格数据"标签
     expect(result).not.toContain('【区域 2：记忆表格数据】');
   });
 
@@ -184,9 +182,9 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       undefined
     );
 
-    expect(result).toContain('【区域 4：记忆表格异步整理指令】');
-    expect(result).toContain('【区域 4 结束 - 以上为系统指令】');
-    // 不应再出现旧的"区域 3：记忆表格异步整理指令"
+    expect(result).toContain('<instructions>');
+    expect(result).toContain('记忆表格异步整理指令');
+    // 不应再出现旧的"区域 3：记忆表格异步整理指令"标签
     expect(result).not.toContain('【区域 3：记忆表格异步整理指令】');
   });
 
@@ -204,10 +202,10 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
       chatHistoryItems
     );
 
-    const area1Index = result.indexOf('【区域 1：相关背景知识】');
-    const area2Index = result.indexOf('【区域 2：本会话相关历史片段】');
-    const area3Index = result.indexOf('【区域 3：记忆表格数据】');
-    const area4Index = result.indexOf('【区域 4：记忆表格异步整理指令】');
+    const area1Index = result.indexOf('readonly type="knowledge"');
+    const area2Index = result.indexOf('readonly type="chat_history"');
+    const area3Index = result.indexOf('readonly type="memory"');
+    const area4Index = result.indexOf('<instructions>');
 
     // 全部存在
     expect(area1Index).toBeGreaterThan(-1);

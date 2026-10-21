@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { Switch, Tooltip, Button, Radio, Select, Modal, message } from 'antd';
 import { DownOutlined, RightOutlined, TableOutlined, QuestionCircleOutlined, EyeOutlined, LinkOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import TablePreviewModal from './TablePreviewModal';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 const { Option } = Select;
 

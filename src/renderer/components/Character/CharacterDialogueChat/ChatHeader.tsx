@@ -2,6 +2,8 @@ import React, { useMemo } from 'react';
 import { Button, Space, Tooltip, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { ClearOutlined, ExportOutlined, CloseOutlined, RobotOutlined, FullscreenOutlined, FullscreenExitOutlined, UserOutlined, HeartOutlined, HeartFilled, QuestionCircleOutlined, DownOutlined, SmileOutlined, HistoryOutlined } from '@ant-design/icons';
+// [2026-10-20] 对话配色一键切换（顶栏入口）
+import ChatPaletteSwitcher from './ChatPaletteSwitcher';
 
 interface ChatHeaderProps {
   characterName: string;
@@ -81,7 +83,7 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
             borderRadius: '50%',
             overflow: 'hidden',
             boxShadow: '0 2px 8px rgba(0,0,0,0.2)',
-            border: '2px solid var(--secondary-color, #8b5cf6)',
+            border: '2px solid var(--accent-purple, #8b5cf6)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -148,6 +150,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
       </div>
 
       <Space size="small">
+        {/* [2026-10-20] 对话配色一键切换 */}
+        <ChatPaletteSwitcher />
         {selectedPersona && (
           <div style={{
             display: 'flex',
@@ -240,7 +244,7 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
               icon={isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
               onClick={onToggleFullscreen}
               size="small"
-              style={{ color: isFullscreen ? 'var(--primary-color, #6366f1)' : 'var(--text-secondary, #8c8c8c)' }}
+              style={{ color: isFullscreen ? 'var(--color-primary, #6366f1)' : 'var(--text-secondary, #8c8c8c)' }}
             />
           </Tooltip>
         )}

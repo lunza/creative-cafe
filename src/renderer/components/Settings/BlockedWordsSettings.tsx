@@ -23,6 +23,7 @@ import {
   InputNumber,
   Radio,
   Button,
+  Select,
   Switch,
   Space,
   Typography,
@@ -79,6 +80,9 @@ interface BlockedWordsSettingsProps {
 type ExtendedForbiddenWordsConfig = ForbiddenWordsConfig & {
   dn_deAiEnabled: boolean;
   dn_samplingPresetEnabled: boolean;
+  dn_stateMaxDelta: number;
+  dn_stateDecayEnabled: boolean;
+  dn_stateDecayStep: number;
 };
 
 /** JSON 文件选择对话框过滤器 */
@@ -118,7 +122,7 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
 
   const { form, refHandle } = useSettingsPanel<ExtendedForbiddenWordsConfig>({
     configKey: 'forbiddenWords',
-    defaults: { ...DEFAULT_FORBIDDEN_WORDS_CONFIG, dn_deAiEnabled: true, dn_samplingPresetEnabled: false } as ExtendedForbiddenWordsConfig,
+    defaults: { ...DEFAULT_FORBIDDEN_WORDS_CONFIG, dn_deAiEnabled: true, dn_samplingPresetEnabled: false, dn_stateMaxDelta: 10, dn_stateDecayEnabled: false, dn_stateDecayStep: 2 } as ExtendedForbiddenWordsConfig,
     onDirtyChange,
     // 兼容旧配置：已保存的配置中 categories 为空时，从默认配置继承
     // （解决已持久化的 categories:[] 覆盖代码默认值的问题）
@@ -128,20 +132,27 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
       categories: (saved?.categories && saved.categories.length > 0)
         ? saved.categories
         : DEFAULT_FORBIDDEN_WORDS_CONFIG.categories,
-      // 对话自然度表单字段：存量配置缺字段取默认语义（deAiEnabled 默认开 / samplingPresetEnabled 默认关）
+      // 对话自然度表单字段：存量配置缺字段取默认语义（deAiEnabled 默认开 / samplingPresetEnabled 默认关 / stateMaxDelta 默认 10）
       dn_deAiEnabled: useSettingStore.getState().setting?.dialogueNaturalness?.deAiEnabled !== false,
       dn_samplingPresetEnabled: useSettingStore.getState().setting?.dialogueNaturalness?.samplingPresetEnabled === true,
+      dn_stateMaxDelta: useSettingStore.getState().setting?.dialogueNaturalness?.stateMaxDelta ?? 10,
+      // 状态衰减：默认关闭，步长默认 2
+      dn_stateDecayEnabled: useSettingStore.getState().setting?.dialogueNaturalness?.stateDecay?.enabled === true,
+      dn_stateDecayStep: useSettingStore.getState().setting?.dialogueNaturalness?.stateDecay?.step ?? 2,
     }),
     // 重置值：表单字段（含 dn_*）一并复位默认语义
     buildResetValues: () => ({
       ...DEFAULT_FORBIDDEN_WORDS_CONFIG,
       dn_deAiEnabled: true,
       dn_samplingPresetEnabled: false,
+      dn_stateMaxDelta: 10,
+      dn_stateDecayEnabled: false,
+      dn_stateDecayStep: 2,
     }),
     // 保存值用本地列表状态（表单内 categories 字段仅承载展示值）
     getExtraSaveValues: () => ({ categories }),
     // dn_* 属 dialogueNaturalness 域，剔除出 forbiddenWords 域输出
-    excludeSaveFields: ['dn_deAiEnabled', 'dn_samplingPresetEnabled'],
+    excludeSaveFields: ['dn_deAiEnabled', 'dn_samplingPresetEnabled', 'dn_stateMaxDelta', 'dn_stateDecayEnabled', 'dn_stateDecayStep'],
     // 本地 state 脏检测（表单值比较之外的补充，仅余 categories）
     isExtraDirty: () => {
       if (initialCategoriesRef.current && !areFormValuesEqual(categories, initialCategoriesRef.current)) return true;
@@ -166,6 +177,11 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
     getDialogueNaturalnessValues: (): DialogueNaturalnessConfig => ({
       deAiEnabled: form.getFieldValue('dn_deAiEnabled') !== false,
       samplingPresetEnabled: form.getFieldValue('dn_samplingPresetEnabled') === true,
+      stateMaxDelta: form.getFieldValue('dn_stateMaxDelta') ?? 10,
+      stateDecay: {
+        enabled: form.getFieldValue('dn_stateDecayEnabled') === true,
+        step: form.getFieldValue('dn_stateDecayStep') ?? 2,
+      },
     }),
   }), [refHandle, form]);
 
@@ -468,6 +484,64 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
           }
         >
           <Switch />
+        </Form.Item>
+        {/* Spec: optimize-dialogue-state-system-and-coordination / Task 9.4
+            数值状态系统单轮单键 delta 钳制上限（度量衡"极端"档硬边界） */}
+        <Form.Item
+          name="dn_stateMaxDelta"
+          style={{ marginBottom: 0 }}
+          label={
+            <span>
+              <Text strong>状态数值单轮波动上限</Text>
+              <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
+                数值驱动角色状态系统每轮对单个数值的最大调整幅度（如好感度单轮至多 ±10）。
+                值越小角色态度转变越平缓，值越大越容易在短时间内触顶/触底
+              </Paragraph>
+            </span>
+          }
+        >
+          <Select
+            style={{ width: 120 }}
+            options={[
+              { value: 5, label: '±5（平缓）' },
+              { value: 10, label: '±10（默认）' },
+              { value: 15, label: '±15（激进）' },
+              { value: 20, label: '±20（剧烈）' },
+            ]}
+          />
+        </Form.Item>
+        {/* Spec: optimize-dialogue-state-system-and-coordination / Task 12.4
+            可选状态衰减：开启后每轮无相关事件时数值向默认值回归固定步长，
+            避免数值长期停留在极端阶段、角色态度失去自然回落 */}
+        <Form.Item
+          name="dn_stateDecayEnabled"
+          valuePropName="checked"
+          style={{ marginBottom: 0 }}
+          label={
+            <span>
+              <Text strong>状态数值自动衰减（向默认值回归）</Text>
+              <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
+                开启后，每轮 AI 回复未调整某数值时，该数值将向角色卡默认值回归固定步长
+                （如好感度默认 0，偏离 30 的数值每轮回落 2 点），使角色态度随时间自然回落，避免长期极端化。默认关闭
+              </Paragraph>
+            </span>
+          }
+        >
+          <Switch />
+        </Form.Item>
+        <Form.Item
+          name="dn_stateDecayStep"
+          style={{ marginBottom: 0 }}
+          label={
+            <span>
+              <Text strong>状态数值衰减速率</Text>
+              <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
+                每轮回归的点数（1-20），值越大数值回落越快
+              </Paragraph>
+            </span>
+          }
+        >
+          <InputNumber min={1} max={20} precision={0} style={{ width: 120 }} />
         </Form.Item>
       </Space>
       </Form>

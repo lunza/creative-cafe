@@ -241,7 +241,7 @@ const ImageCropperModal: React.FC<ImageCropperModalProps> = ({
                   height: PREVIEW_SIZE,
                   borderRadius: '50%',
                   overflow: 'hidden',
-                  border: `2px solid var(--primary-color, #6366f1)`,
+                  border: `2px solid var(--color-primary, #6366f1)`,
                   boxShadow: '0 2px 8px rgba(0, 0, 0, 0.3)',
                   backgroundColor: '#0f0f1a',
                   ...previewStyle,

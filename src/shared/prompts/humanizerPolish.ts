@@ -437,8 +437,15 @@ export function withHumanizerNovelRules(systemPrompt: string): string {
  *    （v1/v2 蒸馏版两次因覆盖不足被打回的教训）——完整指南 + RP 词表全量
  * 3. 与 reduce-dialogue-ai-flavor-and-repetition 的 applyMinimalDialogueRules
  *    （行为规则，独立锚点）共存：那个管"怎么行动"，这个管"怎么说话"
+ *
+ * Spec: optimize-dialogue-state-system-and-coordination / Task 5.1
+ * intro 定性为"风格倾向参考——内化为语感，不当清单逐条执行"：
+ * 根因 R1——原 intro 是约束式定性，AI 把 27 模式当作检查清单逐条执行，
+ * 回复退化为机械的"模式套用"（异常 1 主因）。改为倾向参考后，
+ * 规则成为语感底色而非显式执行步骤，保留全部规则文本但改变 AI 的消费方式。
+ * 27 模式完整指南与 RP 词表（HUMANIZER_RULES_CORE）全文不动。
  */
-export const HUMANIZER_DIALOGUE_RULES = `\n${HUMANIZER_GENERATION_ANCHOR}（以下约束你扮演角色的说话方式——像真人说话：句式自然、口语节奏、长短句交错、不堆砌辞藻、不写书面腔）
+export const HUMANIZER_DIALOGUE_RULES = `\n${HUMANIZER_GENERATION_ANCHOR}（以下约束你扮演角色的说话方式——像真人说话：句式自然、口语节奏、长短句交错、不堆砌辞藻、不写书面腔。以下是风格倾向参考——内化为语感，不当清单逐条执行）
 ${HUMANIZER_RULES_CORE}`;
 
 /**

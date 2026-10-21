@@ -35,7 +35,8 @@ export async function buildDialoguePrompt(
       character_context: characterContext,
       persona_section: personaSection
     });
-    if (promptResult.success && promptResult.data) {
+    // 【P1 修复 FU-04】systemPrompt 为空（模板缺失）时落入下方硬编码回退，避免用空提示词发起 AI 请求
+    if (promptResult.success && promptResult.data && promptResult.data.systemPrompt) {
       // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2
       // 先剥离旧版规则块并注入精简指令集（存量 DB 模板统一迁移），
       // 再做格式指令兜底注入（守卫保证至多一次）。
@@ -100,7 +101,8 @@ export async function buildContinuationPrompt(
       character_context: characterContext,
       persona_section: personaSection
     });
-    if (promptResult.success && promptResult.data) {
+    // 【P1 修复 FU-04】systemPrompt 为空（模板缺失）时落入下方硬编码回退，避免用空提示词发起 AI 请求
+    if (promptResult.success && promptResult.data && promptResult.data.systemPrompt) {
       return promptResult.data.systemPrompt + nudgeSection;
     }
   } catch (e) {
@@ -164,18 +166,16 @@ export function formatVectorContextItems(items: ContextVectorItem[]): string {
   return items
     .map((item, index) => {
       const meta = item.metadata || {};
-      // World book keyword match entries get special formatting
+      // World book keyword match entries——XML <entry> 标签结构化（取代 [相关背景 N] 裸前缀）
       if (meta.source === 'worldbook' || meta.matchType) {
         const entryName = meta.entryName || meta.entryComment || '世界书条目';
         const matchedKeys = meta.matchedKeys && meta.matchedKeys.length > 0 ? meta.matchedKeys.join(', ') : '';
-        const header = matchedKeys 
-          ? `[相关背景 ${index + 1}] ${entryName} (触发关键词: ${matchedKeys})`
-          : `[相关背景 ${index + 1}] ${entryName}`;
-        console.log(`[PromptBuilder] Formatting worldbook item ${index+1}: ${header}, content length=${item.content?.length || 0}`);
-        return `${header}\n${item.content}`;
+        const triggerAttr = matchedKeys ? ` trigger="${matchedKeys}"` : '';
+        console.log(`[PromptBuilder] Formatting worldbook item ${index + 1}: ${entryName}${triggerAttr}, content length=${item.content?.length || 0}`);
+        return `<entry name="${entryName}"${triggerAttr}>\n${item.content}\n</entry>`;
       }
       // Vector retrieval entries
-      return `[相关上下文 ${index + 1}] (来源: ${item.source}, 相关性: ${(item.score * 100).toFixed(1)}%)\n${item.content}`;
+      return `<entry source="${item.source}" relevance="${(item.score * 100).toFixed(1)}%">\n${item.content}\n</entry>`;
     })
     .join('\n\n');
 }
@@ -212,45 +212,40 @@ export async function buildFinalSystemPrompt(
 
   let result = systemPrompt;
 
-  // 追加向量检索结果
+  // 追加向量检索结果——区 B：只读参考区（XML readonly 边界，取代 ═══ ASCII 分隔线 + 【区域 N】编号）
+  // Spec: optimize-dialogue-state-system-and-coordination / Task 4.1 + propose-unified-prompt-structure-format
+  // 把"只读、禁逐字引用、用它构造场景"从散落文字约束升级为结构属性（readonly 标签）。
   if (vectorContextItems && vectorContextItems.length > 0) {
     const vectorContextSection = formatVectorContextItems(vectorContextItems);
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 1：相关背景知识】（以下为从知识库检索的相关背景信息，仅供参考，不是对话的一部分）`;
-    result += `\n═══════════════════════════════════════════════════════\n\n`;
-    result += vectorContextSection;
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 1 结束 - 以上背景知识仅供参考】`;
-    result += `\n═══════════════════════════════════════════════════════`;
+    result += `\n\n<reference_materials readonly type="knowledge">`;
+    result += `\n（以下为从知识库检索的相关背景信息，只读参考——不要逐字引用或复述原文，用它提供的信息去构造场景与情节，用于保证角色关系与事实一致性）`;
+    result += `\n${vectorContextSection}`;
+    result += `\n</reference_materials>`;
     console.log('  - 向量上下文已追加, 追加后长度:', result.length);
   }
 
   // 追加本会话相关历史片段（Spec: Task 7.5 - 区域 2）
   // 仅在长对话（> 20 轮）时由 hooks.ts 触发检索并传入，短对话时 chatHistoryItems 为空/undefined
   if (chatHistoryItems && chatHistoryItems.length > 0) {
+    // 历史片段极易被 AI 当作"自己说过的话"逐句复现（异常 2 直接来源）——用 <entry> 标签 + readonly 边界，明确要求只用于回忆衔接
     const chatHistorySection = chatHistoryItems
-      .map((item, idx) => `[历史片段 ${idx + 1}] (相关度: ${(item.score * 100).toFixed(1)}%)\n${item.content}`)
+      .map((item) => `<entry type="chat_history" relevance="${(item.score * 100).toFixed(1)}%">\n${item.content}\n</entry>`)
       .join('\n\n');
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 2：本会话相关历史片段】（以下为从本对话历史向量检索的相关片段，仅供补充上下文参考，不是当前对话的一部分）`;
-    result += `\n═══════════════════════════════════════════════════════\n\n`;
-    result += chatHistorySection;
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 2 结束 - 以上历史片段仅供参考】`;
-    result += `\n═══════════════════════════════════════════════════════`;
+    result += `\n\n<reference_materials readonly type="chat_history">`;
+    result += `\n（以下为本会话历史片段，只读参考——不是当前对话的一部分，只用于回忆与衔接，不要重复其中的句子与动作描写）`;
+    result += `\n${chatHistorySection}`;
+    result += `\n</reference_materials>`;
     console.log('  - 本会话历史片段已追加, 追加后长度:', result.length);
   }
 
   // 追加记忆表格数据（区域编号：原 2 → 3，因 Task 7.5 在 1 与 2 之间插入了"本会话相关历史片段"）
   if (memoryTableData && memoryTableData.trim()) {
     console.log('  - memoryTableData 非空, 开始追加...');
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 3：记忆表格数据】（以下为已记录的记忆表格，仅供参考，不是对话的一部分）`;
-    result += `\n═══════════════════════════════════════════════════════\n\n`;
-    result += memoryTableData;
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 3 结束 - 以上记忆表格数据仅供参考】`;
-    result += `\n═══════════════════════════════════════════════════════`;
+    // 记忆表格行（如"角色A-警官-主角"）被 AI 当成台词素材搬进回复时产生机械感——用 readonly 边界约束为一致性参考
+    result += `\n\n<reference_materials readonly type="memory">`;
+    result += `\n（以下为已记录的记忆表格，只读参考——不要逐字引用或复述表格行，用它保证角色关系与事实的一致性）`;
+    result += `\n${memoryTableData}`;
+    result += `\n</reference_materials>`;
     console.log('  - 记忆表格数据已追加, 最终长度:', result.length);
     console.log('  - 最终末尾 300 字符:', result.substring(Math.max(0, result.length - 300)));
   } else {
@@ -260,18 +255,15 @@ export async function buildFinalSystemPrompt(
     console.log('    - memoryTableData?.trim():', memoryTableData?.trim());
   }
 
-  // 异步整理模式：将完整指令拼接到 system prompt 末尾（区域编号：原 3 → 4）
+  // 异步整理模式：系统指令用 <instructions> 标签（指令，非只读资料）
   if (organizeMode === 'async') {
-    result += `\n\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 4：记忆表格异步整理指令】（以下为系统指令，不是对话内容，请严格按照要求执行）`;
-    result += `\n═══════════════════════════════════════════════════════`;
+    result += `\n\n<instructions>`;
+    result += `\n（以下为记忆表格异步整理指令，是系统指令而非对话内容，请严格按以下要求执行）`;
 
     const asyncInstructions = await buildAsyncTableOrganizeInstructions(memoryTableData, tableStructure);
     result += asyncInstructions;
 
-    result += `\n═══════════════════════════════════════════════════════`;
-    result += `\n【区域 4 结束 - 以上为系统指令】`;
-    result += `\n═══════════════════════════════════════════════════════`;
+    result += `\n</instructions>`;
     console.log('  - 异步整理指令已追加到 system prompt, 最终长度:', result.length);
   }
 

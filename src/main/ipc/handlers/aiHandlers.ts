@@ -127,68 +127,42 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
   // 记录开始时间
   const startTime = new Date();
   const startTimeStr = startTime.toISOString();
-  
+
   try {
     const { url, method, headers, body, timeout, streaming = false } = requestConfig;
-    
-    // 脱敏处理请求头
-    const sanitizedHeaders = { ...headers };
-    if (sanitizedHeaders['Authorization']) {
-      sanitizedHeaders['Authorization'] = 'Bearer [REDACTED]';
-    }
-    
+
     // 脱敏处理请求体
     const sanitizedBody = { ...body };
     if (sanitizedBody.api_key) {
       sanitizedBody.api_key = '[REDACTED]';
     }
-    
-    // ===== 入参日志：完整记录请求信息（不截断） =====
-    logger.info(`[${requestId}] 收到AI请求: ${method} ${url}`, undefined, {
-      requestId,
-      timestamp: startTimeStr,
-      method: method,
-      url: url,
-      timeout: timeout,
-      streaming: streaming
-    });
-    logger.debug(`[${requestId}] 请求头`, undefined, sanitizedHeaders);
-    
-    // 记录完整的请求体（包含完整 messages 内容，不截断）
-    if (sanitizedBody.messages && Array.isArray(sanitizedBody.messages)) {
-      logger.debug(`[${requestId}] 请求体摘要`, undefined, {
-        model: sanitizedBody.model || 'N/A',
-        stream: sanitizedBody.stream || false,
-        messages_count: sanitizedBody.messages.length,
-        messages_structure: sanitizedBody.messages.map((msg: any, idx: number) => ({
-          index: idx,
-          role: msg.role,
-          content_length: msg.content ? msg.content.length : 0
-        }))
-      });
-      // 完整 JSON 请求体写入日志文件（不受 DevTools 截断影响，不截断大文本）
-      const fullBodyStr = JSON.stringify(sanitizedBody, null, 2);
-      logger.info(`[${requestId}] 请求体（完整JSON，不截断）`, fullBodyStr);
 
-      // 【思考模式 max_tokens 预算守卫 - 16_THINKING_MODE_SAMPLING_CONFIG.md §4.2】
-      // reasoning_content（思维链）消耗 max_tokens 预算：小预算下会出现 content 为空 +
-      // finish_reason=length（非 bug）。服务端 preset 思考常开，仅当请求显式
-      // chat_template_kwargs.enable_thinking=false 时才视为关闭；开启（或未声明）时
-      // 预算低于 1024 记录警告（不改写请求体，保持调用方语义）。
-      if (
-        sanitizedBody.max_tokens !== undefined &&
-        Number(sanitizedBody.max_tokens) < 1024 &&
-        sanitizedBody.chat_template_kwargs?.enable_thinking !== false
-      ) {
-        logger.warn(`[${requestId}] 思考模式 max_tokens 预算偏低（< 1024）`, undefined, {
-          requestId,
-          max_tokens: sanitizedBody.max_tokens,
-          thinkingControl: sanitizedBody.chat_template_kwargs?.enable_thinking,
-          hint: 'reasoning_content 消耗 max_tokens 预算，过低会导致 content 为空 + finish_reason=length。请提升预算至 ≥1024（长思考模型建议 ≥2048），或在请求级关闭思考（chat_template_kwargs.enable_thinking=false）'
-        });
-      }
-    } else {
-      logger.info(`[${requestId}] 请求体（完整JSON）`, undefined, sanitizedBody);
+    // ===== 入参日志：一份完整入参（美化 JSON，不截断） =====
+    // 【ai-handler 日志收敛】原"收到AI请求"+"请求头"+"请求体摘要"+"请求体"4 条日志收敛为 1 条完整入参：
+    // 元信息（method/url/model/streaming/timeout）写入消息，完整请求体作为 details 落盘。
+    // 请求头不再单独记录（仅 Authorization 脱敏，对排查参数/管线无价值）。
+    const fullBodyStr = JSON.stringify(sanitizedBody, null, 2);
+    logger.info(
+      `[${requestId}] ▶ 入参 | ${method} ${url} | model=${sanitizedBody.model || 'N/A'} | streaming=${streaming} | timeout=${timeout ?? '默认'}`,
+      fullBodyStr
+    );
+
+    // 【思考模式 max_tokens 预算守卫 - 16_THINKING_MODE_SAMPLING_CONFIG.md §4.2】
+    // reasoning_content（思维链）消耗 max_tokens 预算：小预算下会出现 content 为空 +
+    // finish_reason=length（非 bug）。服务端 preset 思考常开，仅当请求显式
+    // chat_template_kwargs.enable_thinking=false 时才视为关闭；开启（或未声明）时
+    // 预算低于 1024 记录警告（不改写请求体，保持调用方语义）。
+    if (
+      sanitizedBody.max_tokens !== undefined &&
+      Number(sanitizedBody.max_tokens) < 1024 &&
+      sanitizedBody.chat_template_kwargs?.enable_thinking !== false
+    ) {
+      logger.warn(`[${requestId}] 思考模式 max_tokens 预算偏低（< 1024）`, undefined, {
+        requestId,
+        max_tokens: sanitizedBody.max_tokens,
+        thinkingControl: sanitizedBody.chat_template_kwargs?.enable_thinking,
+        hint: 'reasoning_content 消耗 max_tokens 预算，过低会导致 content 为空 + finish_reason=length。请提升预算至 ≥1024（长思考模型建议 ≥2048），或在请求级关闭思考（chat_template_kwargs.enable_thinking=false）'
+      });
     }
     
     // 输入验证
@@ -247,16 +221,7 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
       const effectiveTimeout = callerUnlimited ? 0 : (timeout || configuredRequestTimeout);
 
       activeRequests.set(senderId, { controller, timeoutId: undefined, connectionTimeoutId: undefined });
-      
-      logger.info(`[${requestId}] 正在发送流式请求到 ${url}...`, undefined, {
-        requestId,
-        timestamp: startTimeStr,
-        url: url,
-        method: method,
-        connectionTimeout: CONNECTION_TIMEOUT,
-        requestTimeout: effectiveTimeout > 0 ? effectiveTimeout : '无限制'
-      });
-      
+
       // 设置连接超时检测
       if (CONNECTION_TIMEOUT > 0) {
         connectionTimeoutId = setTimeout(() => {
@@ -306,26 +271,12 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
           activeRequests.set(senderId, { controller, timeoutId: undefined, connectionTimeoutId: undefined });
         }
         
-        // 记录响应时间
+        // 记录响应时间（首字节 TTFB）与状态码，供最终精简统计使用
         const endTime = new Date();
         const endTimeStr = endTime.toISOString();
         const responseTime = endTime.getTime() - startTime.getTime();
-        
-        const contentType = response.headers.get('content-type') || 'unknown';
-        const contentLength = response.headers.get('content-length') || 'unknown';
-        
-        logger.info(`[${requestId}] 收到响应，状态码: ${response.status}`, undefined, {
-          requestId,
-          timestamp: endTimeStr,
-          status: response.status,
-          statusText: response.statusText,
-          url: url,
-          response_time_ms: responseTime,
-          content_type: contentType,
-          content_length: contentLength,
-          headers: Object.fromEntries(response.headers.entries())
-        });
-        
+        const httpStatus = response.status;
+
         if (!response.ok) {
           try {
             const errorText = await response.text();
@@ -386,12 +337,6 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         let chunkCount = 0;
         let totalBytesReceived = 0;
         const streamReadStartTime = Date.now();
-        
-        logger.info(`[${requestId}] 开始读取流式响应数据...`, undefined, {
-          requestId,
-          timestamp: new Date().toISOString(),
-          url: url
-        });
 
         // 背压控制：有界队列 + 高/低水位机制
         //
@@ -470,15 +415,7 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
           const { done, value } = await reader.read();
 
           if (done) {
-            logger.info(`[${requestId}] 流式数据读取完成 (done=true)`, undefined, {
-              requestId,
-              timestamp: new Date().toISOString(),
-              total_chunks: chunkCount,
-              total_bytes: totalBytesReceived,
-              accumulated_data_length: accumulatedData.length,
-              total_time_ms: Date.now() - streamReadStartTime,
-              backpressure_pause_count: backpressurePauseCount
-            });
+            // 【ai-handler 日志收敛】"流式数据读取完成"统计并入循环结束后的精简统计日志，此处仅 break
             break;
           }
 
@@ -521,36 +458,20 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         const finalItems = backpressureQueue.drain();
         sendQueuedItems(finalItems, 'final');
 
-        // 记录响应完成时间
+        // ===== 精简统计日志：一份，含状态码 / 首字节耗时 / 流读取耗时 / 总耗时 / 分片数 / 字节数 =====
+        // 【ai-handler 日志收敛】原"流式响应完成"+"流式响应原始数据"两条收敛为 1 条精简统计。
+        // 原始 SSE 流数据（data: {...} 分片）不再落盘——它是传输层噪音，非设计初衷的"完整输出"；
+        // 仅在解析失败错误路径保留（截断）用于诊断。MAX_RAW_LOG_SIZE 仅服务于该错误路径。
         const completeTime = new Date();
         const completeTimeStr = completeTime.toISOString();
         const totalTime = completeTime.getTime() - startTime.getTime();
         const streamReadTime = Date.now() - streamReadStartTime;
-        
-        logger.info(`[${requestId}] 流式响应完成`, undefined, {
-          requestId,
-          timestamp: completeTimeStr,
-          total_chunks: chunkCount,
-          total_bytes: totalBytesReceived,
-          accumulated_data_length: accumulatedData.length,
-          stream_read_time_ms: streamReadTime,
-          total_request_time_ms: totalTime
-        });
-        
-        // ===== 出参日志：记录原始 SSE 累积数据 =====
-        // 【重点标记 - 日志过大修复】原代码将完整 accumulatedData（可达 200KB+）作为 details 传入，
-        // 导致日志文件快速达到 10MB 限制并轮转，后续日志写入新文件看似"不记录"。
-        // 修复：限制原始数据日志大小为 50KB，超出部分截断并记录总长度。
-        const MAX_RAW_LOG_SIZE = 50 * 1024; // 50KB
-        const MAX_CONTENT_LOG_SIZE = 20 * 1024; // 20KB
-        const truncateForLog = (str: string): string =>
-          str && str.length > MAX_CONTENT_LOG_SIZE
-            ? str.substring(0, MAX_CONTENT_LOG_SIZE) + `... [截断，总长度: ${str.length}]`
-            : str;
-        const rawDataToLog = accumulatedData.length > MAX_RAW_LOG_SIZE
-          ? accumulatedData.substring(0, MAX_RAW_LOG_SIZE) + `\n\n... [截断] 原始数据总长度: ${accumulatedData.length} 字节，仅记录前 50KB`
-          : accumulatedData;
-        logger.info(`[${requestId}] 流式响应原始数据（总长度: ${accumulatedData.length} 字节）`, rawDataToLog);
+        const MAX_RAW_LOG_SIZE = 50 * 1024; // 50KB（仅解析失败错误路径诊断截断用）
+        logger.info(
+          `[${requestId}] 统计 | status=${httpStatus} | ttfb=${responseTime}ms | stream_read=${streamReadTime}ms | total=${totalTime}ms | chunks=${chunkCount} | bytes=${totalBytesReceived} | backpressure_pauses=${backpressurePauseCount}`,
+          undefined,
+          { requestId, timestamp: completeTimeStr }
+        );
         
         // 解析最终数据 - 修复：改进 SSE 解析逻辑
         let data;
@@ -592,14 +513,13 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
               const lastLine = jsonLines[jsonLines.length - 1];
               try {
                 data = JSON.parse(lastLine);
-                // ===== 出参日志：记录 AI 解析后的回复内容 =====
-                logger.info(`[${requestId}] SSE 解析成功 - AI完整回复内容`, undefined, {
-                  requestId,
-                  lineCount: jsonLines.length,
-                  fullContentLength: fullContent.length,
-                  fullContent: truncateForLog(fullContent),
-                  parsedData: truncateForLog(JSON.stringify(data))
-                });
+                // ===== 出参日志：一份完整出参（不截断）=====
+                // 【ai-handler 日志收敛】移除无意义的 parsedData（最后一个分片行），取消 20KB 截断，
+                // 完整记录累加后的 AI 回复内容。
+                logger.info(
+                  `[${requestId}] ◀ 出参 | AI完整回复（${fullContent.length} 字符）`,
+                  fullContent
+                );
               } catch (parseError) {
                 logger.warn(`[${requestId}] SSE 最后一个 data: 行解析失败，尝试合并所有 data: 行`, undefined, {
                   requestId,
@@ -630,12 +550,11 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
                         finish_reason: 'stop'
                       }]
                     };
-                    logger.info(`[${requestId}] SSE 解析成功（合并所有 data: 行）- AI完整回复内容`, undefined, {
-                      requestId,
-                      combinedLength: combinedContent.length,
-                      fullContent: truncateForLog(combinedContent),
-                      parsedData: truncateForLog(JSON.stringify(data))
-                    });
+                    // ===== 出参日志：一份完整出参（合并所有 data: 行，不截断）=====
+                    logger.info(
+                      `[${requestId}] ◀ 出参 | AI完整回复（${combinedContent.length} 字符，合并所有 data: 行）`,
+                      combinedContent
+                    );
                   } else {
                     logger.warn(`[${requestId}] SSE 合并所有 data: 行后仍无有效内容`, undefined, { requestId });
                     data = null;
@@ -653,10 +572,11 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
             // 处理普通 JSON 格式
             try {
               data = JSON.parse(accumulatedData);
-              logger.info(`[${requestId}] 普通 JSON 解析成功 - AI完整回复内容`, undefined, {
-                requestId,
-                parsedData: data
-              });
+              // ===== 出参日志：一份完整出参（普通 JSON，不截断）=====
+              logger.info(
+                `[${requestId}] ◀ 出参 | AI完整回复（普通 JSON）`,
+                JSON.stringify(data, null, 2)
+              );
             } catch (parseError) {
               logger.warn(`[${requestId}] 普通 JSON 解析失败`, undefined, {
                 requestId,
@@ -726,15 +646,11 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
                   finish_reason: 'stop'
                 }]
               };
-              // ===== 出参日志：恢复的内容完整记录（不截断） =====
-              logger.info(`[${requestId}] 从原始数据中恢复内容成功 - AI完整回复内容`, undefined, {
-                requestId,
-                restoredLength: unescapedContent.length,
-                recoveryStrategy: sseDataLines.length > 0 ? 'sse-delta-accumulate' : 'regex-last-content',
-                sseLineCount: sseDataLines.length,
-                fullContent: truncateForLog(unescapedContent),
-                parsedData: data
-              });
+              // ===== 出参日志：一份完整出参（从原始数据恢复，不截断）=====
+              logger.info(
+                `[${requestId}] ◀ 出参 | AI完整回复（${unescapedContent.length} 字符，从原始数据恢复）`,
+                unescapedContent
+              );
             }
           } catch (recoveryError) {
             logger.warn(`[${requestId}] 从原始数据恢复内容失败`, undefined, {
@@ -821,14 +737,6 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
       const senderId = event.sender.id;
       activeRequests.set(senderId, { controller, timeoutId, connectionTimeoutId });
 
-      logger.info(`[${requestId}] 正在发送请求到 ${url}...`, undefined, {
-        requestId,
-        timestamp: startTimeStr,
-        url: url,
-        method: method,
-        connectionTimeout: CONNECTION_TIMEOUT,
-        requestTimeout: effectiveTimeout > 0 ? effectiveTimeout : '无限制'
-      });
       try {
         const response = await fetch(url, {
           method,
@@ -843,21 +751,12 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         if (timeoutId) {
           clearTimeout(timeoutId);
         }
-        
-        // 记录响应时间
+
+        // 记录响应时间（非流式下即总耗时）与状态码，供最终精简统计使用
         const endTime = new Date();
         const endTimeStr = endTime.toISOString();
         const responseTime = endTime.getTime() - startTime.getTime();
-        
-        logger.info(`[${requestId}] 收到响应，状态码: ${response.status}`, undefined, {
-          requestId,
-          timestamp: endTimeStr,
-          status: response.status,
-          statusText: response.statusText,
-          url: url,
-          response_time_ms: responseTime
-        });
-        
+
         if (!response.ok) {
           try {
             const errorText = await response.text();
@@ -910,14 +809,17 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         
         try {
           const data = await response.json();
-          // ===== 出参日志：完整记录非流式响应数据（不截断） =====
-          logger.info(`[${requestId}] 响应成功 - AI完整回复内容`, undefined, {
-            requestId,
-            timestamp: new Date().toISOString(),
-            data_length: JSON.stringify(data).length,
-            response_time_ms: responseTime,
-            parsedData: data
-          });
+          // ===== 出参日志：一份完整出参（非流式，不截断）=====
+          logger.info(
+            `[${requestId}] ◀ 出参 | AI完整回复（非流式）`,
+            JSON.stringify(data, null, 2)
+          );
+          // ===== 精简统计日志 =====
+          logger.info(
+            `[${requestId}] 统计 | status=${response.status} | total=${responseTime}ms | bytes=${JSON.stringify(data).length}`,
+            undefined,
+            { requestId, timestamp: new Date().toISOString() }
+          );
           // 清理 activeRequests 中的 AbortController
           activeRequests.delete(senderId);
           return {

@@ -121,7 +121,7 @@ const ExportDialog: React.FC<ExportDialogProps> = ({ open, onClose, messages, ch
           全选（{selectedMessages.length}/{messages.length} 条）
         </Checkbox>
       </div>
-      <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-color, #334155)', borderRadius: 6, padding: 8 }}>
+      <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-base, #334155)', borderRadius: 6, padding: 8 }}>
         {messages.map((m) => (
           <div key={m.id} style={{ padding: '4px 0' }}>
             <Checkbox

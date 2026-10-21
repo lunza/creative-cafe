@@ -1,5 +1,10 @@
 import type { WritingV2API } from '../../shared/types/writing-v2.types';
 import type {
+  CharacterStateDef,
+  RuntimeState,
+  StateUpdate
+} from '../../shared/characterState/types';
+import type {
   PromptPolishRequest,
   PromptPolishResult
 } from '../../shared/types/promptTemplate.types';
@@ -125,6 +130,10 @@ interface ElectronAPI {
     testRead: (path: string) => Promise<any>;
     getWorldBookRelations: (path: string) => Promise<Array<{ worldBookPath: string; enabled: boolean; priority: number; filterTags?: string[] }>>;
     setWorldBookRelations: (path: string, relations: Array<{ worldBookPath: string; enabled: boolean; priority: number; filterTags?: string[] }>) => Promise<{ success: boolean; error?: string }>;
+    /** 读取角色卡 character_state 字段（旧卡回退内置好感度态，返回数组始终非空） */
+    getCharacterState: (path: string) => Promise<CharacterStateDef[]>;
+    /** 写入角色卡 character_state 字段（整组替换） */
+    setCharacterState: (path: string, defs: CharacterStateDef[]) => Promise<{ success: boolean; error?: string }>;
   };
   favorites: {
     /** 读取收藏列表（[{ path, name, addedAt }]，path 为角色卡绝对路径） */
@@ -137,6 +146,17 @@ interface ElectronAPI {
   characterConfig: {
     save: (characterCardId: string, config: any) => Promise<{ success: boolean; error?: string }>;
     load: (characterCardId: string) => Promise<{ success: boolean; config: any | null }>;
+  };
+  // 数值驱动角色状态：运行时状态（per-chatId）
+  characterState: {
+    /** 读取运行时状态；文件不存在/损坏 → 回退角色卡默认值 */
+    load: (chatId: string, defs: CharacterStateDef[]) => Promise<RuntimeState>;
+    /** 持久化完整运行时状态（手动编辑 / 首轮初始化） */
+    save: (state: RuntimeState) => Promise<RuntimeState>;
+    /** 对一组 delta 经度量衡钳制后落库并追加历史（主进程权威执行点）；decay 为可选衰减配置（Task 12.4） */
+    update: (chatId: string, defs: CharacterStateDef[], deltas: StateUpdate[], maxDelta?: number, decay?: { enabled: boolean; step: number }) => Promise<{ state: RuntimeState; logs: string[] }>;
+    /** 清空运行时状态回退角色卡默认值（新对话 / 清空历史） */
+    reset: (chatId: string, defs: CharacterStateDef[]) => Promise<RuntimeState>;
   };
   avatar: {
     list: () => Promise<any[]>;
@@ -547,9 +567,13 @@ interface ElectronAPI {
   // 向量嵌入 API
   embedding: {
     generate: (text: string) => Promise<{ success: boolean; vector?: number[]; error?: string; dimension?: number; model?: string }>;
-    testConnection: () => Promise<{ success: boolean; mode: string; dimension: number; error?: string; details?: string }>;
+    testConnection: (config?: any) => Promise<{ success: boolean; mode: string; dimension: number; error?: string; details?: string; model?: string }>;
     setMode: (mode: string) => Promise<{ success: boolean; mode?: string; error?: string }>;
     getMode: () => Promise<{ success: boolean; mode: string; dimension: number }>;
+    /** 模型探查：获取模型列表（含服务端附带的维度元数据，若有） */
+    listModels: (config?: any) => Promise<{ success: boolean; models: string[]; modelDimensions?: Record<string, number>; error?: string }>;
+    /** 模型探查：对指定模型发起一次最小 embedding 请求，返回真实向量维度 */
+    probeModel: (params: { remoteApiUrl: string; remoteApiKey?: string; remoteApiKeyTransmission?: 'header' | 'body'; model?: string }) => Promise<{ success: boolean; model?: string; dimension?: number; details?: string; error?: string }>;
   };
   // 知识库 API
   knowledge: {
@@ -652,12 +676,18 @@ interface ElectronAPI {
     get: (moduleId: string) => Promise<{ success: boolean; data?: any; error?: string }>;
     save: (template: any, modifiedBy: string, changeSummary: string) => Promise<{ success: boolean; data?: any; error?: string }>;
     getHistory: (moduleId: string) => Promise<{ success: boolean; data?: any[]; error?: string }>;
-    rollback: (moduleId: string, version: number, modifiedBy: string) => Promise<{ success: boolean; data?: any; error?: string }>;
+    rollback: (moduleId: string, recordId: string, modifiedBy: string) => Promise<{ success: boolean; data?: any; error?: string }>;
     clearHistory: (moduleId: string) => Promise<{ success: boolean; error?: string }>;
-    build: (moduleId: string, variables: Record<string, string>) => Promise<{ success: boolean; data?: { systemPrompt: string; userPrompt: string }; error?: string }>;
+    build: (moduleId: string, variables: Record<string, string>, template?: any) => Promise<{ success: boolean; data?: { systemPrompt: string; userPrompt: string; missingVariables?: string[]; missingRequiredVariables?: string[]; missingTemplate?: boolean }; error?: string }>;
     validate: (template: any) => Promise<{ success: boolean; data?: any; error?: string }>;
     reset: (moduleId: string) => Promise<{ success: boolean; data?: any; error?: string }>;
+    resetAll: () => Promise<{ success: boolean; data?: { count: number }; error?: string }>;
+    // 【FP-06 用量统计】各模板使用频次与最后使用时间
+    usageStats: () => Promise<{ success: boolean; data?: Record<string, { count: number; lastUsed: number }>; error?: string }>;
     optimize: (request: PromptPolishRequest) => Promise<{ success: boolean; data?: PromptPolishResult; error?: string }>;
+    // 【FP-02】全量导出/导入（strategy: overwrite | skip | rename）
+    exportAll: () => Promise<{ success: boolean; data?: { path: string }; error?: string }>;
+    import: (strategy: string) => Promise<{ success: boolean; data?: { result: { imported: string[]; skipped: string[]; renamed: Record<string, string>; historyImported: number }; path: string }; error?: string }>;
   };
 
   // Token 计数 API（精确 cl100k_base，由主进程 TokenCountService 提供）
@@ -1273,6 +1303,8 @@ interface ElectronAPI {
         durationMs: number;
         status: 'ready' | 'error';
       } | null;
+      /** 是否处于暂停态（status='vectorizing' 且所有 worker 挂起时为 true） */
+      paused?: boolean;
     }>;
 
     /**
@@ -1291,6 +1323,18 @@ interface ElectronAPI {
 
     /** 取消进行中的向量化（在当前批次结束后生效；已写入向量保留） */
     cancelVectorization: () => Promise<{
+      success: boolean;
+      message?: string;
+    }>;
+
+    /** 暂停进行中的向量化（当前批次结束后挂起；已写入向量保留，可无损续跑） */
+    pauseVectorization: () => Promise<{
+      success: boolean;
+      message?: string;
+    }>;
+
+    /** 继续已暂停的向量化（挂起的 worker 立即恢复领取批次） */
+    resumeVectorization: () => Promise<{
       success: boolean;
       message?: string;
     }>;
@@ -1332,7 +1376,7 @@ interface ElectronAPI {
      */
     onProgress: (
       callback: (event: {
-        phase: 'starting' | 'embedding' | 'storing' | 'finalizing' | 'done' | 'error' | 'cancelled';
+        phase: 'starting' | 'embedding' | 'storing' | 'finalizing' | 'paused' | 'done' | 'error' | 'cancelled';
         current: number;
         total: number;
         percentage: number;

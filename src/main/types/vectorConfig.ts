@@ -129,6 +129,15 @@ export interface VectorConfig {
   autoVectorizeWorldBook: boolean;
   autoVectorizeKnowledge: boolean;
   dimension?: number;
+  /**
+   * Embedding 模型单次输入的最大 token 预算（超长文本在 generateEmbedding 内截断）。
+   *
+   * 不同嵌入模型输入上限差异大：EmbeddingGemma-440M=512、bge-m3=8192。
+   * 默认 480（为 512 上限模型留余量）。世界书等长条目整段向量化时，
+   * 超过模型上限会被服务端 500 拒收（"input too large"），截断后全部条目均可向量化。
+   * 注意：完整内容仍存于向量元数据供注入，截断仅影响用于检索的 embedding 文本。
+   */
+  embeddingMaxInputTokens?: number;
   
   // 禁止字段说明（以下字段不应出现在此配置中）：
   // - vectors: number[][] - 向量数组，应存储在 vectors.db
@@ -151,6 +160,8 @@ export interface BatchEmbeddingResult {
   success: boolean;
   vectors?: number[][];
   error?: string;
+  /** 缓存命中条数（embedWithCache 管线统计；调用方可选读） */
+  cacheHits?: number;
 }
 
 export interface ConnectionTestResult {

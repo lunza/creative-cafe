@@ -1,0 +1,161 @@
+/* 数值驱动角色状态——右侧面板样式（Task 8.1） */
+
+.state-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px;
+}
+
+.state-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--config-panel-sub-title-color, #e2e8f0);
+}
+
+.state-reset-btn {
+  margin-left: auto;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.state-panel-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary, #94a3b8);
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.state-help-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-secondary, #94a3b8);
+  cursor: help;
+}
+
+.state-loading,
+.state-empty {
+  padding: 18px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.state-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.state-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--config-panel-card-bg, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--config-panel-card-border, rgba(255, 255, 255, 0.08));
+}
+
+.state-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.state-item-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary, #f1f5f9);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.state-builtin-badge {
+  font-size: 9px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--color-primary, #1890ff);
+  color: var(--accent-contrast, #ffffff);
+  line-height: 15px;
+  font-weight: 400;
+}
+
+.state-item-value {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-primary, #1890ff);
+}
+
+.state-item-stage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.state-stage-no {
+  color: var(--text-secondary, #94a3b8);
+}
+
+.state-stage-name {
+  color: var(--color-primary, #1890ff);
+  font-weight: 500;
+}
+
+.state-item-behavior {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.state-item-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.state-item-control .ant-slider {
+  flex: 1;
+  margin: 0;
+}
+
+.state-item-input {
+  width: 64px;
+  flex-shrink: 0;
+}
+
+.state-trend-svg {
+  display: block;
+  width: 120px;
+  height: 32px;
+  margin-top: 2px;
+}
+
+.state-trend-zero {
+  stroke: var(--text-secondary, #94a3b8);
+  stroke-width: 0.5;
+  stroke-dasharray: 3 3;
+  opacity: 0.5;
+}
+
+.state-trend-path {
+  stroke: var(--color-primary, #1890ff);
+  stroke-width: 1.5;
+}
+
+.state-trend-dot {
+  fill: var(--color-primary, #1890ff);
+}
+
+.state-trend-empty {
+  font-size: 10px;
+  color: var(--text-secondary, #94a3b8);
+  padding: 4px 0;
+}

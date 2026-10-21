@@ -45,6 +45,12 @@ describe('buildLengthGuidancePrompt（Spec: fix-ai-response-length-degradation /
       const prompt = buildLengthGuidancePrompt(300, false, '艾莉');
       expect(prompt).not.toContain('重要提醒');
     });
+
+    it('日常模式不再强制情绪变化，改为自然的情绪流动（Spec: optimize-dialogue-state-system-and-coordination / Task 3.3）', () => {
+      const prompt = buildLengthGuidancePrompt(300, false, '艾莉');
+      expect(prompt).not.toContain('情绪变化');
+      expect(prompt).toContain('自然的情绪流动');
+    });
   });
 
   describe('强化模式（strengthen=true）— 救火机制保留', () => {
@@ -140,7 +146,7 @@ describe('buildCharacterContext options 参数（Spec: Task 3.3 / 8.2）', () =>
 
     it('未传入 options 时仍输出角色卡权威约束（验证主流程未受影响）', () => {
       const ctx = buildCharacterContext(baseInfo, 'User');
-      expect(ctx).toContain('【重要】角色卡设定为绝对权威');
+      expect(ctx).toContain('<authority>');
       expect(ctx).toContain('艾莉');
     });
   });
@@ -170,7 +176,7 @@ describe('buildCharacterContext options 参数（Spec: Task 3.3 / 8.2）', () =>
   describe('长度引导段在角色卡权威约束之后', () => {
     it('"通常在 300 字左右"出现在"角色卡设定为绝对权威"之后', () => {
       const ctx = buildCharacterContext(baseInfo, 'User', { minResponseChars: 300 });
-      const authorityIdx = ctx.indexOf('【重要】角色卡设定为绝对权威');
+      const authorityIdx = ctx.indexOf('<authority>');
       const lengthIdx = ctx.indexOf('通常在 300 字左右');
       expect(authorityIdx).toBeGreaterThanOrEqual(0);
       expect(lengthIdx).toBeGreaterThan(authorityIdx);

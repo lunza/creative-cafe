@@ -1,12 +1,11 @@
 import { ipcMain } from 'electron';
-import fs from 'fs/promises';
-import path from 'path';
 import { chatStorageService, ChatMessage, TestChatData } from '../../services/ChatStorageService';
 import { chatVectorizationService } from '../../services/ChatVectorizationService';
 import { chatVersionService } from '../../services/ChatVersionService';
 import { tableSnapshotService } from '../../services/TableSnapshotService';
 import { versionLinkerService } from '../../services/VersionLinkerService';
-import { getUserDataPath } from '../../utils/appPath';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格快照读改道 SQLite
+import { memoryTableStore } from '../../services/memory/MemoryTableStore';
 import type { CharacterTraitItem } from '../../../shared/types/characterTrait.types';
 
 function getCharacterTestChat(creativeId: string, characterCardId: string): TestChatData | null {
@@ -57,22 +56,18 @@ async function saveCharacterTestChat(
 
   // 【Spec: enhance-conversation-image-auditability / Task 1】
   // 创建联动版本：复用 createVersion 已生成的聊天版本文件，仅创建表格快照并写入版本索引。
-  // 表格数据文件路径为 {userDataPath}/data/memories/chatlog/{safeChatId}.json
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格快照读改道 SQLite
   try {
-    const safeChatId = characterCardName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
-    const tableFilePath = path.join(getUserDataPath(), 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-
     let tableData: any;
-    try {
-      const tableContent = await fs.readFile(tableFilePath, 'utf8');
-      const parsed = JSON.parse(tableContent);
+    const loadedTable = memoryTableStore.load(characterCardName);
+    if (loadedTable) {
       tableData = {
-        sheets: parsed.sheets || [],
-        headers: parsed.headers || {},
-        data: parsed.data || {},
+        sheets: loadedTable.sheets || [],
+        headers: loadedTable.headers || {},
+        data: loadedTable.data || {},
       };
-    } catch {
-      // 表格文件不存在（新对话尚未创建表格），跳过表格快照数据
+    } else {
+      // 表格不存在（新对话尚未创建表格），跳过表格快照数据
       tableData = undefined;
     }
 

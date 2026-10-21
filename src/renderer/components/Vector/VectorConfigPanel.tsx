@@ -45,7 +45,7 @@ const MODEL_NAME_MIGRATION: Record<string, string> = {
 const CONFIG_GROUPS: VectorConfigGroup = {
   common: {
     title: '通用配置',
-    fields: ['dimension', 'cacheEnabled', 'cacheL1Size', 'cacheL1TTL', 'cacheL2TTL'],
+    fields: ['dimension', 'embeddingMaxInputTokens', 'cacheEnabled', 'cacheL1Size', 'cacheL1TTL', 'cacheL2TTL'],
   },
   remote: {
     title: '远程 API 配置',
@@ -95,6 +95,11 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
   const [modelDownloading, setModelDownloading] = useState<{ [key: string]: boolean }>({});
   const [modelOptions, setModelOptions] = useState<{ label: string; value: string }[]>([]);
   const [modelLoading, setModelLoading] = useState(false);
+  // 模型探查（probe）状态：modelDimensions 为服务端 /v1/models 附带的维度元数据；
+  // probedDimension 为最近一次探查/列表匹配得到的真实维度（用于维度字段建议项）
+  const [modelDimensions, setModelDimensions] = useState<Record<string, number>>({});
+  const [probedDimension, setProbedDimension] = useState<number | null>(null);
+  const [dimensionProbing, setDimensionProbing] = useState(false);
 
   // Spec: M-2/CR-2 — 骨架收敛到共享 hook。个性化钩子：
   // - buildInitialValues：按 embeddingMode 选默认集 + 旧模型名迁移 + disabled 分支不合并默认
@@ -235,7 +240,16 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
 
     if (result.success) {
       const modelLabel = result.model ? ` (${result.model.split('/').pop()})` : '';
-      message.success(`连接测试成功${modelLabel}：${result.details || '成功'}`);
+      // 模型探查自动匹配：测试请求已真实调用模型，返回的 dimension 即模型真实输出维度。
+      // 与表单当前值不一致时自动改写 dimension 字段（需保存后生效，
+      // 保存时 VectorConfigManager 会触发维度变更事件重建向量后端）。
+      if (typeof result.dimension === 'number' && result.dimension > 0 && result.dimension !== formValues.dimension) {
+        form.setFieldsValue({ dimension: result.dimension });
+        setProbedDimension(result.dimension);
+        message.success(`连接测试成功${modelLabel}：探查向量维度为 ${result.dimension} 维，已自动匹配「向量维度」设置（保存后生效）`);
+      } else {
+        message.success(`连接测试成功${modelLabel}：${result.details || '成功'}`);
+      }
       setTestResultDetail(result);
     } else {
       const modelLabel = result.model ? ` (${result.model.split('/').pop()})` : '';
@@ -276,6 +290,19 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
       if (result.success && result.models.length > 0) {
         const options = result.models.map((m: string) => ({ label: m, value: m }));
         setModelOptions(options);
+        // 服务端在 /v1/models 附带维度元数据时（Xinference / TEI 等）：
+        // 直接建立 模型→维度 映射，若当前 remoteModel 已知维度则立即自动匹配
+        if (result.modelDimensions && Object.keys(result.modelDimensions).length > 0) {
+          setModelDimensions(result.modelDimensions);
+          const currentModel = formValues.remoteModel;
+          const knownDim = currentModel ? result.modelDimensions[currentModel] : undefined;
+          if (knownDim && knownDim !== formValues.dimension) {
+            form.setFieldsValue({ dimension: knownDim });
+            setProbedDimension(knownDim);
+            message.success(`成功获取 ${result.models.length} 个模型，已自动匹配 ${currentModel} 的向量维度为 ${knownDim} 维（保存后生效）`);
+            return;
+          }
+        }
         message.success(`成功获取 ${result.models.length} 个模型`);
       } else {
         message.warning(result.error || '未获取到模型列表');
@@ -287,6 +314,47 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
     }
   }, [form]);
 
+  /**
+   * 模型探查自动匹配（选中远程模型时触发）：
+   * 1. 优先采用模型列表元数据中的维度（零请求）
+   * 2. 元数据缺失时对选中模型发起一次最小 embedding 探查请求，
+   *    按返回的真实向量维度自动改写「向量维度」字段
+   */
+  const handleRemoteModelSelect = useCallback(async (model: string) => {
+    const knownDim = modelDimensions[model];
+    if (knownDim) {
+      form.setFieldsValue({ dimension: knownDim });
+      setProbedDimension(knownDim);
+      message.success(`模型 ${model} 已匹配向量维度 ${knownDim} 维（来自模型列表元数据，保存后生效）`);
+      return;
+    }
+    const formValues = form.getFieldsValue();
+    if (!formValues.remoteApiUrl) {
+      message.warning('请先填写远程 API 地址，系统才能探查模型维度');
+      return;
+    }
+    setDimensionProbing(true);
+    try {
+      const result = await window.electronAPI.embedding.probeModel({
+        remoteApiUrl: formValues.remoteApiUrl,
+        remoteApiKey: formValues.remoteApiKey,
+        remoteApiKeyTransmission: formValues.remoteApiKeyTransmission,
+        model,
+      });
+      if (result.success && result.dimension) {
+        form.setFieldsValue({ dimension: result.dimension });
+        setProbedDimension(result.dimension);
+        message.success(`模型 ${result.model || model} 探查成功：已自动匹配向量维度为 ${result.dimension} 维（保存后生效）`);
+      } else {
+        message.warning(`模型探查失败：${result.error || '未知错误'}，可手动填写向量维度或点击「测试嵌入连接」重新探查`);
+      }
+    } catch (error) {
+      message.warning('模型探查失败，可手动填写向量维度或点击「测试嵌入连接」重新探查');
+    } finally {
+      setDimensionProbing(false);
+    }
+  }, [form, modelDimensions]);
+
   const renderField = useCallback((fieldName: string) => {
     switch (fieldName) {
       case 'dimension':
@@ -296,17 +364,43 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
             label={
               <Space>
                 向量维度
-                <Tooltip title="向量维度需与所选嵌入模型一致。本地模式：qwen3-emb-0.6b→1024 维、qwen3-emb-4b→2560 维、qwen3-emb-8b→4096 维；远程模式默认 4096 维（qwen3-embedding-8b）。选择本地模型时维度会自动联动。切换维度时，不同维度的向量数据独立存储，互不影响。">
+                <Tooltip title="向量维度需与所选嵌入模型一致。远程模式：选中模型或测试连接时系统会自动探查模型并匹配真实输出维度（可手动覆盖，支持任意维数）。本地模式：qwen3-emb-0.6b→1024 维、qwen3-emb-4b→2560 维、qwen3-emb-8b→4096 维，选择本地模型时维度会自动联动。切换维度时，不同维度的向量数据独立存储，互不影响。">
+                  <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
+                </Tooltip>
+              </Space>
+            }
+            getValueFromEvent={(value) => {
+              // 保证 dimension 始终以 number 落表（AutoComplete 输入产生 string）
+              const n = Number(value);
+              return Number.isFinite(n) && n > 0 ? Math.floor(n) : value;
+            }}
+          >
+            <AutoComplete
+              placeholder="向量维度（模型探查自动匹配，可手动输入任意维数）"
+              options={[
+                ...(probedDimension ? [{ value: probedDimension, label: `${probedDimension} 维（模型探查自动匹配）` }] : []),
+                { value: 1024, label: '1024 维（qwen3-emb-0.6b 本地）' },
+                { value: 2560, label: '2560 维（qwen3-emb-4b 本地）' },
+                { value: 4096, label: '4096 维（qwen3-emb-8b 本地 / 远程）' },
+              ]}
+              filterOption={(input, option) => String(option?.value ?? '').includes(input)}
+            />
+          </Form.Item>
+        );
+      case 'embeddingMaxInputTokens':
+        return (
+          <Form.Item
+            name="embeddingMaxInputTokens"
+            label={
+              <Space>
+                模型输入上限（tokens）
+                <Tooltip title="嵌入模型单次输入的最大 token 数。超长文本（如世界书长条目）向量化前会按此预算截断，避免被模型服务端 500 拒收导致条目丢失。按模型设置：EmbeddingGemma-440M=512（建议 480）、bge-m3=8192（建议 8000）、Qwen3-Embedding=32768（建议 32000）。完整内容仍会存入向量元数据，截断仅影响用于检索的 embedding 文本。">
                   <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
                 </Tooltip>
               </Space>
             }
           >
-            <Select placeholder="选择向量维度">
-              <Option value={1024}>1024 维（qwen3-emb-0.6b 本地）</Option>
-              <Option value={2560}>2560 维（qwen3-emb-4b 本地）</Option>
-              <Option value={4096}>4096 维（qwen3-emb-8b 本地 / 远程）</Option>
-            </Select>
+            <InputNumber min={64} max={32768} step={64} style={{ width: '100%' }} placeholder="如 512 上限模型填 480" />
           </Form.Item>
         );
       case 'remoteApiUrl':
@@ -338,6 +432,7 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
                   placeholder="text-embedding-ada-002"
                   filterOption={false}
                   style={{ width: '100%' }}
+                  onSelect={handleRemoteModelSelect}
                 />
               </Form.Item>
               <Button
@@ -349,6 +444,13 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
                 获取模型列表
               </Button>
             </Space.Compact>
+            {dimensionProbing && (
+              <div style={{ marginTop: 4 }}>
+                <Tag color="processing" icon={<SyncOutlined spin />}>
+                  正在探查模型维度，完成后自动匹配「向量维度」…
+                </Tag>
+              </div>
+            )}
           </Form.Item>
         );
       case 'remoteApiKey':
@@ -440,7 +542,7 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
       default:
         return null;
     }
-  }, [modelOptions, modelLoading, handleFetchModels]);
+  }, [modelOptions, modelLoading, handleFetchModels, handleRemoteModelSelect, probedDimension, dimensionProbing]);
 
   const renderModeSection = useCallback(() => {
     const modeFields = MODE_FIELD_MAP[activeEmbeddingMode];

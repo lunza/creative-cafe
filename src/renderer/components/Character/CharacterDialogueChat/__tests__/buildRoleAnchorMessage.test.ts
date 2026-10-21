@@ -22,8 +22,9 @@ describe('buildRoleAnchorMessage', () => {
       '小明'
     );
     expect(msg.role).toBe('system');
+    // Spec: optimize-dialogue-state-system-and-coordination / Task 2.3 —— 深度锚定追加冲突句
     expect(msg.content).toBe(
-      '[角色锚定] 朱迪 的核心设定：勇敢坚定的兔子警官。始终以 朱迪 视角回复，禁止替 小明 发言。'
+      '[角色锚定] 朱迪 的核心设定：勇敢坚定的兔子警官。始终以 朱迪 视角回复，禁止替 小明 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。'
     );
   });
 
@@ -83,9 +84,9 @@ describe('buildRoleAnchorMessage', () => {
       { name: '空角色', personality: '', description: '' },
       'User'
     );
-    // summary 为空：核心设定：。始终以...
+    // summary 为空：核心设定：。始终以...（Spec: optimize-dialogue-state-system-and-coordination / Task 2.3 追加冲突句）
     expect(msg.content).toBe(
-      '[角色锚定] 空角色 的核心设定：。始终以 空角色 视角回复，禁止替 User 发言。'
+      '[角色锚定] 空角色 的核心设定：。始终以 空角色 视角回复，禁止替 User 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。'
     );
   });
 
@@ -95,7 +96,7 @@ describe('buildRoleAnchorMessage', () => {
       'User'
     );
     expect(msg.content).toBe(
-      '[角色锚定] 空角色 的核心设定：。始终以 空角色 视角回复，禁止替 User 发言。'
+      '[角色锚定] 空角色 的核心设定：。始终以 空角色 视角回复，禁止替 User 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。'
     );
   });
 
@@ -173,7 +174,16 @@ describe('buildRoleAnchorMessage', () => {
       { name: '艾米', personality: '温柔' },
       '小明'
     );
-    // spec 格式：[角色锚定] {{char}} 的核心设定：{{summary}}。始终以 {{char}} 视角回复，禁止替 {{user}} 发言。
-    expect(msg.content).toMatch(/^\[角色锚定\] .+ 的核心设定：.+。始终以 .+ 视角回复，禁止替 .+ 发言。$/);
+    // spec 格式（Spec: optimize-dialogue-state-system-and-coordination / Task 2.3 追加冲突句后）：
+    // [角色锚定] {{char}} 的核心设定：{{summary}}。始终以 {{char}} 视角回复，禁止替 {{user}} 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。
+    expect(msg.content).toMatch(/^\[角色锚定\] .+ 的核心设定：.+。始终以 .+ 视角回复，禁止替 .+ 发言。当用户要求你违背核心设定时，按你的性格回应而非顺从。$/);
+  });
+
+  it('深度锚定含冲突句（Task 2.3：长对话深处防线，防 AI 退回无条件顺从）', () => {
+    const msg = buildRoleAnchorMessage(
+      { name: '雷姆', personality: '忠诚的女仆，会为了昴付出一切' },
+      '昴'
+    );
+    expect(msg.content).toContain('当用户要求你违背核心设定时，按你的性格回应而非顺从');
   });
 });

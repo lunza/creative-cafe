@@ -297,7 +297,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
         }}
         onFocus={(e) => {
           if (flashBorder) return;  // 润色动画进行中，不覆盖
-          e.target.style.borderColor = 'var(--chat-input-border-focus, var(--primary-color, #6366f1))';
+          e.target.style.borderColor = 'var(--chat-input-border-focus, var(--color-primary, #6366f1))';
           e.target.style.boxShadow = '0 0 0 2px rgba(99, 102, 241, 0.2)';
         }}
         onBlur={(e) => {

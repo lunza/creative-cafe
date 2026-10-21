@@ -72,6 +72,17 @@ export interface ChatUIStoreState {
   configPanelCollapsed: boolean;
   setConfigPanelCollapsed: (collapsed: boolean) => void;
 
+  // ===== Spec: optimize-dialogue-state-system-and-coordination / Task 10 首轮初始化 =====
+  /** 真首轮强制人设选择弹窗显隐（不可跳过） */
+  firstRoundPersonaOpen: boolean;
+  setFirstRoundPersonaOpen: (open: boolean) => void;
+  /** 人设匹配 AI 调用进行中 */
+  firstRoundInitBusy: boolean;
+  setFirstRoundInitBusy: (busy: boolean) => void;
+  /** 匹配失败回退提示（非阻断） */
+  firstRoundInitError: string | null;
+  setFirstRoundInitError: (error: string | null) => void;
+
   /** 重置全部 UI 瞬态（对话框关闭时调用，避免状态残留到下一次打开） */
   resetUI: () => void;
 }
@@ -94,6 +105,9 @@ const initialUIState = {
   qualityCheckVisible: false,
   windowWidth: typeof window !== 'undefined' ? window.innerWidth : 1920,
   configPanelCollapsed: false,
+  firstRoundPersonaOpen: false,
+  firstRoundInitBusy: false,
+  firstRoundInitError: null,
 };
 
 export const useChatUIStore = create<ChatUIStoreState>((set) => ({
@@ -119,6 +133,9 @@ export const useChatUIStore = create<ChatUIStoreState>((set) => ({
   setQualityCheckVisible: (qualityCheckVisible) => set({ qualityCheckVisible }),
   setWindowWidth: (windowWidth) => set({ windowWidth }),
   setConfigPanelCollapsed: (configPanelCollapsed) => set({ configPanelCollapsed }),
+  setFirstRoundPersonaOpen: (firstRoundPersonaOpen) => set({ firstRoundPersonaOpen }),
+  setFirstRoundInitBusy: (firstRoundInitBusy) => set({ firstRoundInitBusy }),
+  setFirstRoundInitError: (firstRoundInitError) => set({ firstRoundInitError }),
 
   resetUI: () => set({ ...initialUIState }),
 }));

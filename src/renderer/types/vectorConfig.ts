@@ -6,7 +6,8 @@ export interface VectorDefaults {
   remoteApiKey?: string;
   remoteApiKeyTransmission?: 'header' | 'body';
   localModel?: string;
-  dimension?: 1024 | 2560 | 4096;
+  /** 向量维度：任意正整数。模型探查（probeModel）会按所选模型的真实输出维度自动匹配 */
+  dimension?: number;
   cacheEnabled: boolean;
   cacheL1Size: number;
   cacheL1TTL: number;
@@ -16,6 +17,8 @@ export interface VectorDefaults {
   contextWindowTokens: number;
   autoVectorizeWorldBook: boolean;
   autoVectorizeKnowledge: boolean;
+  /** Embedding 模型单次输入的最大 token 预算（超长文本向量化前截断，避免被模型 500 拒收） */
+  embeddingMaxInputTokens?: number;
 }
 
 export interface VectorConfigGroup {

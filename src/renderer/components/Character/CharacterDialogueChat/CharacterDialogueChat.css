@@ -90,6 +90,24 @@
   transition: background-image 0.3s ease;
 }
 
+/* =========================================================================
+   [2026-10-20] 阅读降噪（data-reading-noise='off'，默认开启）
+   背景原有 5 层径向渐变 + 3 个 blur(80px) 光斑 + 32px 点阵网格，
+   叠加半透明气泡后正文有效对比度被反复削弱，是「读起来累」的可感来源。
+   降噪时移除点阵网格、压低光斑，并把底层渐变收敛为单一底色。
+   ========================================================================= */
+.chat-area[data-reading-noise='off'] .chat-bg-grid {
+  display: none;
+}
+
+.chat-area[data-reading-noise='off'] .chat-bg-orb {
+  opacity: 0.12;
+}
+
+.chat-area[data-reading-noise='off'] .chat-area-bg::after {
+  display: none;
+}
+
 .chat-messages::-webkit-scrollbar {
   width: 6px;
 }
@@ -139,13 +157,13 @@
   border-right: none;
   border-radius: 8px 0 0 8px;
   background: rgba(30, 41, 59, 0.9);
-  color: #94a3b8;
+  color: var(--text-secondary, #94a3b8);
   font-size: 14px;
   cursor: pointer;
   transition: all 0.2s ease;
 }
 .chat-config-toggle-tab:hover {
-  color: #e2e8f0;
+  color: var(--text-primary, #e2e8f0);
   background: rgba(30, 41, 59, 1);
   box-shadow: 0 0 8px rgba(22, 119, 255, 0.3);
 }

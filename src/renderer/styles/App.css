@@ -1,17 +1,9 @@
-:root {
-  --bg-color: #f0f2f5;
-  --text-color: #000000;
-  --card-bg-color: #ffffff;
-  --border-color: #e8e8e8;
-  --primary-color: #1890ff;
-}
+/* [2026-10-20] UI Token 统一化：删除与本文件重复、且与 ui-variables.css 双份并存的旧 token 族定义
+   （--bg-color / --text-color / --card-bg-color / --border-color / --primary-color）。
+   规范名统一为 --bg-base / --text-primary / --bg-container / --border-base / --color-primary，
+   唯一定义处：src/renderer/styles/ui-variables.css。详见 .trae/documents/技术文档.md。 */
 
 .dark {
-  --bg-color: #141414;
-  --text-color: #ffffff;
-  --card-bg-color: #1f1f1f;
-  --border-color: #333333;
-  --primary-color: #1890ff;
   --bg-diff-original: #3c1a1a;
   --border-diff-original: #5c2a2a;
   --text-diff-original: #f8d7da;
@@ -31,8 +23,8 @@
   flex: 1;
   overflow-y: auto;
   padding: 24px;
-  background: var(--bg-color);
-  color: var(--text-color);
+  background: var(--bg-base);
+  color: var(--text-primary);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -58,8 +50,8 @@
 }
 
 .app-content.dark {
-  background: var(--bg-color);
-  color: var(--text-color);
+  background: var(--bg-base);
+  color: var(--text-primary);
 }
 
 /* ==========================================================================

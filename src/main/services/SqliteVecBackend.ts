@@ -480,6 +480,21 @@ export class SqliteVecBackend implements IVectorBackend {
   }
 
   /**
+   * 按前缀列出所有向量 id（用于断点续跑：跳过已写入的标签，避免重复 embedding）。
+   * LIKE 转义防通配符注入。31.7 万 id 约 10MB 内存，一次性全量取出可接受。
+   */
+  async listIdsByPrefix(prefix: string): Promise<string[]> {
+    this.ensureInitialized();
+    if (!this.db) return [];
+
+    const likePattern = this.escapeLikePattern(prefix) + '%';
+    const rows = this.db.prepare(
+      "SELECT id FROM item_metadata WHERE id LIKE ? ESCAPE '\\'"
+    ).all(likePattern) as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
+  /**
    * 按前缀删除向量。
    * @returns 删除的向量数量
    */

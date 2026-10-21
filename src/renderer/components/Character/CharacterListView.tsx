@@ -9,7 +9,8 @@ import {
   ReloadOutlined,
   UploadOutlined,
   UserOutlined,
-  MessageOutlined
+  MessageOutlined,
+  SlidersOutlined
 } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
 import { StoragePathDisplay } from '../common/StoragePathDisplay';
@@ -46,6 +47,7 @@ export interface CharacterListViewProps {
   onEdit: (record: CharacterListItem) => void;
   onTest: (record: CharacterListItem) => void;
   onDelete: (path: string) => void;
+  onGlobalStateTemplate: () => void;
   addLog: (msg: string, level?: 'info' | 'error' | 'warn' | 'debug') => void;
 }
 
@@ -76,6 +78,7 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
   onEdit,
   onTest,
   onDelete,
+  onGlobalStateTemplate,
   addLog,
 }) => {
   const [isViewModalOpen, setIsViewModalOpen] = useState(false);
@@ -114,7 +117,7 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
           return <ThumbnailImage filePath={record.path} name={record.name} />;
         }
         return (
-          <div style={{ width: 60, height: 60, borderRadius: 4, backgroundColor: 'var(--card-bg-color, #f0f0f0)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ width: 60, height: 60, borderRadius: 4, backgroundColor: 'var(--bg-container, #f0f0f0)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <UserOutlined style={{ fontSize: 24, color: '#999' }} />
           </div>
         );
@@ -250,6 +253,9 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
           <Button icon={<ThunderboltOutlined />} onClick={onGenerateAI}>
             AI生成角色卡
           </Button>
+          <Button icon={<SlidersOutlined />} onClick={onGlobalStateTemplate}>
+            全局状态模板
+          </Button>
         </Space>
       </div>
 
@@ -287,13 +293,13 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
           </Button>
         ]}
         style={{
-          backgroundColor: 'var(--bg-color, #fff)',
-          color: 'var(--text-color, #000)'
+          backgroundColor: 'var(--bg-base, #fff)',
+          color: 'var(--text-primary, #000)'
         }}
         className={appTheme === 'dark' ? 'dark' : ''}
       >
         {characterContent && (
-          <div style={{ maxHeight: '700px', overflowY: 'auto', backgroundColor: 'var(--bg-color, #fff)', color: 'var(--text-color, #000)', padding: '0 8px' }}>
+          <div style={{ maxHeight: '700px', overflowY: 'auto', backgroundColor: 'var(--bg-base, #fff)', color: 'var(--text-primary, #000)', padding: '0 8px' }}>
             {/* 基本信息 */}
             <Card
               style={{
@@ -716,7 +722,7 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
                       marginBottom: 16,
                       fontSize: 16,
                       fontWeight: 600,
-                      color: 'var(--text-color, #000)',
+                      color: 'var(--text-primary, #000)',
                       borderBottom: '1px solid var(--border-base)',
                       paddingBottom: 8
                     }}>
@@ -727,9 +733,9 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
                         <div key={index} style={{
                           padding: 16,
                           marginBottom: 12,
-                          border: '1px solid var(--border-color, #e0e0e0)',
+                          border: '1px solid var(--border-base, #e0e0e0)',
                           borderRadius: 8,
-                          backgroundColor: 'var(--bg-color, #f9f9f9)',
+                          backgroundColor: 'var(--bg-base, #f9f9f9)',
                           transition: 'all 0.3s ease'
                         }}>
                           <div style={{ marginBottom: 12 }}>
@@ -743,13 +749,13 @@ const CharacterListView: React.FC<CharacterListViewProps> = ({
                             </h5>
                             <div style={{ marginBottom: 8 }}>
                               <span style={{ fontSize: 14, color: '#666', marginRight: 8 }}>关键词:</span>
-                              <span style={{ color: 'var(--text-color, #000)' }}>{entry.keys?.join(', ') || '无关键词'}</span>
+                              <span style={{ color: 'var(--text-primary, #000)' }}>{entry.keys?.join(', ') || '无关键词'}</span>
                             </div>
                             <div style={{ marginTop: 8 }}>
                               <span style={{ fontSize: 14, color: '#666', display: 'block', marginBottom: 4 }}>内容:</span>
                               <div style={{
                                 padding: 12,
-                                backgroundColor: 'var(--bg-color, #fff)',
+                                backgroundColor: 'var(--bg-base, #fff)',
                                 borderRadius: 4,
                                 border: '1px solid #e0e0e0',
                                 lineHeight: 1.5

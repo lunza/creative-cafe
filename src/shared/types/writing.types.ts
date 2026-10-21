@@ -222,6 +222,10 @@ export interface ContentGenerationRequest {
     novelType?: string;
     constraints?: string[];
     writingStyleContext?: string;
+    /** 剧情阶段输入（Task 11）：大纲弧线 + 当前章节序号（0 起）+ 全书总章数；缺失时不注入阶段约束 */
+    storyArc?: { beginning: string; development: string; climax: string; resolution: string };
+    chapterIndexForPhase?: number;
+    totalChaptersForPhase?: number;
   };
   modelConfig: ModelConfig;
   projectId?: string;
@@ -990,6 +994,10 @@ export interface ShardOutlineGenerationRequest {
     style: string;
     perspective: string;
     novelType?: string;
+    /** 剧情阶段输入（Task 11）：大纲弧线 + 当前章节序号（0 起）+ 全书总章数；缺失时不注入阶段约束 */
+    storyArc?: { beginning: string; development: string; climax: string; resolution: string };
+    chapterIndexForPhase?: number;
+    totalChaptersForPhase?: number;
   };
   modelConfig: ModelConfig;
   userSuggestion?: string;
@@ -1062,6 +1070,10 @@ export interface ShardContentGenerationRequest {
     style: string;
     perspective: string;
     novelType?: string;
+    /** 剧情阶段输入（Task 11）：大纲弧线 + 当前章节序号（0 起）+ 全书总章数；缺失时不注入阶段约束 */
+    storyArc?: { beginning: string; development: string; climax: string; resolution: string };
+    chapterIndexForPhase?: number;
+    totalChaptersForPhase?: number;
   };
   modelConfig: ModelConfig;
   userSuggestion?: string;

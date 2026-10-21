@@ -52,7 +52,7 @@
   border: none;
   border-radius: 6px;
   background: var(--color-brand-primary, #1677ff);
-  color: #fff;
+  color: var(--accent-contrast, #ffffff);
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
@@ -174,8 +174,8 @@
 
 .help-search-highlight,
 .help-content mark {
-  background: #ffe58f;
-  color: #000;
+  background: var(--color-warning-light, #ffe58f);
+  color: var(--text-primary, #000);
   border-radius: 2px;
   padding: 0 2px;
 }
@@ -300,7 +300,7 @@
 .help-content pre {
   padding: 16px;
   border-radius: 8px;
-  background: #f6f8fa;
+  background: var(--bg-code, #f6f8fa);
   overflow-x: auto;
   margin-top: 0;
   margin-bottom: 14px;
@@ -464,16 +464,16 @@
 
 /* ============================ 暗色主题覆盖 ============================ */
 .dark .help-content pre {
-  background: #1e2a3a;
+  background: var(--bg-code, #1e2a3a);
   border-color: var(--border-base);
 }
 
 .dark .help-content pre code {
-  color: #e2e8f0;
+  color: var(--text-primary, #e2e8f0);
 }
 
 .dark .help-search-highlight,
 .dark .help-content mark {
   background: var(--color-brand-secondary);
-  color: #1f1f1f;
+  color: var(--text-primary, #1f1f1f);
 }

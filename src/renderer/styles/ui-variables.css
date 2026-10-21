@@ -43,6 +43,38 @@
   --color-info-light: #e6f7ff;
   --color-info-light-bg: rgba(24, 144, 255, 0.1);
 
+  /* 装饰/状态强调色 - Accent Colors
+     [2026-10-20] 新增：此前这些值以裸 hex 散落在 ConfigPanel.css(70处) /
+     ChatMessageBubble.css(24处) / CreationCenter.css 等组件样式中，合计 100+ 处，
+     改一处无法生效多处。它们属「装饰与状态徽标」用色，与语义色
+     （--color-success #52c41a 等 antd 系）刻意区分，故单独成族。
+     仅在 :root 声明一次即可（body.dark 会继承），紫色系由 chat-palettes.css
+     再映射到 --pal-*，从而随「对话配色」联动。
+     --accent-contrast 为「强调色底上的前景色」，固定白字。 */
+  --accent-purple: #8b5cf6;
+  --accent-purple-2: #a855f7;
+  --accent-purple-3: #a78bfa;
+  --accent-purple-4: #7c3aed;
+  --accent-purple-5: #9333ea;
+  --accent-indigo: #818cf8;
+  --accent-indigo-2: #a5b4fc;
+  --accent-pink: #ec4899;
+  --accent-pink-2: #f472b6;
+  --accent-green: #22c55e;
+  --accent-green-2: #4ade80;
+  --accent-green-3: #10b981;
+  --accent-green-4: #34d399;
+  --accent-green-5: #059669;
+  --accent-blue: #3b82f6;
+  --accent-blue-2: #60a5fa;
+  --accent-sky: #06b6d4;
+  --accent-sky-2: #22d3ee;
+  --accent-amber: #f59e0b;
+  --accent-amber-2: #fbbf24;
+  --accent-red: #ef4444;
+  --accent-orange: #fa8c16;
+  --accent-contrast: #ffffff;
+
   /* 背景色 - Background Colors */
   --bg-base: #f0f2f5;
   --bg-container: #ffffff;
@@ -117,7 +149,7 @@
   /* 聊天编辑框 - Chat Edit Box Colors */
   --chat-edit-bg: rgba(255, 255, 255, 0.8);
   --chat-edit-border: rgba(0, 0, 0, 0.12);
-  --chat-edit-border-focus: var(--primary-color, #6366f1);
+  --chat-edit-border-focus: var(--color-primary, #6366f1);
   --chat-edit-color: #1a1a2e;
 
   /* 聊天操作按钮 - Chat Action Button Colors */
@@ -157,7 +189,7 @@
   /* 聊天输入框 - Chat Input Colors */
   --chat-input-bg: rgba(255, 255, 255, 0.8);
   --chat-input-border: rgba(0, 0, 0, 0.1);
-  --chat-input-border-focus: var(--primary-color, #6366f1);
+  --chat-input-border-focus: var(--color-primary, #6366f1);
   --chat-input-color: #1a1a2e;
   --chat-input-placeholder: #8c8c8c;
 
@@ -172,6 +204,8 @@
   --chat-header-border: rgba(0, 0, 0, 0.1);
   --chat-header-text-primary: #1a1a2e;
   --chat-header-text-secondary: #8c8c8c;
+  /* [2026-10-20] 补定义：ChatMessageBubble.css 引用了该名字但全项目无定义 */
+  --chat-text-secondary: #8c8c8c;
   --chat-header-btn-color: #8c8c8c;
   --chat-header-persona-bg: rgba(99, 102, 241, 0.08);
   --chat-header-persona-border: rgba(99, 102, 241, 0.2);
@@ -198,6 +232,40 @@
   --mr-quote-highlight-bg: rgba(255, 152, 0, 0.12);
   --mr-quote-highlight-border: rgba(255, 152, 0, 0.2);
 
+  /* -------------------------------------------------------------------------
+     [2026-10-20] 对话模式阅读排印 - Chat Reading Typography (Light)
+     这些变量默认由 readingSettingsStore.buildReadingTextVars / buildReadingAreaVars
+     以内联样式下发到 .chat-messages / .chat-area；此处提供 HTML 级默认值兜底。
+     （内联样式优先级高于此处，用户在「阅读外观」面板的调整会覆盖这些默认）
+     ------------------------------------------------------------------------- */
+  --chat-reading-font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI',
+    'Source Han Sans SC', 'Noto Sans SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont,
+    'Segoe UI', sans-serif;
+  --chat-reading-font-size: 16px;
+  --chat-reading-line-height: 1.85;
+  --chat-reading-letter-spacing: 0.01em;
+  --chat-reading-width: 40em;
+  --chat-reading-para-gap: 0.85em;
+  --chat-reading-para-indent: 0;
+
+  /* 正文语义配色：旁白(强) / 对白 / 动作 */
+  --chat-text-strong: #1a1a2e;
+  --chat-dialogue-color: #B45309;
+  --chat-dialogue-bg: rgba(217, 119, 6, 0.1);
+  --chat-action-color: #6d28d9;
+  --chat-action-bg: rgba(124, 58, 237, 0.07);
+  /* 降噪开启时助手气泡的实色底（替代半透明渐变 + backdrop-filter） */
+  --chat-reading-bubble-bg: #ffffff;
+
+  /* 高亮开关的中转变量（默认全开，等价于直读语义色） */
+  --chat-reading-dialogue-color: var(--chat-dialogue-color);
+  --chat-reading-dialogue-bg: var(--chat-dialogue-bg);
+  --chat-reading-dialogue-stripe: var(--chat-dialogue-color);
+  --chat-reading-dialogue-pad: 4px;
+  --chat-reading-action-color: var(--chat-action-color);
+  --chat-reading-action-bg: var(--chat-action-bg);
+  --chat-reading-action-pad: 4px;
+
   /* 角色选择器面板 - Character Selector Panel Colors */
   --char-selector-bg-gradient: linear-gradient(135deg, #f0f2f5 0%, #e8eaf0 50%, #f0f2f5 100%);
   --char-selector-header-bg: rgba(0, 0, 0, 0.03);
@@ -206,10 +274,12 @@
   --char-selector-scrollbar-thumb-hover: rgba(0, 0, 0, 0.3);
   --char-selector-list-item-bg: rgba(255, 255, 255, 0.6);
   --char-selector-list-item-active-bg: rgba(99, 102, 241, 0.08);
-  --char-selector-list-item-active-border: var(--primary-color, #6366f1);
+  --char-selector-list-item-active-border: var(--color-primary, #6366f1);
   --char-selector-name-color: #1a1a2e;
   --char-selector-name-active-color: #ffffff;
   --char-selector-empty-color: #8c8c8c;
+  /* [2026-10-20] 补定义：CharacterSelectorPanel.css 引用了该名字但全项目无定义 */
+  --char-selector-bg-color: #ffffff;
 
   /* 配置面板 - Config Panel Colors */
   --config-panel-bg-gradient: linear-gradient(135deg, #f0f2f5 0%, #e8eaf0 50%, #f0f2f5 100%);
@@ -219,10 +289,10 @@
   --config-panel-sub-title-color: #1a1a2e;
   --config-panel-card-bg: rgba(255, 255, 255, 0.7);
   --config-panel-card-border: rgba(0, 0, 0, 0.06);
-  --config-panel-card-active-border: var(--primary-color, #6366f1);
+  --config-panel-card-active-border: var(--color-primary, #6366f1);
   --config-panel-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
   --config-panel-slider-track: rgba(0, 0, 0, 0.1);
-  --config-panel-slider-fill: var(--primary-color, #6366f1);
+  --config-panel-slider-fill: var(--color-primary, #6366f1);
   --config-panel-slider-thumb: #ffffff;
   --config-panel-slider-thumb-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
   --config-panel-select-bg: rgba(255, 255, 255, 0.8);
@@ -235,9 +305,25 @@
   --config-panel-button-bg: rgba(0, 0, 0, 0.04);
   --config-panel-button-border: rgba(0, 0, 0, 0.1);
   --config-panel-button-hover: rgba(0, 0, 0, 0.08);
-  --config-panel-button-active-bg: var(--primary-color, #6366f1);
+  --config-panel-button-active-bg: var(--color-primary, #6366f1);
   --config-panel-button-active-text: #ffffff;
   --config-panel-button-active-shadow: 0 2px 8px rgba(99, 102, 241, 0.3);
+  /* [2026-10-20] 补齐「被组件引用却全项目无定义」的 token。
+     此前 ConfigPanel.css / antd-v6-fixes.css 以 var(--x, #兜底) 引用了下列名字，
+     但从未定义 → CSS 静默走兜底 hex，导致配置侧栏实际渲染的是硬编码色，
+     改主题变量/换配色都不生效。现补上定义，使其真正可被主题与配色层覆盖。 */
+  --config-panel-text-color: #1a1a2e;
+  --config-panel-sub-text-color: #8c8c8c;
+  --config-panel-label-color: #1a1a2e;
+  --config-panel-value-color: #8c8c8c;
+  --config-panel-icon-color: #64748b;
+  --config-panel-tooltip-color: #8c8c8c;
+  --config-panel-bg: #ffffff;
+  --config-panel-border: rgba(0, 0, 0, 0.1);
+  --config-panel-card-hover-bg: rgba(99, 102, 241, 0.06);
+  --config-panel-card-active-bg: rgba(99, 102, 241, 0.12);
+  --config-panel-divider-end: rgba(99, 102, 241, 0.25);
+  --config-panel-slider-thumb-border: var(--color-primary, #6366f1);
 
   --fullscreen-dialog-header-bg: linear-gradient(135deg, #f0f2f5 0%, #e8eaf0 100%);
   --fullscreen-dialog-header-border: rgba(0,0,0,0.08);
@@ -604,7 +690,7 @@
   /* 聊天编辑框 - Chat Edit Box Colors (Dark) */
   --chat-edit-bg: rgba(0, 0, 0, 0.25);
   --chat-edit-border: rgba(255, 255, 255, 0.15);
-  --chat-edit-border-focus: var(--primary-color, #6366f1);
+  --chat-edit-border-focus: var(--color-primary, #6366f1);
   --chat-edit-color: #e2e8f0;
 
   /* 聊天操作按钮 - Chat Action Button Colors (Dark) */
@@ -644,7 +730,7 @@
   /* 聊天输入框 - Chat Input Colors (Dark) */
   --chat-input-bg: rgba(30, 30, 46, 0.8);
   --chat-input-border: rgba(255, 255, 255, 0.1);
-  --chat-input-border-focus: var(--primary-color, #6366f1);
+  --chat-input-border-focus: var(--color-primary, #6366f1);
   --chat-input-color: #e2e8f0;
   --chat-input-placeholder: #6b7280;
 
@@ -659,6 +745,8 @@
   --chat-header-border: rgba(255, 255, 255, 0.1);
   --chat-header-text-primary: #e2e8f0;
   --chat-header-text-secondary: #9ca3af;
+  /* [2026-10-20] 补定义（暗色值） */
+  --chat-text-secondary: #9ca3af;
   --chat-header-btn-color: #9ca3af;
   --chat-header-persona-bg: rgba(99, 102, 241, 0.1);
   --chat-header-persona-border: rgba(99, 102, 241, 0.3);
@@ -679,6 +767,17 @@
   --mr-quote-highlight-bg: rgba(255, 179, 71, 0.1);
   --mr-quote-highlight-border: rgba(255, 179, 71, 0.18);
 
+  /* -------------------------------------------------------------------------
+     [2026-10-20] 对话模式阅读排印 - Chat Reading Typography (Dark)
+     暗色下正文需要更亮的语义色与更重的字重补偿，其余排印变量与亮色一致。
+     ------------------------------------------------------------------------- */
+  --chat-text-strong: #f1f5f9;
+  --chat-dialogue-color: #f0b670;
+  --chat-dialogue-bg: rgba(240, 182, 112, 0.1);
+  --chat-action-color: #c4b5fd;
+  --chat-action-bg: rgba(168, 85, 247, 0.09);
+  --chat-reading-bubble-bg: #1f1f2e;
+
   /* 角色选择器面板 - Character Selector Panel Colors (Dark) */
   --char-selector-bg-gradient: linear-gradient(135deg, #1e1e2e 0%, #2d2b42 50%, #1e1e2e 100%);
   --char-selector-header-bg: rgba(0, 0, 0, 0.2);
@@ -687,10 +786,12 @@
   --char-selector-scrollbar-thumb-hover: rgba(255, 255, 255, 0.3);
   --char-selector-list-item-bg: rgba(0, 0, 0, 0.15);
   --char-selector-list-item-active-bg: rgba(99, 102, 241, 0.2);
-  --char-selector-list-item-active-border: var(--primary-color, #6366f1);
+  --char-selector-list-item-active-border: var(--color-primary, #6366f1);
   --char-selector-name-color: #9ca3af;
   --char-selector-name-active-color: #ffffff;
   --char-selector-empty-color: #9ca3af;
+  /* [2026-10-20] 补定义（暗色值） */
+  --char-selector-bg-color: #1e1e2e;
 
   /* 配置面板 - Config Panel Colors (Dark) */
   --config-panel-bg-gradient: linear-gradient(135deg, #1e1e2e 0%, #2d2b42 50%, #1e1e2e 100%);
@@ -700,10 +801,10 @@
   --config-panel-sub-title-color: #e2e8f0;
   --config-panel-card-bg: rgba(30, 30, 46, 0.6);
   --config-panel-card-border: rgba(255, 255, 255, 0.06);
-  --config-panel-card-active-border: var(--primary-color, #6366f1);
+  --config-panel-card-active-border: var(--color-primary, #6366f1);
   --config-panel-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
   --config-panel-slider-track: rgba(255, 255, 255, 0.1);
-  --config-panel-slider-fill: var(--primary-color, #6366f1);
+  --config-panel-slider-fill: var(--color-primary, #6366f1);
   --config-panel-slider-thumb: #ffffff;
   --config-panel-slider-thumb-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
   --config-panel-select-bg: rgba(30, 30, 46, 0.8);
@@ -716,9 +817,22 @@
   --config-panel-button-bg: rgba(255, 255, 255, 0.05);
   --config-panel-button-border: rgba(255, 255, 255, 0.08);
   --config-panel-button-hover: rgba(255, 255, 255, 0.1);
-  --config-panel-button-active-bg: var(--primary-color, #6366f1);
+  --config-panel-button-active-bg: var(--color-primary, #6366f1);
   --config-panel-button-active-text: #ffffff;
   --config-panel-button-active-shadow: 0 2px 8px rgba(99, 102, 241, 0.4);
+  /* [2026-10-20] 补齐「被引用却无定义」的 config-panel token（暗色值） */
+  --config-panel-text-color: #e2e8f0;
+  --config-panel-sub-text-color: #94a3b8;
+  --config-panel-label-color: #cbd5e1;
+  --config-panel-value-color: #94a3b8;
+  --config-panel-icon-color: #94a3b8;
+  --config-panel-tooltip-color: #94a3b8;
+  --config-panel-bg: #1e293b;
+  --config-panel-border: #334155;
+  --config-panel-card-hover-bg: rgba(255, 255, 255, 0.04);
+  --config-panel-card-active-bg: rgba(139, 92, 246, 0.15);
+  --config-panel-divider-end: rgba(139, 92, 246, 0.4);
+  --config-panel-slider-thumb-border: var(--accent-purple, #8b5cf6);
 
   --fullscreen-dialog-header-bg: linear-gradient(135deg, #1e1e2e 0%, #2d2b42 100%);
   --fullscreen-dialog-header-border: rgba(255,255,255,0.08);

@@ -223,7 +223,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
               width: 40, height: 40, borderRadius: '50%',
               overflow: 'hidden', flexShrink: 0,
               boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-              border: '2px solid var(--secondary-color, #8b5cf6)',
+              border: '2px solid var(--accent-purple, #8b5cf6)',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               background: 'linear-gradient(135deg, #8b5cf6 0%, #a855f7 100%)',
               fontSize: 20,
@@ -248,7 +248,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
             {agent?.isSystem && (
               <span style={{
                 fontSize: 10, fontWeight: 500, padding: '2px 8px', borderRadius: 10,
-                background: 'rgba(139, 92, 246, 0.15)', color: 'var(--secondary-color, #8b5cf6)',
+                background: 'rgba(139, 92, 246, 0.15)', color: 'var(--accent-purple, #8b5cf6)',
                 border: '1px solid rgba(139, 92, 246, 0.3)',
               }}>
                 SYSTEM
@@ -285,7 +285,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
               <span style={{
                 fontSize: 10, fontWeight: 500, padding: '2px 8px', borderRadius: 10,
                 display: 'flex', alignItems: 'center', gap: 4,
-                background: 'rgba(99, 102, 241, 0.15)', color: 'var(--primary-color, #6366f1)',
+                background: 'rgba(99, 102, 241, 0.15)', color: 'var(--color-primary, #6366f1)',
                 border: '1px solid rgba(99, 102, 241, 0.3)',
               }}>
                 <LoadingOutlined style={{ fontSize: 10 }} spin />
@@ -325,7 +325,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
                     ? 'rgba(99, 102, 241, 0.15)'
                     : 'transparent',
                   color: paramPanelOpen
-                    ? 'var(--primary-color, #6366f1)'
+                    ? 'var(--color-primary, #6366f1)'
                     : 'var(--chat-header-text-secondary, #8c8c8c)',
                   transition: 'all 0.2s ease',
                 }}
@@ -410,7 +410,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
                           width: 36, height: 36, borderRadius: '50%',
                           overflow: 'hidden', flexShrink: 0,
                           boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-                          border: '2px solid ' + (isUser ? 'var(--primary-color, #6366f1)' : 'var(--secondary-color, #8b5cf6)'),
+                          border: '2px solid ' + (isUser ? 'var(--color-primary, #6366f1)' : 'var(--accent-purple, #8b5cf6)'),
                           display: 'flex', alignItems: 'center', justifyContent: 'center',
                           background: isUser
                             ? 'linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%)'
@@ -593,7 +593,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
                       <div style={{
                         width: 36, height: 36, borderRadius: '50%', overflow: 'hidden', flexShrink: 0,
                         boxShadow: '0 2px 8px rgba(0,0,0,0.15)',
-                        border: '2px solid var(--secondary-color, #8b5cf6)',
+                        border: '2px solid var(--accent-purple, #8b5cf6)',
                         display: 'flex', alignItems: 'center', justifyContent: 'center',
                         background: 'linear-gradient(135deg, #8b5cf6 0%, #a855f7 100%)',
                       }}>
@@ -611,7 +611,7 @@ const AgentDialogueModal: React.FC<AgentDialogueModalProps> = ({ open, agent, on
                           boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
                           display: 'flex', alignItems: 'center', gap: 8,
                         }}>
-                          <LoadingOutlined style={{ fontSize: 16, color: 'var(--secondary-color, #8b5cf6)' }} spin />
+                          <LoadingOutlined style={{ fontSize: 16, color: 'var(--accent-purple, #8b5cf6)' }} spin />
                           <span style={{ color: 'var(--text-secondary, #9ca3af)', fontSize: 14 }}>Thinking...</span>
                         </div>
                       </div>

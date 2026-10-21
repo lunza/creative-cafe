@@ -10,6 +10,8 @@ import fs from 'fs';
 import path from 'path';
 import { tableTemplateService } from './tableTemplateService';
 import type { TableTemplate, TableSheet } from './tableTemplateService';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读改道 SQLite
+import { memoryTableStore } from './MemoryTableStore';
 import {
   addLog,
   getSafeChatId,
@@ -41,16 +43,13 @@ export function buildAIPrompt(ctx: ChatLogContext, messages: ChatMessage[], temp
   }).join('\n');
 
   // 读取现有表格数据
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 读改道 SQLite
   let existingDataDescription = "";
   try {
-    const safeChatId = getSafeChatId(chatId);
+    const jsonData = memoryTableStore.load(chatId);
 
-    const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-
-    if (fs.existsSync(jsonPath)) {
+    if (jsonData) {
       existingDataDescription = "【现有表格数据】\n";
-      const jsonContent = fs.readFileSync(jsonPath, 'utf-8');
-      const jsonData = JSON.parse(jsonContent) as TableDataFile;
 
       template.sheets.forEach((sheet: TableSheet) => {
         const sheetRows = jsonData.data?.[sheet.name];
@@ -519,25 +518,17 @@ export function buildTableContext(ctx: ChatLogContext, chatId: string, templateI
   }
 
   // 尝试读取现有表格数据（支持外部传入缓存以避免重复读盘）
-  const safeChatId = getSafeChatId(chatId);
-
-  const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 磁盘读改道 SQLite
   let jsonData: TableDataFile | null = null;
   if (cachedJsonData !== undefined) {
-    // 使用调用方提供的缓存数据（可能为 null，表示文件不存在）
+    // 使用调用方提供的缓存数据（可能为 null，表示无数据）
     jsonData = cachedJsonData;
   } else {
     try {
-      if (fs.existsSync(jsonPath)) {
-        const jsonContent = fs.readFileSync(jsonPath, 'utf-8');
-        jsonData = JSON.parse(jsonContent) as TableDataFile;
-        addLog(`成功读取表格数据文件: ${jsonPath}`, 'debug');
-      } else {
-        addLog(`表格数据文件不存在: ${jsonPath}`, 'debug');
-      }
+      jsonData = memoryTableStore.load(chatId);
+      addLog(`成功读取表格数据（SQLite）: chatId=${chatId}`, 'debug');
     } catch (error) {
-      addLog(`读取表格数据文件失败: ${error}`, 'error');
+      addLog(`读取表格数据失败: ${error}`, 'error');
     }
   }
 

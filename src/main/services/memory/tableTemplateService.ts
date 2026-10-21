@@ -6,6 +6,8 @@
 import fs from 'fs';
 import path from 'path';
 import { getUserDataPath } from '../../utils/appPath';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格行级读写改道 SQLite
+import { memoryTableStore } from './MemoryTableStore';
 
 // 定义模板接口
 export interface TableTemplate {
@@ -288,8 +290,8 @@ class TableTemplateService {
       jsonData.data[sheet.name] = [];
     });
     
-    // 保存JSON文件
-    fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf-8');
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 建表改道 SQLite（空 sheets + headers，无行）
+    memoryTableStore.save(chatId, jsonData);
     
     return jsonPath;
   }
@@ -298,69 +300,27 @@ class TableTemplateService {
    * 读取表格文件（JSON格式）
    */
   public readTableFile(chatId: string): Record<string, any[]> {
-    // 替换 chatId 中的路径分隔符和特殊字符，避免文件路径错误
-    const safeChatId = chatId
-      .replace(/\//g, '_')
-      .replace(/\\/g, '_')
-      .replace(/\s+/g, '_')
-      .replace(/@/g, '_')
-      .replace(/-/g, '_')
-      .replace(/:/g, '_')
-      .replace(/\*/g, '_')
-      .replace(/\?/g, '_')
-      .replace(/"/g, '_')
-      .replace(/</g, '_')
-      .replace(/>/g, '_')
-      .replace(/\|/g, '_');
-    
-    // 构建JSON文件路径
-    const jsonPath = path.join(this.chatlogDir, `${safeChatId}.json`);
-    
-    if (!fs.existsSync(jsonPath)) {
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 读改道 SQLite
+    const table = memoryTableStore.load(chatId);
+    if (!table) {
       throw new Error('表格文件不存在');
     }
-    
-    // 读取JSON文件
-    const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-    
-    return jsonData.data || {};
+    return table.data || {};
   }
 
   /**
-   * 更新表格文件（JSON格式）
+   * 更新表格文件（改道 SQLite 单 sheet 替换，保留表头）
    */
   public updateTableFile(chatId: string, sheetName: string, data: any[]): string {
-    // 替换 chatId 中的路径分隔符和特殊字符，避免文件路径错误
-    const safeChatId = chatId
-      .replace(/\//g, '_')
-      .replace(/\\/g, '_')
-      .replace(/\s+/g, '_')
-      .replace(/@/g, '_')
-      .replace(/-/g, '_')
-      .replace(/:/g, '_')
-      .replace(/\*/g, '_')
-      .replace(/\?/g, '_')
-      .replace(/"/g, '_')
-      .replace(/</g, '_')
-      .replace(/>/g, '_')
-      .replace(/\|/g, '_');
-    
-    // 构建JSON文件路径
-    const jsonPath = path.join(this.chatlogDir, `${safeChatId}.json`);
-    
-    if (!fs.existsSync(jsonPath)) {
+    const safeChatId = this.safeChatId(chatId);
+    const jsonPath = path.join(this.chatlogDir, `${safeChatId}.json`); // 仅用于返回值兼容
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 写改道 SQLite
+    const existing = memoryTableStore.load(chatId);
+    if (!existing) {
       throw new Error('表格文件不存在');
     }
-    
-    // 读取JSON文件
-    const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-    
-    // 更新工作表数据
-    jsonData.data[sheetName] = data;
-    
-    // 保存JSON文件
-    fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf-8');
-    
+    const headers = existing.headers?.[sheetName];
+    memoryTableStore.replaceSheet(chatId, sheetName, data, headers);
     return jsonPath;
   }
 
@@ -470,32 +430,17 @@ class TableTemplateService {
    * 读取 JSON 文件并解析
    */
   private readJsonFile(chatId: string): any {
-    const safeId = this.safeChatId(chatId);
-    const jsonPath = path.join(this.chatlogDir, `${safeId}.json`);
-    console.log(`[TableTemplateService.readJsonFile] chatlogDir=${this.chatlogDir}`);
-    console.log(`[TableTemplateService.readJsonFile] safeId=${safeId}`);
-    console.log(`[TableTemplateService.readJsonFile] jsonPath=${jsonPath}`);
-    console.log(`[TableTemplateService.readJsonFile] fs.existsSync=${fs.existsSync(jsonPath)}`);
-
-    if (!fs.existsSync(jsonPath)) {
-      return null;
-    }
-
-    return JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 行级读改道 SQLite
+    // （DB 优先 + 首次自旧 JSON 一次性迁移；无 DB 时降级读旧 JSON）。返回值结构与原 JSON 一致。
+    return memoryTableStore.load(chatId);
   }
 
   /**
-   * 保存 JSON 文件
+   * 保存表格数据（改道 SQLite 整表事务替换）
    */
   private saveJsonFile(chatId: string, jsonData: any): void {
-    const safeId = this.safeChatId(chatId);
-    const jsonPath = path.join(this.chatlogDir, `${safeId}.json`);
-
-    if (!fs.existsSync(jsonPath)) {
-      throw new Error('表格文件不存在');
-    }
-
-    fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf-8');
+    // Spec: Task 7 —— 行级写改道 SQLite（单事务，崩溃安全，不再整文件重写 JSON）
+    memoryTableStore.save(chatId, jsonData);
   }
 
   /**

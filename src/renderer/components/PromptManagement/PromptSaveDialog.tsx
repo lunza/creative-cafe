@@ -32,10 +32,34 @@ interface PromptSaveDialogProps {
   onConfirm: (changeSummary: string) => void;
 }
 
+// 【P3 修复 UX-06/O-13】影响说明全覆盖 23 个模块，避免 20 个模块统一显示泛化文案
 const IMPACT_DESCRIPTIONS: Record<string, string> = {
-  'character-card.generate': '此修改将影响角色卡生成功能的所有后续 AI 请求',
-  'character-card.translate': '此修改将影响角色卡翻译功能的所有后续 AI 请求',
-  'character-card.polish': '此修改将影响角色卡润色功能的所有后续 AI 请求',
+  // 角色卡管理
+  'character-card.generate': '此修改将影响角色卡所有字段的 AI 生成功能',
+  'character-card.translate': '此修改将影响角色卡所有字段的翻译功能',
+  'character-card.polish': '此修改将影响角色卡所有字段的 AI 润色功能',
+  // 世界书管理
+  'world-book.translate': '此修改将影响世界书条目文本翻译功能',
+  'world-book.polish-keyword': '此修改将影响世界书关键词润色功能',
+  'world-book.polish-comment': '此修改将影响世界书条目注释润色功能',
+  'world-book.polish-content': '此修改将影响世界书条目内容润色功能',
+  'world-book.audit-content': '此修改将影响世界书条目 AI 审核功能',
+  'world-book.generate-keywords': '此修改将影响世界书主/次关键词生成功能',
+  'world-book.generate-tags': '此修改将影响世界书条目标签生成功能',
+  'world-book.generate-entry-tags': '此修改将影响单个世界书条目的标签生成功能',
+  'world-book.sort-entries': '此修改将影响世界书条目 AI 智能排序功能',
+  'world-book.generate-entries': '此修改将影响根据主题描述生成完整世界书功能',
+  'world-book.generate-from-template': '此修改将影响基于模板参数生成世界书条目功能',
+  'world-book.expand-keywords': '此修改将影响关键词同义词/相关词扩写功能',
+  'world-book.generate-description': '此修改将影响根据关键词和主题生成条目内容功能',
+  'world-book.generate-world-description': '此修改将影响生成整本世界书主题描述功能',
+  'world-book.generate-new-entries': '此修改将影响生成新世界书条目功能',
+  'world-book.generate-from-characters': '此修改将影响基于角色卡生成配套世界书功能',
+  // 创作中心-聊天模式
+  'creative-chat.dialogue': '此修改将影响角色扮演对话的核心系统提示词',
+  'creative-chat.continuation': '此修改将影响内容续写的核心系统提示词',
+  'creative-chat.async-table-instructions': '此修改将影响记忆表格异步整理指令',
+  'creative-chat.context-regions': '此修改将影响向量背景/记忆表格/异步指令的区域包装',
 };
 
 const PromptSaveDialog: React.FC<PromptSaveDialogProps> = ({
@@ -97,12 +121,26 @@ const PromptSaveDialog: React.FC<PromptSaveDialogProps> = ({
   );
 
   const hasErrors = errorIssues.length > 0;
-  // 校验结果仅作为参考提醒，不强制阻止保存（只要填写了变更摘要且校验已完成即可）
-  const canConfirm = changeSummary.trim().length >= 1 && !loading;
+  // 【P1 修复 R-06】error 级问题阻止普通保存，避免破损模板进入生产；
+  // warning 不阻止。error 时提供"强制保存"按钮（二次确认）作为逃生口。
+  const canConfirm = changeSummary.trim().length >= 1 && !loading && !hasErrors;
+  const canForce = changeSummary.trim().length >= 1 && !loading && hasErrors;
 
   const handleConfirm = () => {
     if (!canConfirm) return;
     onConfirm(changeSummary.trim());
+  };
+
+  const handleForceConfirm = () => {
+    if (!canForce) return;
+    Modal.confirm({
+      title: '存在校验错误',
+      content: `当前模板有 ${errorIssues.length} 个错误，强制保存可能导致相关功能构建出残缺提示词（缺失变量将被替换为空串）。是否仍要保存？`,
+      okText: '强制保存',
+      okButtonProps: { danger: true },
+      cancelText: '返回修改',
+      onOk: () => onConfirm(changeSummary.trim()),
+    });
   };
 
   const impactDescription =
@@ -149,6 +187,16 @@ const PromptSaveDialog: React.FC<PromptSaveDialogProps> = ({
         >
           确认保存
         </Button>,
+        hasErrors && (
+          <Button
+            key="force"
+            danger
+            onClick={handleForceConfirm}
+            disabled={!canForce}
+          >
+            强制保存
+          </Button>
+        ),
       ]}
     >
       <Spin spinning={loading}>

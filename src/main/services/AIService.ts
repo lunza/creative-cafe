@@ -19,6 +19,13 @@ import {
   type EngineConfig
 } from './ai/AIConfigProvider';
 import { SSEStreamParser, type StreamChunkCallback } from './ai/SSEStreamParser';
+import { createLogger } from './logger';
+
+// ai-service 日志：记录每一次 AI 引擎请求的完整入参/出参/精简统计。
+// 与 ai-handler（ai:request 代理路径）日志格式统一，便于对照排查参数/管线问题。
+// 主对话 agent 模式及世界书/剧情检查/质检/风格学习等主进程 AI 服务均走本类，
+// 此前零日志导致对话请求无法落盘排查（Spec: fix-ai-handler-request-logging 延伸）。
+const logger = createLogger('ai-service');
 
 // 向后兼容：原内嵌版 AIConfig 接口已改名为 AIServiceConfig（真源在
 // ./ai/AIConfigProvider.ts），此处别名转发保持旧 import 路径可用。
@@ -251,16 +258,34 @@ export class AIService {
     if (!engineSystemPrompt || !engineSystemPrompt.trim()) {
       return messages;
     }
+    let trimmedEngine = engineSystemPrompt.trim();
 
     return messages.map((msg, index) => {
       if (index === 0 && msg.role === 'system') {
-        return {
-          role: 'system' as const,
-          // 修复多模态兼容：content 可能为多模态数组，此时不做字符串拼接
-          content: typeof msg.content === 'string'
-            ? engineSystemPrompt.trim() + '\n\n' + msg.content
-            : msg.content
-        };
+        if (typeof msg.content === 'string') {
+          // 【跨进程引擎 sp 兜底】（Spec: unify-prompt-injection-and-remove-dead-pipeline，2026-10-19）
+          // 引擎 sp 由渲染进程单一注入（effectiveSystemPrompt = 引擎sp + 业务指令），且其 {{char}}/{{user}}
+          // 已被 hooks.ts replaceWildcards（单一权威替换点）替换。本处仅对 config.systemPrompt 这份「主进程
+          // 副本」做正则反推替换（AIService 拿不到角色名，从 system message 的固定措辞「你正在扮演 X 这个角色，
+          // 与 Y 进行角色扮演对话」反推）——与渲染进程非重复，是同一「替换变量」语义下按进程边界的分工。
+          if (trimmedEngine.includes('{{char}}') || trimmedEngine.includes('{{user}}')) {
+            const charM = msg.content.match(/你正在扮演\s+(\S+)\s+这个角色/);
+            const userM = msg.content.match(/与\s+(\S+)\s+进行角色扮演对话/);
+            if (charM?.[1]) trimmedEngine = trimmedEngine.split('{{char}}').join(charM[1]);
+            if (userM?.[1]) trimmedEngine = trimmedEngine.split('{{user}}').join(userM[1]);
+          }
+          // 【引擎 sp 单一注入去重】替换后若 system message 已以引擎 sp 开头（渲染进程已注入），跳过 prepend，
+          // 仅在调用方未注入时才补 prepend——避免引擎 sp 被重复注入。
+          if (msg.content.startsWith(trimmedEngine)) {
+            return msg;
+          }
+          return {
+            role: 'system' as const,
+            content: trimmedEngine + '\n\n' + msg.content,
+          };
+        }
+        // 多模态数组 content：保留不变，引擎 sp 注入由调用方自行处理
+        return msg;
       }
       return msg;
     });
@@ -307,8 +332,19 @@ export class AIService {
     const controller = new AbortController();
     const timeoutId = timeoutMs && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
+    // ===== ai-service 日志：requestId + 完整入参（美化 JSON，不截断，api_key 脱敏）=====
+    const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const url = `${config.baseUrl}/v1/chat/completions`;
+    const reqStartTime = Date.now();
+    const sanitizedBody = { ...requestBody };
+    if (sanitizedBody.api_key) sanitizedBody.api_key = '[REDACTED]';
+    logger.info(
+      `[${requestId}] ▶ 入参 | POST ${url} | model=${model} | streaming=false`,
+      JSON.stringify(sanitizedBody, null, 2)
+    );
+
     try {
-      const response = await fetch(`${config.baseUrl}/v1/chat/completions`, {
+      const response = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(requestBody),
@@ -317,6 +353,7 @@ export class AIService {
 
       if (!response.ok) {
         const errorText = await response.text();
+        logger.error(`[${requestId}] 请求失败 | status=${response.status} ${response.statusText}`, errorText);
         throw new Error(`AI 请求失败: ${response.status} ${response.statusText} - ${errorText}`);
       }
 
@@ -328,8 +365,17 @@ export class AIService {
       const content = message?.content;
 
       if (!content) {
+        logger.error(`[${requestId}] AI 返回内容为空 | finish_reason=${data.choices?.[0]?.finish_reason ?? 'N/A'}`);
         throw new Error('AI 返回内容为空');
       }
+
+      // ===== 出参（完整，不截断）+ 精简统计 =====
+      logger.info(`[${requestId}] ◀ 出参 | AI完整回复（${content.length} 字符）`, content);
+      logger.info(
+        `[${requestId}] 统计 | status=${response.status} | total=${Date.now() - reqStartTime}ms | bytes=${content.length}`,
+        undefined,
+        { requestId }
+      );
 
       return content;
     } catch (error) {
@@ -399,6 +445,18 @@ export class AIService {
       requestBody.enable_thinking = true;
     }
 
+    // ===== ai-service 日志：requestId + 完整入参（美化 JSON，不截断，api_key 脱敏）=====
+    // 入参在重试循环外记录一次（每次重试请求体相同）；统计日志带 attempts 反映实际尝试次数。
+    const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const url = `${config.baseUrl}/v1/chat/completions`;
+    const reqStartTime = Date.now();
+    const sanitizedBody = { ...requestBody };
+    if (sanitizedBody.api_key) sanitizedBody.api_key = '[REDACTED]';
+    logger.info(
+      `[${requestId}] ▶ 入参 | POST ${url} | model=${model} | streaming=true`,
+      JSON.stringify(sanitizedBody, null, 2)
+    );
+
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -412,7 +470,7 @@ export class AIService {
       }
 
       try {
-        const response = await fetch(`${config.baseUrl}/v1/chat/completions`, {
+        const response = await fetch(url, {
           method: 'POST',
           headers,
           body: JSON.stringify(requestBody),
@@ -421,10 +479,21 @@ export class AIService {
 
         if (!response.ok) {
           const errorText = await response.text();
+          logger.error(`[${requestId}] 请求失败 | status=${response.status} ${response.statusText}（attempt ${attempt + 1}）`, errorText);
           throw new Error(`AI 请求失败: ${response.status} ${response.statusText}`);
         }
 
+        const ttfbMs = Date.now() - reqStartTime;
         const result = await this.streamParser.parseStream(response, onChunk, abortSignal);
+
+        // ===== 出参（完整累加回复，不截断）+ 精简统计 =====
+        logger.info(`[${requestId}] ◀ 出参 | AI完整回复（${result.content.length} 字符）`, result.content);
+        logger.info(
+          `[${requestId}] 统计 | status=${response.status} | ttfb=${ttfbMs}ms | total=${Date.now() - reqStartTime}ms | gen=${result.generationTime}ms | finish=${result.finishReason || 'stop'} | attempts=${attempt + 1}`,
+          undefined,
+          { requestId }
+        );
+
         return {
           content: result.content,
           generationTime: result.generationTime,
@@ -439,13 +508,17 @@ export class AIService {
           || (typeof (error as Error).message === 'string' && (error as Error).message.toLowerCase().includes('abort'));
 
         if (isAbortError) {
+          logger.warn(`[${requestId}] 请求被中止`);
           throw new Error('请求被中止');
         }
 
         const isTransient = this.isTransientError(error as Error);
         if (!isTransient || attempt === maxRetries) {
+          logger.error(`[${requestId}] 流请求最终失败（attempt ${attempt + 1}）`, (error as Error).message);
           throw error;
         }
+        // 瞬时错误且仍有重试机会：记录后进入下一轮退避重试
+        logger.warn(`[${requestId}] 瞬时错误，准备重试（${attempt + 1}/${maxRetries}）`, (error as Error).message);
       }
     }
 

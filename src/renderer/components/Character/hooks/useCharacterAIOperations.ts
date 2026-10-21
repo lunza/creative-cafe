@@ -241,6 +241,10 @@ export function useCharacterAIOperations(args: UseCharacterAIOperationsArgs): Us
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       const finalSystemPrompt = promptResult.data.systemPrompt;
 
       addLog(`[Character] 系统提示词长度: ${finalSystemPrompt.length} 字符`, 'info');
@@ -416,6 +420,10 @@ export function useCharacterAIOperations(args: UseCharacterAIOperationsArgs): Us
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       // Spec: polish-deai-humanizer v3 — 字段生成为直接文本输出（非 JSON），
       // 注入文本生成变体去AI味规则（完整指南 + RP 词表，默认开启无开关，
       // 与世界书生成策略一致；不用 JSON-aware 生成变体以免误导模型输出 JSON）
@@ -577,6 +585,10 @@ export function useCharacterAIOperations(args: UseCharacterAIOperationsArgs): Us
       const promptResult = await window.electronAPI.prompt.build('character-card.polish', variables);
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
       }
       // Spec: polish-deai-humanizer — 按开关状态注入去AI味规则块（运行时注入，
       // 不烘焙进模板：开关关闭时可完全撤下，且规避存量 DB 模板不更新的坑）

@@ -38,6 +38,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { Notification } from 'electron';
 import { createLogger } from './logger';
 import { tagAutocompleteService, tagCsvEmitter } from './tagAutocompleteService';
 import { embeddingService } from './EmbeddingService';
@@ -58,6 +59,7 @@ import type {
   TagRagVectorizeResult,
   TagRagClearResult,
   TagRagCancelResult,
+  TagRagPauseResumeResult,
   TagRagProgressPhase,
 } from '../../shared/types/tagRag.types';
 
@@ -68,6 +70,16 @@ const META_FILENAME = 'tag_rag_meta.json';
 
 /** 取消标志位（vectorizeAll 主循环每批开始时检查） */
 let cancelRequested = false;
+
+/**
+ * 暂停标志位（向量化暂停/继续）。
+ * - pauseRequested：用户请求暂停，worker 领取下一批前检查；
+ * - isPaused：首个命中的 worker 置位并广播 paused 进度事件，
+ *   其余并发 worker 见 isPaused 直接挂起轮询（避免重复广播）。
+ * - 挂起方式为 500ms 轮询 isPaused/cancelRequested，恢复或取消后立即唤醒。
+ */
+let pauseRequested = false;
+let isPaused = false;
 
 /** 当前状态快照（内存态，initialize 时从 meta 文件恢复） */
 let currentState: TagRagState = {
@@ -432,6 +444,8 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
   vectorizePromise = (async () => {
     const startTime = Date.now();
     cancelRequested = false;
+    pauseRequested = false;
+    isPaused = false;
 
     // 状态前置校验
     if (currentState.status === 'vectorizing') {
@@ -538,17 +552,53 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
       }
     }
 
-    // 进入 vectorizing 状态
+    /**
+     * 【断点无损续跑】非 force 模式下，读取目标 backend 中已写入的 tag id 集合：
+     * 上一轮向量化被取消 / 应用重启 / 崩溃中断时，已落盘的向量不会丢——
+     * 本轮直接跳过这些标签，不重复 embedding、不重复写入（addBatch 本身是 upsert，
+     * 即使意外重复写入也是幂等覆盖）。force=true 时跳过本逻辑（全量重建）。
+     */
+    let existingTagIds: Set<string> | null = null;
+    if (!options?.force) {
+      try {
+        const backend = vectorStoreService.getVecstoreStoreForSource(
+          VectorSourceType.TAG_LIBRARY,
+          currentCsvHash
+        );
+        if (!backend.initialized) {
+          await backend.initialize({ source: VectorSourceType.TAG_LIBRARY, sourceId: currentCsvHash });
+        }
+        const ids = await backend.listIdsByPrefix('tag:');
+        if (ids.length > 0) {
+          existingTagIds = new Set(ids);
+          logger.info(`断点续跑：索引中已有 ${ids.length} 条向量，向量化时将跳过这些标签`);
+        }
+      } catch (err) {
+        // 读取失败不阻断向量化（退化为全量跑，addBatch upsert 保证幂等）
+        logger.warn('读取已有向量 id 失败（退化为全量向量化）:', err instanceof Error ? err.message : String(err));
+      }
+    }
+    const resumedCount = existingTagIds ? existingTagIds.size : 0;
+
+    // 进入 vectorizing 状态（断点续跑时 current 从已有向量数起步，进度条不从头开始）
     currentState = {
       status: 'vectorizing',
-      current: 0,
+      current: resumedCount,
       total: allTags.length,
       failedCount: 0,
       startedAt: startTime,
       meta: currentState.meta, // 保留旧 meta 直到完成
     };
 
-    emitProgress('starting', 0, allTags.length, 0, `开始向量化 ${allTags.length} 条标签（dim=${currentDim}, model=${currentModel}, mode=${embeddingMode}）`);
+    emitProgress(
+      'starting',
+      resumedCount,
+      allTags.length,
+      0,
+      resumedCount > 0
+        ? `断点续跑：已有 ${resumedCount} 条，继续向量化剩余 ${allTags.length - resumedCount} 条（dim=${currentDim}, model=${currentModel}）`
+        : `开始向量化 ${allTags.length} 条标签（dim=${currentDim}, model=${currentModel}, mode=${embeddingMode}）`
+    );
 
     // 分批大小：本地 ONNX 用 localBatchSize，远程用 batchSize
     const config = readTagRagConfig();
@@ -556,8 +606,14 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
     // 并发数：远程模式使用配置的 concurrency（默认 3），本地 ONNX 强制 1（单线程推理，并发无益）
     const concurrency = embeddingMode === 'local' ? 1 : Math.max(1, config.concurrency);
 
-    let vectorizedCount = 0;
+    // 断点续跑：已完成数从已有向量数起步（进度 = 已有 + 本轮新增）
+    let vectorizedCount = resumedCount;
     let failedCount = 0;
+    // 【重点标记】维度失配快速失败（fail-fast）：若首批成功生成的向量维度 ≠ 配置的
+    // currentDim，说明是系统性配置错误（模型真实输出维度 ≠ 配置 dimension），继续处理
+    // 全部批次只会刷满屏「维度不匹配」告警且 0 条有效写入。故在首批检测到真实维度后
+    // 立即中止，并给出明确的修复指引（去设置页测试连接自动匹配维度）。
+    let dimensionMismatchAbort: { actualDim: number } | null = null;
 
     // 预切分所有批次
     const totalBatches = Math.ceil(allTags.length / batchSize);
@@ -581,8 +637,23 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
       batchTags: typeof allTags,
       batchIndex: number
     ): Promise<void> => {
+      // 【断点无损续跑】过滤已写入索引的标签（非 force 模式且存在已有 id 集合时）。
+      // 整批都已存在 → 直接返回；部分存在 → 仅向量化缺失项。
+      // ⚠️ 重点标记·bug修复：整批已存在分支不得再累加 vectorizedCount——
+      // 这些标签已包含在起始值 resumedCount（已有向量数）中，重复累加会导致
+      // 进度 current 超过 total（如 484500/317600）。正确语义：进度 = resumedCount + 本轮新增。
+      let effectiveTags = batchTags;
+      if (existingTagIds && existingTagIds.size > 0) {
+        const remaining = batchTags.filter((t) => !existingTagIds!.has(`tag:${t.name.toLowerCase()}`));
+        if (remaining.length === 0) {
+          // 整批已存在：已计入 resumedCount，不重复累加，直接跳过（不算失败）
+          return;
+        }
+        effectiveTags = remaining;
+      }
+
       // embedding 文本 = tag.name（Danbooru tag name 已语义化）
-      const texts = batchTags.map((t) => t.name);
+      const texts = effectiveTags.map((t) => t.name);
 
       // 失败重试
       let batchVectors: number[][] | null = null;
@@ -607,9 +678,25 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
       }
 
       if (!batchVectors || batchVectors.length === 0) {
-        // 整批失败
-        failedCount += batchTags.length;
-        logger.error(`批次 ${batchIndex}/${totalBatches} 全部失败（${batchTags.length} 条），跳过: ${lastErr}`);
+        // 整批失败（按有效标签数计，不含断点续跑跳过的部分）
+        failedCount += effectiveTags.length;
+        logger.error(`批次 ${batchIndex}/${totalBatches} 全部失败（${effectiveTags.length} 条），跳过: ${lastErr}`);
+        return;
+      }
+
+      // 【重点标记】维度失配快速失败：同一模型输出的向量维度恒定，故只需看首个向量。
+      // 若其维度 ≠ 配置 currentDim，即为系统性配置错误，立即中止，不再逐条处理。
+      // 首个命中的批次负责置位中止标志并打一次 error 日志（幂等）；其余并发在途批次
+      // 命中同一条件时同样直接 return，避免继续刷逐条「维度不匹配」告警。
+      if (batchVectors.length > 0 && batchVectors[0].length !== currentDim) {
+        if (!dimensionMismatchAbort) {
+          const actualDim = batchVectors[0].length;
+          dimensionMismatchAbort = { actualDim };
+          logger.error(
+            `维度不匹配（系统性）：模型实际输出 ${actualDim} 维，配置为 ${currentDim} 维，中止向量化`,
+            '请前往设置页 → 向量与 RAG → 点击「测试嵌入连接」（系统会模型探查自动匹配维度），保存设置后重新向量化'
+          );
+        }
         return;
       }
 
@@ -617,8 +704,8 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
       const items: VectorItem[] = [];
       let vecIdx = 0;
       let batchFailed = 0;
-      for (let j = 0; j < batchTags.length; j++) {
-        const tag = batchTags[j];
+      for (let j = 0; j < effectiveTags.length; j++) {
+        const tag = effectiveTags[j];
         const text = texts[j];
         if (text && text.trim().length > 0 && vecIdx < batchVectors.length) {
           const vec = batchVectors[vecIdx++];
@@ -679,8 +766,25 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
     let batchPtr = 0;
     const worker = async (): Promise<void> => {
       while (batchPtr < batches.length) {
-        // 取消检查
-        if (cancelRequested) return;
+        // 取消检查 / 维度失配快速失败检查
+        if (cancelRequested || dimensionMismatchAbort) return;
+        // 暂停等待：pauseRequested 置位后所有 worker 在领取下一批前挂起，
+        // 轮询等待 resumeVectorization 清除标志或 cancelRequested 置位。
+        // 首个命中的 worker 负责置位 isPaused 并广播一次 paused 进度事件（幂等）。
+        if (pauseRequested) {
+          if (!isPaused) {
+            isPaused = true;
+            logger.info(`向量化已暂停（已处理 ${vectorizedCount}/${allTags.length}）`);
+            currentState = { ...currentState, current: vectorizedCount, failedCount, paused: true };
+            emitProgress('paused', vectorizedCount, allTags.length, failedCount, '任务已暂停，点击「继续向量化」恢复');
+          }
+          while (isPaused && !cancelRequested) {
+            await sleep(500);
+          }
+          if (cancelRequested) return;
+          // resumeVectorization 已清除 isPaused；广播恢复事件
+          emitProgress('embedding', vectorizedCount, allTags.length, failedCount, '任务已恢复');
+        }
         const current = batches[batchPtr++];
         await processBatch(current.tags, current.batchIndex);
       }
@@ -693,6 +797,38 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
     }
     await Promise.all(workers);
 
+    // 【重点标记】维度失配快速失败收尾：系统性维度配置错误，置 error 态并给出明确修复指引，
+    // 不再走「向量化完成但 0 条成功」的泛化报错。meta 不落盘（保留旧索引 meta，
+    // 用户修正维度后重跑会按新 dimension 重建）。
+    if (dimensionMismatchAbort) {
+      const { actualDim } = dimensionMismatchAbort;
+      const errMsg = `维度不匹配：模型实际输出 ${actualDim} 维，配置为 ${currentDim} 维。请前往设置页 → 向量与 RAG → 点击「测试嵌入连接」（系统会模型探查自动匹配维度），保存后重新向量化`;
+      currentState = {
+        ...currentState,
+        status: 'error',
+        current: vectorizedCount,
+        failedCount,
+        finishedAt: Date.now(),
+        paused: false,
+      };
+      tagRagProgressEmitter.emitError(errMsg);
+      logger.error('向量化因维度不匹配中止', errMsg);
+      try {
+        new Notification({
+          title: 'RAG 标签库向量化中止',
+          body: `维度不匹配（模型 ${actualDim} 维 ≠ 配置 ${currentDim} 维），请前往设置页自动匹配维度后重试`,
+        }).show();
+      } catch (notifyErr) {
+        logger.warn('发送中止通知失败（忽略）:', notifyErr instanceof Error ? notifyErr.message : String(notifyErr));
+      }
+      return {
+        success: false,
+        vectorized: vectorizedCount,
+        failed: failedCount,
+        error: errMsg,
+      };
+    }
+
     // 取消后收尾
     if (cancelRequested) {
       logger.info(`向量化被取消（已处理 ${vectorizedCount}/${allTags.length}）`);
@@ -701,6 +837,7 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
         status: 'idle',
         current: vectorizedCount,
         failedCount,
+        paused: false,
       };
       tagRagProgressEmitter.emitCancelled(vectorizedCount, allTags.length);
       return {
@@ -735,6 +872,7 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
       startedAt: startTime,
       finishedAt: Date.now(),
       meta: newMeta,
+      paused: false,
     };
 
     if (finalStatus === 'ready') {
@@ -743,8 +881,26 @@ async function vectorizeAll(options?: { force?: boolean }): Promise<TagRagVector
         failed: failedCount,
         durationMs,
       });
+      // 后台静默 + 完成提示：向量化是小时级长任务，用户通常已切走。
+      // 通过系统级通知告知完成，无需守在设置面板前。
+      try {
+        new Notification({
+          title: 'RAG 标签库向量化完成',
+          body: `成功 ${vectorizedCount}/${allTags.length} 条（失败 ${failedCount} 条），耗时 ${Math.round(durationMs / 1000)}s，索引已就绪`,
+        }).show();
+      } catch (notifyErr) {
+        logger.warn('发送完成通知失败（忽略）:', notifyErr instanceof Error ? notifyErr.message : String(notifyErr));
+      }
     } else {
       tagRagProgressEmitter.emitError(`向量化完成但 0 条成功（失败 ${failedCount} 条）`);
+      try {
+        new Notification({
+          title: 'RAG 标签库向量化失败',
+          body: `0 条成功（失败 ${failedCount} 条），请打开设置页 → RAG 标签库查看详情`,
+        }).show();
+      } catch (notifyErr) {
+        logger.warn('发送失败通知（忽略）:', notifyErr instanceof Error ? notifyErr.message : String(notifyErr));
+      }
     }
 
     logger.info(
@@ -782,6 +938,42 @@ function cancelVectorization(): TagRagCancelResult {
 }
 
 /**
+ * 暂停向量化（IPC: tagRag:pauseVectorization）。
+ *
+ * 语义：置位 pauseRequested，worker 在领取下一批前检测到后挂起（500ms 轮询等待恢复/取消）。
+ * 正在处理中的当前批次会跑完（不中断单批 embedding 请求），已写入数据全部保留。
+ */
+function pauseVectorization(): TagRagPauseResumeResult {
+  if (currentState.status !== 'vectorizing') {
+    return { success: false, message: '当前无进行中的向量化任务' };
+  }
+  if (isPaused || pauseRequested) {
+    return { success: false, message: '任务已处于暂停态' };
+  }
+  pauseRequested = true;
+  logger.info('收到暂停向量化请求');
+  return { success: true, message: '暂停请求已提交，将在当前批次结束后生效' };
+}
+
+/**
+ * 继续向量化（IPC: tagRag:resumeVectorization）。
+ *
+ * 语义：清除暂停标志，挂起的 worker 轮询检测后立即恢复领取批次。
+ */
+function resumeVectorization(): TagRagPauseResumeResult {
+  if (currentState.status !== 'vectorizing') {
+    return { success: false, message: '当前无进行中的向量化任务' };
+  }
+  if (!isPaused && !pauseRequested) {
+    return { success: false, message: '任务未处于暂停态' };
+  }
+  pauseRequested = false;
+  isPaused = false;
+  logger.info('收到继续向量化请求，任务恢复');
+  return { success: true, message: '任务已恢复' };
+}
+
+/**
  * 语义检索相关标签（IPC: tagRag:search）。
  *
  * 降级返回空数组的条件：
@@ -797,6 +989,9 @@ async function searchRelevantTags(request: TagRagSearchRequest): Promise<TagRagS
   try {
     const config = readTagRagConfig();
     if (!config.enabled) {
+      // 【诊断日志】之前 enabled=false 时静默返回空数组，UI 显示"无匹配结果"却无任何线索，
+      // 极易被误判为"索引为空/相似度低"。明确记录短路原因。
+      logger.warn('检索跳过：tagRag.enabled=false（标签 RAG 未启用，需在设置页开启）');
       return [];
     }
 
@@ -825,16 +1020,40 @@ async function searchRelevantTags(request: TagRagSearchRequest): Promise<TagRagS
       return [];
     }
 
-    // 向量库检索（按 sourceType 路由到 tag_library 的 backend）
+    // 向量库检索。
+    // 【重点标记·bug修复】必须用向量化时同样的 sourceId=csvHash 定位 backend，
+    // 不能走 vectorStoreService.search({sourceType}) —— 其 SourceTypeSearchStrategy
+    // 假设 sourceId=sourceType（="tag_library"），而 tag RAG 数据写在
+    // tag_library/<csvHash>/ 下，导致搜索查到空的 tag_library/tag_library 库，
+    // 31 万向量在 tag_library/<csvHash> 库里却一条都搜不到（原始结果为空）。
     const topK = Math.max(1, Math.min(200, request.topK ?? config.topK));
-    const filter: Record<string, any> | undefined =
-      request.categoryFilter && request.categoryFilter.length > 0
-        ? undefined // sqlite-vec filter 不直接支持 category IN，留空；后续在内存中过滤
-        : undefined;
+    const csvHash = currentState.meta?.csvHash;
+    if (!csvHash) {
+      logger.warn('检索失败：索引 meta 缺少 csvHash，无法定位向量库');
+      return [];
+    }
+    const backend = vectorStoreService.getVecstoreStoreForSource(VectorSourceType.TAG_LIBRARY, csvHash);
+    if (!backend.initialized) {
+      await backend.initialize({ source: VectorSourceType.TAG_LIBRARY, sourceId: csvHash });
+    }
+    const searchResults = await backend.search(embResult.vector, topK);
 
-    const searchResults = await vectorStoreService.search(embResult.vector, topK, filter, {
-      sourceType: VectorSourceType.TAG_LIBRARY,
-    });
+    // 【诊断日志】记录检索原始结果与分数分布，区分「索引/路由返回空」与「有结果但分数低于阈值」。
+    // 之前搜索 0 结果时无任何日志，无法定位是索引问题还是相似度问题。
+    if (searchResults.length === 0) {
+      logger.warn(
+        `检索原始结果为空：query="${query.substring(0, 50)}", topK=${topK}, ` +
+        `queryDim=${embResult.vector.length}, indexDim=${currentState.meta?.dimension ?? '?'}, ` +
+        `indexStatus=${status.status}`
+      );
+    } else {
+      const topScores = searchResults.slice(0, 3).map(r => `${r.score.toFixed(3)}`).join(', ');
+      const maxScore = Math.max(...searchResults.map(r => r.score));
+      logger.info(
+        `检索原始结果 ${searchResults.length} 条：query="${query.substring(0, 50)}", ` +
+        `top3分数=[${topScores}], maxScore=${maxScore.toFixed(3)}`
+      );
+    }
 
     // 转换为 TagRagSearchResultItem + 应用 minScore 过滤 + 应用 categoryFilter
     const minScore = request.minScore ?? config.minScore;
@@ -1641,6 +1860,8 @@ export const tagRagService = {
   getStatus,
   vectorizeAll,
   cancelVectorization,
+  pauseVectorization,
+  resumeVectorization,
   searchRelevantTags,
   buildRagReferencePrompt,
   buildRagReferenceSection,
@@ -1659,4 +1880,5 @@ export type {
   TagRagVectorizeResult,
   TagRagClearResult,
   TagRagCancelResult,
+  TagRagPauseResumeResult,
 } from '../../shared/types/tagRag.types';

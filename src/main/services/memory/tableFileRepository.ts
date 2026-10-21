@@ -5,8 +5,10 @@
  * - applyAIResults：应用 AI 处理结果
  * - autoInitializeChatSession：首次对话时自动绑定默认模板并创建空表格
  * - deleteChatSession：删除聊天会话表格文件
- * - rollbackTableData：整理失败时回滚表格数据
  * - saveProcessingResult：保存整理结果到 _processing_results.json
+ *
+ * 注：整理失败回滚已内联到 organizeOrchestrator.processChatWithCommonFlow 的错误分支（经 memoryTableStore.save 写回 SQLite），
+ * 原 rollbackTableData 函数已随 Task 7 表格 SQLite 化移除。
  */
 
 import fs from 'fs';
@@ -26,6 +28,8 @@ import {
   setSessionProcessedStatus,
 } from './associationRepository';
 import type { TableOperation } from './aiClient';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读写改道 SQLite 行级存储
+import { memoryTableStore } from './MemoryTableStore';
 
 /**
  * 表格数据返回结构（getTableData 返回值）
@@ -47,21 +51,6 @@ interface TableDataFile {
   headers?: Record<string, string[]>;
   data: Record<string, Record<string, unknown>[]>;
   sheetDescriptions?: Record<string, string>;
-}
-
-/**
- * 回滚表格数据：将表格文件恢复到整理前的备份内容（用于整理失败时恢复）
- */
-export function rollbackTableData(backup: string | null, filePath: string): void {
-  if (backup && filePath && fs.existsSync(filePath)) {
-    try {
-      addLog('[TableOrganize] 检测到严重错误，正在回滚表格数据到备份状态...', 'error');
-      fs.writeFileSync(filePath, backup, 'utf-8');
-      addLog('[TableOrganize] 表格数据已回滚到处理前的状态', 'info');
-    } catch (rollbackError) {
-      addLog(`[TableOrganize] 回滚表格数据失败: ${rollbackError}`, 'error');
-    }
-  }
 }
 
 /**
@@ -96,27 +85,22 @@ export function applyAIResults(ctx: ChatLogContext, chatId: string, results: AIP
   // 替换 chatId 中的路径分隔符和特殊字符，避免文件路径错误
   const safeChatId = getSafeChatId(chatId);
 
-  // 构建JSON文件路径
+  // 构建JSON文件路径（仅用于返回值兼容）
   const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
 
-  if (!fs.existsSync(jsonPath)) {
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— AI 结果落盘改道 SQLite 行级追加
+  const table = memoryTableStore.load(chatId);
+  if (!table) {
     throw new Error('表格文件不存在');
   }
 
-  // 读取JSON文件
-  const jsonData = JSON.parse(fs.readFileSync(jsonPath, 'utf-8')) as TableDataFile;
-
   results.forEach(result => {
-    if (jsonData.data[result.sheetName]) {
-      // 添加新数据
-      result.updates.forEach(update => {
-        jsonData.data[result.sheetName].push(update);
-      });
+    if (table.data[result.sheetName]) {
+      // 按 sheet 追加新行（单事务，崩溃安全）
+      memoryTableStore.appendRows(chatId, result.sheetName, result.updates);
     }
   });
 
-  // 保存JSON文件
-  fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf-8');
   return jsonPath;
 }
 
@@ -138,10 +122,11 @@ export function deleteChatSession(ctx: ChatLogContext, chatId: string): boolean 
  * 自动初始化聊天会话（首次对话时自动绑定默认模板并创建空表格）
  */
 export function autoInitializeChatSession(ctx: ChatLogContext, chatId: string): boolean {
-  // 检查表格文件是否存在
+  // 检查表格是否已存在
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 存在性判定改道 SQLite（load 非空即已存在）
   const safeChatId = getSafeChatId(chatId);
   const tableFilePath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-  const tableFileExists = fs.existsSync(tableFilePath);
+  const tableFileExists = memoryTableStore.load(chatId) !== null;
 
   // 检查是否已存在关联关系
   const existingTemplateId = getAssociatedTemplate(ctx, chatId);
@@ -208,39 +193,14 @@ export function getTableData(ctx: ChatLogContext, chatId: string): TableDataResu
   // 从 chatlog 目录读取（tableTemplateService 保存的位置）
   const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
 
-  addLog(`[getTableData] chatId=${chatId}, safeChatId=${safeChatId}, jsonPath=${jsonPath}, exists=${fs.existsSync(jsonPath)}`, 'debug');
+  addLog(`[getTableData] chatId=${chatId}, safeChatId=${safeChatId}, jsonPath=${jsonPath}`, 'debug');
 
-  if (!fs.existsSync(jsonPath)) {
-    addLog(`[getTableData] 表格文件不存在 (新对话或尚未创建表格): ${jsonPath}`, 'debug');
-    // 尝试从 chats 目录查找（旧版 processChat 可能保存到这里）
-    const fallbackPath = path.join(ctx.chatsDir, `${safeChatId}.json`);
-    if (fs.existsSync(fallbackPath)) {
-      addLog(`[getTableData] 从 chats 目录找到备份文件: ${fallbackPath}`, 'debug');
-      try {
-        const content = fs.readFileSync(fallbackPath, 'utf8');
-        const jsonData = JSON.parse(content) as Partial<TableDataFile>;
-        const hasData = (jsonData.sheets && jsonData.sheets.length > 0) ||
-                        (jsonData.data && Object.keys(jsonData.data).length > 0);
-
-        if (hasData) {
-          addLog('[getTableData] 备份文件包含有效数据，直接返回', 'debug');
-          return {
-            sheets: jsonData.sheets || [],
-            headers: jsonData.headers || {},
-            data: jsonData.data || {},
-            sheetDescriptions: {},
-            filePath: fallbackPath
-          };
-        }
-
-        addLog('[getTableData] 备份文件存在但数据为空，尝试自动初始化', 'debug');
-        // fall through to auto-init
-      } catch (e) {
-        console.error('[getTableData] 读取备份文件失败:', e);
-        // fall through to auto-init
-      }
-    }
-
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读改道 SQLite
+  // memoryTableStore.load：DB 优先（首次自旧 JSON 一次性迁移），无 DB 时降级读旧 JSON。
+  // 旧 chats/ 目录备份回退已随 SQLite 化移除（历史数据经一次性迁移进入 DB）。
+  const table = memoryTableStore.load(chatId);
+  if (!table) {
+    addLog(`[getTableData] 表格无数据 (新对话或尚未创建表格): ${jsonPath}`, 'debug');
     addLog('[getTableData] 尝试自动初始化聊天会话', 'debug');
     const initSuccess = autoInitializeChatSession(ctx, chatId);
 
@@ -253,38 +213,30 @@ export function getTableData(ctx: ChatLogContext, chatId: string): TableDataResu
     return { sheets: [], headers: {}, data: {}, sheetDescriptions: {}, filePath: '' };
   }
 
+  const sheets = table.sheets || [];
+  const headers = table.headers || {};
+  const data = table.data || {};
+
+  // 获取关联模板的表格描述信息
+  let sheetDescriptions: Record<string, string> = {};
   try {
-    const content = fs.readFileSync(jsonPath, 'utf8');
-    const jsonData = JSON.parse(content) as TableDataFile;
-
-    const sheets = jsonData.sheets || [];
-    const headers = jsonData.headers || {};
-    const data = jsonData.data || {};
-
-    // 获取关联模板的表格描述信息
-    let sheetDescriptions: Record<string, string> = {};
-    try {
-      const templateId = getAssociatedTemplate(ctx, chatId);
-      if (templateId) {
-        const templates = tableTemplateService.getAllTemplates();
-        const template = templates?.find((t: TableTemplate) => t.id === templateId);
-        if (template && template.sheets) {
-          template.sheets.forEach((sheet: TableSheet) => {
-            if (sheet.name) {
-              sheetDescriptions[sheet.name] = sheet.description || '';
-            }
-          });
-        }
+    const templateId = getAssociatedTemplate(ctx, chatId);
+    if (templateId) {
+      const templates = tableTemplateService.getAllTemplates();
+      const template = templates?.find((t: TableTemplate) => t.id === templateId);
+      if (template && template.sheets) {
+        template.sheets.forEach((sheet: TableSheet) => {
+          if (sheet.name) {
+            sheetDescriptions[sheet.name] = sheet.description || '';
+          }
+        });
       }
-    } catch (descError) {
-      console.warn('获取表格描述信息失败:', descError);
     }
-
-    return { sheets, headers, data, sheetDescriptions, filePath: jsonPath };
-  } catch (error) {
-    console.error('读取JSON文件失败:', error);
-    throw new Error(`读取JSON文件失败: ${(error as Error).message}`);
+  } catch (descError) {
+    console.warn('获取表格描述信息失败:', descError);
   }
+
+  return { sheets, headers, data, sheetDescriptions, filePath: jsonPath };
 }
 
 /**
@@ -292,35 +244,14 @@ export function getTableData(ctx: ChatLogContext, chatId: string): TableDataResu
  */
 export function saveTableData(ctx: ChatLogContext, chatId: string, sheetName: string, sheetData: Record<string, unknown>[]): void {
   try {
-    // 替换 chatId 中的路径分隔符和特殊字符，避免文件路径错误
-    const safeChatId = getSafeChatId(chatId);
-
-    // 确保目录存在
-    if (!fs.existsSync(ctx.chatlogDir)) {
-      fs.mkdirSync(ctx.chatlogDir, { recursive: true });
-    }
-
-    // 构建JSON文件路径
-    const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-
     addLog(`保存表格数据: chatId=${chatId}, sheetName=${sheetName}, rows=${sheetData.length}`, 'debug');
 
-    // 读取现有文件或创建新文件
-    let jsonData: TableDataFile = { sheets: [], data: {} };
-    if (fs.existsSync(jsonPath)) {
-      const existingData = fs.readFileSync(jsonPath, 'utf8');
-      jsonData = JSON.parse(existingData) as TableDataFile;
-    }
-
-    // 更新工作表数据
-    if (!jsonData.sheets.includes(sheetName)) {
-      jsonData.sheets.push(sheetName);
-    }
-    jsonData.data[sheetName] = sheetData;
-
-    // 保存文件
-    fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf8');
-    addLog(`JSON文件保存成功: ${jsonPath}`, 'info');
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 单 sheet 事务替换（SQLite 行级）
+    // 保留该 sheet 已有表头（与旧 saveTableData 只改 data 不动 headers 的语义一致）；新 sheet 无表头则写空。
+    const existing = memoryTableStore.load(chatId);
+    const headers = existing?.headers?.[sheetName];
+    memoryTableStore.replaceSheet(chatId, sheetName, sheetData, headers);
+    addLog(`表格数据保存成功（SQLite）: ${chatId}/${sheetName}`, 'info');
   } catch (error) {
     console.error('保存表格数据失败:', error);
     throw error;

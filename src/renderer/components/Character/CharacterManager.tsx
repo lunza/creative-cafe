@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { message } from 'antd';
+import { Modal, message } from 'antd';
 import { useDataStore } from '../../stores/dataStore';
 import { useUIStore } from '../../stores/uiStore';
 import { useSettingStore } from '../../stores/settingStore';
@@ -9,6 +9,8 @@ import { UnifiedChatDialog } from '../Chat/UnifiedChatDialog';
 import CharacterCardGenerateModal from './CharacterCardGenerateModal';
 import CharacterListView, { type CharacterListItem } from './CharacterListView';
 import CharacterEditModal, { type CharacterEditCharacter } from './CharacterEditModal';
+import CharacterStateConfigPanel from './CharacterStateConfigPanel';
+import type { CharacterStateDef } from '@shared/characterState/types';
 import { invalidateCharacterImageCache } from './utils/characterThumbnailCache';
 import type { AIEngine } from '../../types/setting';
 import '../../styles/list-common.css';
@@ -82,6 +84,7 @@ const CharacterManager: React.FC = () => {
   const appTheme = useUIStore(s => s.theme);
   const setting = useSettingStore(s => s.setting);
   const fetchSetting = useSettingStore(s => s.fetchSetting);
+  const saveSetting = useSettingStore(s => s.saveSetting);
   const addLog = useLogStore(s => s.addLog);
 
   // Edit modal state (owned here so handleEdit/handleCreateCharacter can populate it).
@@ -104,6 +107,10 @@ const CharacterManager: React.FC = () => {
 
   // Character directory (used both by the list view and the edit modal).
   const [characterDir, setCharacterDir] = useState<string>('');
+
+  // 全局状态模板（适用于所有角色卡的共享自定义数值状态，存 settings.characterStateTemplate）。
+  const [isStateTemplateOpen, setIsStateTemplateOpen] = useState(false);
+  const [stateTemplate, setStateTemplate] = useState<CharacterStateDef[]>([]);
 
   // Fetch the active AI engine config from settings (mirrors original logic).
   const getActiveEngineConfig = useCallback((): AIEngine | null => {
@@ -411,6 +418,31 @@ const CharacterManager: React.FC = () => {
     setIsCharacterGenerateModalOpen(false);
   }, []);
 
+  // 全局状态模板：打开时从 settings 加载（仅自定义态，affinity 内置态不入模板）
+  const handleOpenStateTemplate = useCallback(() => {
+    const tpl = setting?.characterStateTemplate;
+    setStateTemplate(Array.isArray(tpl) ? tpl.filter(d => d && d.key !== 'affinity') : []);
+    setIsStateTemplateOpen(true);
+  }, [setting]);
+
+  const handleStateTemplateSave = useCallback(async () => {
+    if (!setting) {
+      message.error('设置尚未加载完成，请稍后重试');
+      return;
+    }
+    // 模板仅存自定义态；affinity 由 resolveStateDefs 回退机制对所有卡全局生效，不入模板
+    const defs = stateTemplate.filter(d => d && d.key !== 'affinity');
+    try {
+      await saveSetting({ ...setting, characterStateTemplate: defs });
+      addLog(`[Character] 全局状态模板已保存：${defs.length} 个自定义状态`, 'info');
+      message.success('全局状态模板已保存，对所有角色卡生效');
+      setIsStateTemplateOpen(false);
+    } catch (error) {
+      addLog(`[Character] 全局状态模板保存失败: ${error instanceof Error ? error.message : '未知错误'}`, 'error');
+      message.error('保存失败');
+    }
+  }, [setting, stateTemplate, saveSetting, addLog]);
+
   // SubTask 9.2: worldBooks 映射数组 memo 化，避免每次渲染产生新数组引用
   // 触发 CharacterEditModal 不必要的重渲染。
   const worldBookOptions = useMemo(
@@ -456,6 +488,7 @@ const CharacterManager: React.FC = () => {
         onEdit={handleEdit}
         onTest={handleTestCharacter}
         onDelete={handleDelete}
+        onGlobalStateTemplate={handleOpenStateTemplate}
         addLog={addLog}
       />
 
@@ -496,6 +529,25 @@ const CharacterManager: React.FC = () => {
         onCancel={handleCloseGenerateModal}
         onCreateCharacterCard={handleCreateCharacterFromAI}
       />
+
+      <Modal
+        title="全局状态模板（适用于所有角色卡）"
+        open={isStateTemplateOpen}
+        onCancel={() => setIsStateTemplateOpen(false)}
+        onOk={handleStateTemplateSave}
+        okText="保存并全局生效"
+        cancelText="取消"
+        width={720}
+        destroyOnClose
+      >
+        <CharacterStateConfigPanel
+          value={stateTemplate}
+          onChange={setStateTemplate}
+          getActiveEngineConfig={getActiveEngineConfig}
+          addLog={addLog}
+          description="定义一次即适用于所有角色卡的共享自定义数值状态（-100~100，每 10 点一阶段）。角色卡已定义的同名状态以角色卡为准；阶段定义可手写或由 AI 生成。保存后写入全局设置，新导入的角色卡自动继承。"
+        />
+      </Modal>
     </div>
   );
 };

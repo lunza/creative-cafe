@@ -26,7 +26,8 @@ const loadEngineSystemPrompt = async (): Promise<string> => {
     if (result.success && result.setting) {
       const engines = result.setting.aiEngines || [];
       const activeEngineId = result.setting.activeEngineId;
-      const activeEngine = engines.find((e: any) => e.id === activeEngineId) || engines[0];
+      // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底）
+      const activeEngine = engines.find((e: any) => e.id === activeEngineId);
       return activeEngine?.system_prompt?.trim() || '';
     }
   } catch {}

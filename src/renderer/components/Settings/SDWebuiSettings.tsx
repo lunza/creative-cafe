@@ -658,7 +658,7 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
               key: 'adetailer-advanced',
               label: (
                 <Space>
-                  <SettingOutlined style={{ color: 'var(--primary-color, #6366f1)' }} />
+                  <SettingOutlined style={{ color: 'var(--color-primary, #6366f1)' }} />
                   <span style={{ fontWeight: 500 }}>ADetailer 高级参数</span>
                   <span style={{ fontSize: 12, color: '#9ca3af' }}>
                     （检测模型 / 置信度 / 去噪强度 / mask / 独立采样参数）

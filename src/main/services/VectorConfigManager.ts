@@ -31,6 +31,7 @@ const ALLOWED_VECTOR_CONFIG_FIELDS: (keyof VectorConfig)[] = [
   'contextWindowTokens',
   'autoVectorizeWorldBook',
   'autoVectorizeKnowledge',
+  'embeddingMaxInputTokens',
   'dimension',
 ];
 

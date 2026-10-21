@@ -41,7 +41,7 @@ import {
 } from '@ant-design/icons';
 import { useLogStore } from '../../stores/logStore';
 import type { CharacterChatRecord, TableTemplate } from '../../types/memory';
-import './MemoryChatManager.css';
+import '../../styles/shared/MemoryChatManager.css';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -1109,7 +1109,7 @@ const ChatManager: React.FC = () => {
                     onMouseEnter={(e) => {
                       if (!consistencyChecking) {
                         e.currentTarget.style.background = 'rgba(99, 102, 241, 0.2)';
-                        e.currentTarget.style.borderColor = 'var(--primary-color, #6366f1)';
+                        e.currentTarget.style.borderColor = 'var(--color-primary, #6366f1)';
                       }
                     }}
                     onMouseLeave={(e) => {

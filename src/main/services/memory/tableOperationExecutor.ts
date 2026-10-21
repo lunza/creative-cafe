@@ -8,9 +8,10 @@
  * - generateSerialNumber / isExistingEntity / generateUniqueId：实体与流水号工具
  */
 
-import fs from 'fs';
 import path from 'path';
 import { tableTemplateService } from './tableTemplateService';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读写改道 SQLite 行级存储
+import { memoryTableStore } from './MemoryTableStore';
 import {
   addLog,
   getSafeChatId,
@@ -19,17 +20,6 @@ import {
 import { resolveAvailableTemplate } from './associationRepository';
 import type { TableEditCommand } from './tableEditParser';
 import type { TableOperation } from './aiClient';
-
-/**
- * 表格数据文件结构（chatlog/<safeChatId>.json）
- * 与 aiPromptBuilder / tableFileRepository 中的同名接口保持结构一致。
- */
-interface TableDataFile {
-  sheets: string[];
-  headers?: Record<string, string[]>;
-  data: Record<string, Record<string, unknown>[]>;
-  sheetDescriptions?: Record<string, string>;
-}
 
 /**
  * 表格行数据：以字段索引（字符串形式的数字，如 '1' = 唯一id）为键。
@@ -115,11 +105,12 @@ export function executeTableEditCommands(ctx: ChatLogContext, chatId: string, co
     return result;
   }
 
-  // 确保表格文件存在（修复异步整理模式下表格文件未创建的问题）
+  // 确保表格存在（修复异步整理模式下表格文件未创建的问题）
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 存在性判定改道 SQLite（load 非空即已存在）
   const safeChatId = getSafeChatId(chatId);
   const tableFilePath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-  addLog(`[executeTableEditCommands] chatlogDir=${ctx.chatlogDir}, safeChatId=${safeChatId}, tableFilePath=${tableFilePath}, exists=${fs.existsSync(tableFilePath)}`, 'debug');
-  if (!fs.existsSync(tableFilePath)) {
+  addLog(`[executeTableEditCommands] chatlogDir=${ctx.chatlogDir}, safeChatId=${safeChatId}, tableFilePath=${tableFilePath}`, 'debug');
+  if (memoryTableStore.load(chatId) === null) {
     addLog(`[executeTableEditCommands] 表格文件不存在，尝试自动初始化: ${tableFilePath}`, 'info');
     const templateId = resolveAvailableTemplate(ctx, chatId);
     addLog(`[executeTableEditCommands] resolveAvailableTemplate 返回: ${templateId}`, 'debug');
@@ -131,9 +122,9 @@ export function executeTableEditCommands(ctx: ChatLogContext, chatId: string, co
     try {
       addLog(`[executeTableEditCommands] 调用 createTableFile, templateId=${templateId}`, 'debug');
       const createdPath = tableTemplateService.createTableFile(chatId, templateId, safeChatId);
-      addLog(`[executeTableEditCommands] createTableFile 返回路径: ${createdPath}, 创建后 exists=${fs.existsSync(tableFilePath)}`, 'debug');
-      addLog(`[executeTableEditCommands] 表格文件已自动创建: ${tableFilePath}`, 'info');
-      if (!fs.existsSync(tableFilePath)) {
+      addLog(`[executeTableEditCommands] createTableFile 返回路径: ${createdPath}`, 'debug');
+      addLog(`[executeTableEditCommands] 表格已自动创建: ${tableFilePath}`, 'info');
+      if (memoryTableStore.load(chatId) === null) {
         addLog(`[executeTableEditCommands] 警告：表格文件创建后验证失败: ${tableFilePath}`, 'error');
         result.errors.push('表格文件创建后验证失败');
         return result;
@@ -317,25 +308,13 @@ export function executeTableOperations(ctx: ChatLogContext, chatId: string, temp
     // 替换 chatId 中的路径分隔符和特殊字符，避免文件路径错误
     const safeChatId = getSafeChatId(chatId);
 
-    // 确保目录存在
-    if (!fs.existsSync(ctx.chatlogDir)) {
-      addLog(`目录 ${ctx.chatlogDir} 不存在，创建目录`, 'info');
-      fs.mkdirSync(ctx.chatlogDir, { recursive: true });
-    }
-
-    // 构建JSON文件路径
+    // 构建JSON文件路径（仅用于返回值兼容）
     const jsonPath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-    addLog(`尝试访问 JSON 文件: ${jsonPath}`, 'info');
-    addLog(`检查文件是否存在: ${fs.existsSync(jsonPath) ? '是' : '否'}`, 'info');
 
-    // 读取或创建JSON文件
-    let jsonData: TableDataFile = { sheets: [], data: {} };
-    if (fs.existsSync(jsonPath)) {
-      addLog(`读取现有 JSON 文件: ${jsonPath}`, 'info');
-      const existingData = fs.readFileSync(jsonPath, 'utf8');
-      jsonData = JSON.parse(existingData) as TableDataFile;
-    } else {
-      addLog(`JSON 文件不存在，创建新文件: ${jsonPath}`, 'info');
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读改道 SQLite
+    let jsonData = memoryTableStore.load(chatId);
+    if (jsonData === null) {
+      addLog(`表格数据不存在，创建新表格结构: ${jsonPath}`, 'info');
       // 从模板中获取工作表信息
       const template = tableTemplateService.getTemplate(templateId);
       if (template) {
@@ -343,6 +322,7 @@ export function executeTableOperations(ctx: ChatLogContext, chatId: string, temp
         // 初始化工作表和数据
         jsonData = {
           sheets: template.sheets.map(sheet => sheet.name),
+          headers: {},
           data: {}
         };
         // 为每个工作表初始化数据
@@ -352,8 +332,10 @@ export function executeTableOperations(ctx: ChatLogContext, chatId: string, temp
       } else {
         addLog(`模板 ${templateId} 不存在，使用默认数据结构`, 'warn');
         // 初始化默认数据结构
-        jsonData = { sheets: [], data: {} };
+        jsonData = { sheets: [], headers: {}, data: {} };
       }
+    } else {
+      addLog(`表格数据已加载（SQLite）: ${jsonPath}`, 'info');
     }
 
     addLog(`JSON 文件包含的工作表: ${jsonData.sheets.join(', ')}`, 'info');
@@ -449,19 +431,10 @@ export function executeTableOperations(ctx: ChatLogContext, chatId: string, temp
       }
     });
 
-    // 保存 JSON 文件
-    addLog(`保存 JSON 文件: ${jsonPath}`, 'info');
-    try {
-      fs.writeFileSync(jsonPath, JSON.stringify(jsonData, null, 2), 'utf8');
-      addLog(`文件保存成功`, 'info');
-    } catch (saveError) {
-      addLog(`保存 JSON 文件失败: ${saveError}`, 'error');
-      if (saveError instanceof Error) {
-        addLog(`错误堆栈: ${saveError.stack}`, 'error');
-      }
-      throw saveError;
-    }
-    addLog(`保存 JSON 文件成功`, 'info');
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格写改道 SQLite（整表事务替换，崩溃安全）
+    addLog(`保存表格数据（SQLite）: ${jsonPath}`, 'info');
+    memoryTableStore.save(chatId, jsonData);
+    addLog(`表格数据保存成功`, 'info');
     addLog(`共执行 ${operationCount} 个操作`, 'info');
 
     // 如果没有执行任何操作，记录警告但不抛出错误

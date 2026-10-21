@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { DownOutlined, RightOutlined, DatabaseOutlined, AppstoreOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import KnowledgeBaseBindingPanel from './KnowledgeBaseBindingPanel';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 interface VectorizationPanelProps {
   characterCardId: string;

@@ -1,0 +1,126 @@
+/* [2026-10-20] 对话模式「阅读外观」设置面板样式
+   与 ConfigPanel.css 视觉语言保持一致（复用 --config-panel-* 变量） */
+
+.reading-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px 8px;
+}
+
+.reading-panel-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary, #8c8c8c);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--config-panel-card-bg, rgba(255, 255, 255, 0.7));
+  border: 1px solid var(--config-panel-card-border, rgba(0, 0, 0, 0.06));
+}
+
+/* ---- 实时预览 ---- */
+.reading-preview {
+  position: relative;
+  padding: 14px 14px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--config-panel-card-border, rgba(0, 0, 0, 0.06));
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.02);
+  overflow: hidden;
+}
+
+.reading-preview-label {
+  position: absolute;
+  top: 0;
+  right: 0;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  padding: 2px 8px;
+  border-bottom-left-radius: 8px;
+  color: var(--text-tertiary, rgba(0, 0, 0, 0.45));
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.reading-preview-body {
+  transition: font-size 0.15s ease, line-height 0.15s ease, letter-spacing 0.15s ease;
+  overflow-wrap: break-word;
+}
+
+.reading-preview-body p {
+  margin: 0;
+}
+
+/* ---- 分组 ---- */
+.reading-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--config-panel-sub-title-color, #1a1a2e);
+  opacity: 0.85;
+  margin-top: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--config-panel-divider, rgba(0, 0, 0, 0.08));
+}
+
+/* ---- 表单项 ---- */
+.reading-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reading-item.is-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.reading-item-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary, #000000);
+}
+
+.reading-item-value {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary, #8c8c8c);
+}
+
+.reading-item-hint {
+  font-size: 11px;
+  color: var(--text-tertiary, rgba(0, 0, 0, 0.45));
+}
+
+.reading-control {
+  width: 100%;
+}
+
+/* Slider 视觉与 ParameterPanel 对齐 */
+.reading-slider {
+  margin: 2px 6px 22px;
+}
+
+.reading-slider .ant-slider-rail {
+  background: var(--config-panel-slider-track, rgba(0, 0, 0, 0.1));
+}
+
+.reading-slider .ant-slider-track {
+  background: var(--config-panel-slider-fill, #6366f1);
+}
+
+.reading-slider .ant-slider-handle::after {
+  box-shadow: 0 0 0 2px var(--config-panel-slider-fill, #6366f1);
+}
+
+.reading-slider .ant-slider-mark-text {
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.reading-panel-actions {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--config-panel-divider, rgba(0, 0, 0, 0.08));
+}

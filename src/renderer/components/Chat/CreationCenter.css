@@ -6,10 +6,13 @@
 
 /* ==========================================================================
    CSS 变量规范 - 动效与纹理系统
+   [2026-10-20] 作用域收敛：原以 `:root` 声明，会全局污染
+   全局动效 token（--duration-*/--ease-*），导致其它模块动画时长被隐式改写。
+   现改为挂在本模块根容器 `.chat-module` 上，仅作用于创作中心子树。
    ========================================================================== */
 
-:root {
-  /* 动效时长 */
+.chat-module {
+  /* 动效时长（创作中心专属，比全局更舒缓） */
   --duration-fast: 0.15s;
   --duration-normal: 0.3s;
   --duration-slow: 0.45s;
@@ -27,17 +30,17 @@
   --texture-opacity-active: 0.15;
 
   /* 面板主题色 */
-  --panel-chat-color: #6366f1;
-  --panel-chat-active: #818cf8;
-  --panel-chat-glow: rgba(99, 102, 241, 0.3);
+  --panel-chat-color: var(--color-primary, #6366f1);
+  --panel-chat-active: var(--accent-indigo, #818cf8);
+  --panel-chat-glow: color-mix(in srgb, var(--color-primary) 30%, transparent);
 
-  --panel-creative-color: #06b6d4;
-  --panel-creative-active: #22d3ee;
-  --panel-creative-glow: rgba(6, 182, 212, 0.3);
+  --panel-creative-color: var(--accent-sky, #06b6d4);
+  --panel-creative-active: var(--accent-sky-2, #22d3ee);
+  --panel-creative-glow: color-mix(in srgb, var(--accent-sky) 30%, transparent);
 
-  --panel-game-color: #10b981;
-  --panel-game-active: #34d399;
-  --panel-game-glow: rgba(16, 185, 129, 0.3);
+  --panel-game-color: var(--accent-green-3, #10b981);
+  --panel-game-active: var(--accent-green-4, #34d399);
+  --panel-game-glow: color-mix(in srgb, var(--accent-green-3) 30%, transparent);
 }
 
 /* ==========================================================================
@@ -106,7 +109,7 @@
     radial-gradient(circle at 80% 70%, var(--panel-chat-color) 1px, transparent 1px),
     radial-gradient(circle at 40% 80%, var(--panel-chat-color) 0.8px, transparent 0.8px),
     radial-gradient(circle at 70% 20%, var(--panel-chat-color) 0.8px, transparent 0.8px),
-    linear-gradient(135deg, rgba(99, 102, 241, 0.1) 0%, transparent 50%, rgba(99, 102, 241, 0.05) 100%);
+    linear-gradient(135deg, color-mix(in srgb, var(--color-primary) 10%, transparent) 0%, transparent 50%, color-mix(in srgb, var(--color-primary) 5%, transparent) 100%);
   background-size: 60px 60px, 80px 80px, 40px 40px, 50px 50px, 100% 100%;
   opacity: var(--texture-opacity);
 }
@@ -123,9 +126,9 @@
 /* 写作模式纹理 - 纸张质感纹理 */
 .chat-panel[data-panel="creative-v2"]::before {
   background-image: 
-    repeating-linear-gradient(0deg, transparent, transparent 28px, rgba(6, 182, 212, 0.08) 28px, rgba(6, 182, 212, 0.08) 29px),
-    repeating-linear-gradient(90deg, transparent, transparent 28px, rgba(6, 182, 212, 0.05) 28px, rgba(6, 182, 212, 0.05) 29px),
-    linear-gradient(135deg, rgba(6, 182, 212, 0.1) 0%, transparent 50%, rgba(6, 182, 212, 0.05) 100%);
+    repeating-linear-gradient(0deg, transparent, transparent 28px, color-mix(in srgb, var(--accent-sky) 8%, transparent) 28px, color-mix(in srgb, var(--accent-sky) 8%, transparent) 29px),
+    repeating-linear-gradient(90deg, transparent, transparent 28px, color-mix(in srgb, var(--accent-sky) 5%, transparent) 28px, color-mix(in srgb, var(--accent-sky) 5%, transparent) 29px),
+    linear-gradient(135deg, color-mix(in srgb, var(--accent-sky) 10%, transparent) 0%, transparent 50%, color-mix(in srgb, var(--accent-sky) 5%, transparent) 100%);
   background-size: 100% 100%, 100% 100%, 100% 100%;
   opacity: var(--texture-opacity);
 }
@@ -142,9 +145,9 @@
 /* 游戏模式纹理 - 像素风格纹理 */
 .chat-panel[data-panel="game"]::before {
   background-image: 
-    repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(16, 185, 129, 0.12) 3px, rgba(16, 185, 129, 0.12) 4px),
-    repeating-linear-gradient(90deg, transparent, transparent 3px, rgba(16, 185, 129, 0.08) 3px, rgba(16, 185, 129, 0.08) 4px),
-    linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, transparent 50%, rgba(16, 185, 129, 0.05) 100%);
+    repeating-linear-gradient(0deg, transparent, transparent 3px, color-mix(in srgb, var(--accent-green-3) 12%, transparent) 3px, color-mix(in srgb, var(--accent-green-3) 12%, transparent) 4px),
+    repeating-linear-gradient(90deg, transparent, transparent 3px, color-mix(in srgb, var(--accent-green-3) 8%, transparent) 3px, color-mix(in srgb, var(--accent-green-3) 8%, transparent) 4px),
+    linear-gradient(135deg, color-mix(in srgb, var(--accent-green-3) 10%, transparent) 0%, transparent 50%, color-mix(in srgb, var(--accent-green-3) 5%, transparent) 100%);
   background-size: 100% 100%, 100% 100%, 100% 100%;
   opacity: var(--texture-opacity);
 }
@@ -345,8 +348,8 @@
   position: relative;
   margin-top: var(--spacing-sm);
   padding: 2px 12px;
-  background: linear-gradient(135deg, rgba(236, 72, 153, 0.2), rgba(244, 114, 182, 0.2));
-  border: 1px solid rgba(236, 72, 153, 0.4);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-pink) 20%, transparent), color-mix(in srgb, var(--accent-pink-2) 20%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent-pink) 40%, transparent);
   border-radius: 20px;
   animation: badgePulse 2s ease-in-out infinite;
 }
@@ -354,39 +357,39 @@
 .badge-text {
   font-size: 11px;
   font-weight: var(--font-weight-semibold);
-  color: #f472b6;
+  color: var(--accent-pink-2, #f472b6);
   letter-spacing: 1px;
   white-space: nowrap;
 }
 
 @keyframes badgePulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(236, 72, 153, 0.3);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-pink) 30%, transparent);
   }
   50% {
-    box-shadow: 0 0 12px 2px rgba(236, 72, 153, 0.2);
+    box-shadow: 0 0 12px 2px color-mix(in srgb, var(--accent-pink) 20%, transparent);
   }
 }
 
 /* DEV 开发中标签 */
 .chat-panel-badge-dev {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.25), rgba(139, 92, 246, 0.25));
-  border: 1px solid rgba(99, 102, 241, 0.45);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--color-primary) 25%, transparent), color-mix(in srgb, var(--accent-purple) 25%, transparent));
+  border: 1px solid color-mix(in srgb, var(--color-primary) 45%, transparent);
   animation: devBadgePulse 2s ease-in-out infinite;
 }
 
 .chat-panel-badge-dev .badge-text {
-  color: #a5b4fc;
+  color: var(--accent-indigo-2, #a5b4fc);
   letter-spacing: 1.5px;
   font-weight: 700;
 }
 
 @keyframes devBadgePulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.35);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-primary) 35%, transparent);
   }
   50% {
-    box-shadow: 0 0 14px 2px rgba(99, 102, 241, 0.2);
+    box-shadow: 0 0 14px 2px color-mix(in srgb, var(--color-primary) 20%, transparent);
   }
 }
 
@@ -787,7 +790,7 @@
   gap: 6px;
   margin-top: auto;
   padding-top: 8px;
-  border-top: 1px solid rgba(236, 72, 153, 0.15);
+  border-top: 1px solid color-mix(in srgb, var(--accent-pink) 15%, transparent);
   width: 100%;
 }
 
@@ -799,13 +802,13 @@
 
 .favorites-divider-icon {
   font-size: 10px;
-  color: #ec4899;
+  color: var(--accent-pink, #ec4899);
 }
 
 .favorites-divider-text {
   font-size: 10px;
   font-weight: 500;
-  color: #ec4899;
+  color: var(--accent-pink, #ec4899);
   white-space: nowrap;
 }
 
@@ -829,7 +832,7 @@
 }
 
 .chat-panel-favorite-item:hover {
-  background: rgba(236, 72, 153, 0.08);
+  background: color-mix(in srgb, var(--accent-pink) 8%, transparent);
   transform: translateY(-1px);
 }
 
@@ -838,19 +841,19 @@
   height: 32px;
   border-radius: 50%;
   overflow: hidden;
-  background: linear-gradient(135deg, #ec4899 0%, #f472b6 100%);
+  background: linear-gradient(135deg, var(--accent-pink, #ec4899) 0%, var(--accent-pink-2, #f472b6) 100%);
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 4px rgba(236, 72, 153, 0.2);
+  box-shadow: 0 2px 4px color-mix(in srgb, var(--accent-pink) 20%, transparent);
   position: relative;
   border: 2px solid transparent;
   transition: all 0.2s ease;
 }
 
 .chat-panel-favorite-item:hover .chat-panel-favorite-avatar {
-  border-color: rgba(236, 72, 153, 0.4);
-  box-shadow: 0 2px 8px rgba(236, 72, 153, 0.3);
+  border-color: color-mix(in srgb, var(--accent-pink) 40%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-pink) 30%, transparent);
 }
 
 .chat-panel-favorite-avatar img {
@@ -862,7 +865,7 @@
 .chat-panel-favorite-fallback {
   font-size: 13px;
   font-weight: bold;
-  color: #fff;
+  color: var(--accent-contrast, #ffffff);
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 
@@ -872,12 +875,12 @@
   right: -2px;
   width: 12px;
   height: 12px;
-  background: #ec4899;
+  background: var(--accent-pink, #ec4899);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 2px solid #1e1e2e;
+  border: 2px solid var(--bg-container, #1e1e2e);
   z-index: 10;
   cursor: pointer;
   transition: all 0.2s ease;
@@ -894,12 +897,12 @@
 
 .chat-panel-favorite-remove svg {
   font-size: 7px;
-  color: #fff;
+  color: var(--accent-contrast, #ffffff);
 }
 
 .chat-panel-favorite-name {
   font-size: 8px;
-  color: #9ca3af;
+  color: var(--text-secondary, #9ca3af);
   text-align: center;
   line-height: 1.1;
   max-width: 40px;
@@ -909,5 +912,5 @@
 }
 
 .chat-panel-favorite-item:hover .chat-panel-favorite-name {
-  color: #e2e8f0;
+  color: var(--text-primary, #e2e8f0);
 }

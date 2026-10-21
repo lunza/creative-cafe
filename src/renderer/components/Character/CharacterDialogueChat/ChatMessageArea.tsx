@@ -10,7 +10,7 @@
  *
  * 表情系统订阅（resolveExpressionImage / imageCache / loadExpressions）随气泡渲染一并迁入本组件。
  */
-import React, { useRef, useEffect, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback, useMemo } from 'react';
 import { Tooltip, Button } from 'antd';
 import { SettingOutlined, CloseOutlined } from '@ant-design/icons';
 import ChatHeader from './ChatHeader';
@@ -21,6 +21,13 @@ import { ChatMessageList } from '../../Common/ChatMessageList/ChatMessageList';
 import { useChatUIStore } from './stores/useChatUIStore';
 import { useFavoritesStore } from '../../../stores/favoritesStore';
 import { useExpressionStore } from '../../../stores/expressionStore';
+// [2026-10-20] 阅读排印设置：字号/行距/字距/行宽/段距/主题/降噪/沉浸由用户控制，
+// 以内联 CSS 变量下发到 .chat-area 与 .chat-messages（见 stores/readingSettingsStore.ts）
+import {
+  useReadingSettingsStore,
+  buildReadingAreaVars,
+  buildReadingTextVars,
+} from '../../../stores/readingSettingsStore';
 import { deriveThinkTagMode } from './CharacterDialogueChat.types';
 import { EXPORT_MENU_ITEMS } from './useChatExport';
 import type { ChatHook } from './CharacterDialogueChat.hooks';
@@ -60,6 +67,11 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
   const setVersionHistoryVisible = useChatUIStore(s => s.setVersionHistoryVisible);
   const configPanelCollapsed = useChatUIStore(s => s.configPanelCollapsed);
   const setConfigPanelCollapsed = useChatUIStore(s => s.setConfigPanelCollapsed);
+
+  // [2026-10-20] 阅读排印设置（持久化于 localStorage: creative-cafe:reading-settings）
+  const readingSettings = useReadingSettingsStore(s => s);
+  const readingAreaVars = useMemo(() => buildReadingAreaVars(readingSettings), [readingSettings]);
+  const readingTextVars = useMemo(() => buildReadingTextVars(readingSettings), [readingSettings]);
 
   const toggleFavorite = useFavoritesStore(s => s.toggleFavorite);
   const isFavorite = useFavoritesStore(s => s.isFavorite);
@@ -189,6 +201,8 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
     <div
       className="chat-area"
       data-layout={isFullscreen ? activeLayoutMode : 'wide'}
+      data-reading-immersive={readingSettings.immersive ? 'true' : 'false'}
+      data-reading-noise={readingSettings.reduceNoise ? 'off' : 'on'}
       style={{
         flex: 1,
         display: 'flex',
@@ -197,6 +211,7 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
         maxWidth: chatAreaMaxWidth,
         position: 'relative',
         overflow: 'hidden',
+        ...readingAreaVars,
       }}
     >
       {/* 【Phase 2 / M4】配置面板开关（中屏折叠/窄屏抽屉，仅全屏模式显示） */}
@@ -244,6 +259,7 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
           overflowX: 'hidden',
           padding: isFullscreen ? '32px 40px' : '20px',
           position: 'relative',
+          ...readingTextVars,
         }}
         onScroll={handleScroll}
       >

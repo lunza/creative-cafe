@@ -2,13 +2,19 @@
  * 表格快照恢复（memory:restoreTableFromSnapshot）核心逻辑单元测试
  *
  * 验证目标（Task 5.2）：
- * 1. 从快照文件读取数据并写入当前表格文件
+ * 1. 从快照文件读取数据并写回当前表格
  * 2. 快照文件不存在时返回错误
  * 3. 数据格式正确性
  *
+ * Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 ——
+ * 表格快照恢复写回已改道 SQLite（memoryTableStore.save 整表事务替换），
+ * 本测试同步更新：快照读取仍走 fs（版本链快照文件保持 JSON），写回断言改为
+ * memoryTableStore.save 的调用参数。
+ *
  * 测试策略：
  * - 将 handler 核心逻辑提取为独立函数 restoreTableFromSnapshot 进行测试
- * - vi.mock fs（sync）使文件操作走 mock
+ * - vi.mock fs（sync）使快照文件读取走 mock
+ * - vi.mock MemoryTableStore 使写回走内存 mock
  * - vi.mock appPath 返回固定路径，避免 Electron 依赖
  * - 每次测试前重置 mock 状态
  *
@@ -19,7 +25,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ============ Mock fs（sync）============
+// ============ Mock fs（sync，仅快照读取使用）============
 const mockFs = vi.hoisted(() => {
   const store = new Map<string, string>();
 
@@ -47,6 +53,17 @@ vi.mock('fs', () => ({
   default: { ...mockFs },
 }));
 
+// ============ Mock MemoryTableStore（Task 7 表格 SQLite 化写回）============
+const mockStore = vi.hoisted(() => ({
+  save: vi.fn(),
+}));
+
+vi.mock('../../services/memory/MemoryTableStore', () => ({
+  memoryTableStore: {
+    save: mockStore.save,
+  },
+}));
+
 // ============ Mock appPath ============
 vi.mock('../../utils/appPath', () => ({
   getUserDataPath: vi.fn(() => '/fake/userdata'),
@@ -56,6 +73,7 @@ vi.mock('../../utils/appPath', () => ({
 import path from 'path';
 import { getUserDataPath } from '../../utils/appPath';
 import fs from 'fs';
+import { memoryTableStore } from '../../services/memory/MemoryTableStore';
 
 // ============ 被测试函数（与 memory:restoreTableFromSnapshot handler 逻辑一致）============
 function restoreTableFromSnapshot(
@@ -81,17 +99,8 @@ function restoreTableFromSnapshot(
     const headers: Record<string, string[]> = snapshotData.headers || {};
     const data: Record<string, any[]> = snapshotData.data || {};
 
-    // 构建当前表格文件路径
-    const currentTablePath = path.join(userDataPath, 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-
-    // 确保目录存在
-    const chatlogDir = path.dirname(currentTablePath);
-    if (!fs.existsSync(chatlogDir)) {
-      fs.mkdirSync(chatlogDir, { recursive: true });
-    }
-
-    // 写入当前表格文件
-    fs.writeFileSync(currentTablePath, JSON.stringify({ sheets, headers, data, sheetDescriptions: {} }, null, 2), 'utf8');
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 快照恢复写回改道 SQLite（整表事务替换）
+    memoryTableStore.save(chatId, { sheets, headers, data, sheetDescriptions: {} });
 
     return { success: true, sheets, headers, data };
   } catch (error) {
@@ -110,7 +119,7 @@ describe('restoreTableFromSnapshot', () => {
 
   // ========== 1. 成功恢复 ==========
   describe('Successful restore', () => {
-    it('should restore table data from snapshot file and write to current table file', () => {
+    it('should restore table data from snapshot file and write back to SQLite store', () => {
       const chatId = 'chat-123';
       const versionLinkId = 'v20260817_120000_abc123';
       const safeChatId = 'chat-123';
@@ -148,17 +157,15 @@ describe('restoreTableFromSnapshot', () => {
         Sheet2: [{ item: 'Sword', quantity: 1 }],
       });
 
-      // 验证当前表格文件已写入
-      const currentTablePath = path.join(USER_DATA_PATH, 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-      expect(mockFs.__hasFile(currentTablePath)).toBe(true);
-
-      const writtenContent = mockFs.__getFile(currentTablePath);
-      const writtenData = JSON.parse(writtenContent!);
-      expect(writtenData.sheets).toEqual(['Sheet1', 'Sheet2']);
-      expect(writtenData.data.Sheet1).toHaveLength(2);
-      expect(writtenData.data.Sheet1[0].name).toBe('Alice');
-      // 应包含 sheetDescriptions 空对象（与现有表格文件格式一致）
-      expect(writtenData.sheetDescriptions).toEqual({});
+      // 验证快照数据已写回 SQLite store（Task 7 表格 SQLite 化）
+      expect(mockStore.save).toHaveBeenCalledTimes(1);
+      const [savedChatId, savedTable] = mockStore.save.mock.calls[0];
+      expect(savedChatId).toBe(chatId);
+      expect(savedTable.sheets).toEqual(['Sheet1', 'Sheet2']);
+      expect(savedTable.data.Sheet1).toHaveLength(2);
+      expect(savedTable.data.Sheet1[0].name).toBe('Alice');
+      // 应包含 sheetDescriptions 空对象（与 handler 写回结构一致）
+      expect(savedTable.sheetDescriptions).toEqual({});
     });
 
     it('should handle single-sheet snapshot with empty data', () => {
@@ -185,16 +192,15 @@ describe('restoreTableFromSnapshot', () => {
       expect(result.headers).toEqual({ Default: [] });
       expect(result.data).toEqual({ Default: [] });
 
-      // 验证写入的文件
-      const currentTablePath = path.join(USER_DATA_PATH, 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-      const writtenContent = mockFs.__getFile(currentTablePath);
-      const writtenData = JSON.parse(writtenContent!);
-      expect(writtenData.sheets).toEqual(['Default']);
-      expect(writtenData.data.Default).toEqual([]);
+      // 验证写回 store 的数据
+      expect(mockStore.save).toHaveBeenCalledTimes(1);
+      const [, savedTable] = mockStore.save.mock.calls[0];
+      expect(savedTable.sheets).toEqual(['Default']);
+      expect(savedTable.data.Default).toEqual([]);
     });
 
-    it('should handle special characters in chatId by sanitizing them', () => {
-      // chatId 包含特殊字符，应被替换为 _
+    it('should handle special characters in chatId by sanitizing them for snapshot lookup', () => {
+      // chatId 包含特殊字符，快照路径中的 safeChatId 应被替换为 _
       const chatId = 'chat<>:"/\\|?*';
       const versionLinkId = 'v20260817_120002_special';
       const safeChatId = 'chat_________'; // 特殊字符被替换为 _
@@ -216,6 +222,11 @@ describe('restoreTableFromSnapshot', () => {
       expect(result.success).toBe(true);
       expect(result.sheets).toEqual(['Sheet1']);
       expect(result.data).toEqual({ Sheet1: [{ key: 'value' }] });
+
+      // 写回 store 使用原始 chatId（safeChatId 变形由 store 内部处理）
+      expect(mockStore.save).toHaveBeenCalledTimes(1);
+      const [savedChatId] = mockStore.save.mock.calls[0];
+      expect(savedChatId).toBe(chatId);
     });
   });
 
@@ -228,9 +239,9 @@ describe('restoreTableFromSnapshot', () => {
       expect(result.error).toBe('表格快照不存在');
     });
 
-    it('should not create any current table file when snapshot is missing', () => {
-      const currentTablePath = path.join(USER_DATA_PATH, 'data', 'memories', 'chatlog', 'chat-404.json');
-      expect(mockFs.__hasFile(currentTablePath)).toBe(false);
+    it('should not write to the store when snapshot is missing', () => {
+      restoreTableFromSnapshot('chat-404', 'non_existent_version');
+      expect(mockStore.save).not.toHaveBeenCalled();
     });
   });
 
@@ -251,9 +262,15 @@ describe('restoreTableFromSnapshot', () => {
       expect(result.sheets).toEqual([]);
       expect(result.headers).toEqual({});
       expect(result.data).toEqual({});
+
+      // 空结构也应写回 store（恢复为空表）
+      expect(mockStore.save).toHaveBeenCalledTimes(1);
+      const [, savedTable] = mockStore.save.mock.calls[0];
+      expect(savedTable.sheets).toEqual([]);
+      expect(savedTable.data).toEqual({});
     });
 
-    it('should write valid JSON that can be parsed back', () => {
+    it('should write back a complete table structure consistent with the handler result', () => {
       const chatId = 'chat-json-valid';
       const versionLinkId = 'v20260817_120004_valid';
       const safeChatId = 'chat-json-valid';
@@ -272,22 +289,18 @@ describe('restoreTableFromSnapshot', () => {
 
       const result = restoreTableFromSnapshot(chatId, versionLinkId);
 
-      // 验证写入的文件可被正确解析
-      const currentTablePath = path.join(USER_DATA_PATH, 'data', 'memories', 'chatlog', `${safeChatId}.json`);
-      const writtenContent = mockFs.__getFile(currentTablePath);
-      expect(writtenContent).toBeDefined();
+      // 验证写回 store 的结构完整（sheets/headers/data/sheetDescriptions）
+      expect(mockStore.save).toHaveBeenCalledTimes(1);
+      const [, savedTable] = mockStore.save.mock.calls[0];
+      expect(savedTable).toHaveProperty('sheets');
+      expect(savedTable).toHaveProperty('headers');
+      expect(savedTable).toHaveProperty('data');
+      expect(savedTable).toHaveProperty('sheetDescriptions');
 
-      // 验证 JSON 格式
-      const parsed = JSON.parse(writtenContent!);
-      expect(parsed).toHaveProperty('sheets');
-      expect(parsed).toHaveProperty('headers');
-      expect(parsed).toHaveProperty('data');
-      expect(parsed).toHaveProperty('sheetDescriptions');
-
-      // 验证数据结构与 handler 返回一致
-      expect(parsed.sheets).toEqual(result.sheets);
-      expect(parsed.headers).toEqual(result.headers);
-      expect(parsed.data).toEqual(result.data);
+      // 验证 store 数据与 handler 返回一致
+      expect(savedTable.sheets).toEqual(result.sheets);
+      expect(savedTable.headers).toEqual(result.headers);
+      expect(savedTable.data).toEqual(result.data);
     });
 
     it('should reject invalid JSON in snapshot file', () => {
@@ -304,6 +317,8 @@ describe('restoreTableFromSnapshot', () => {
       expect(result.success).toBe(false);
       // JSON.parse 会抛出异常，被 catch 捕获
       expect(result.error).toBeDefined();
+      // 解析失败不应写回 store
+      expect(mockStore.save).not.toHaveBeenCalled();
     });
   });
 });
@@ -317,5 +332,5 @@ describe('restoreTableFromSnapshot', () => {
 // 2. 启用记忆表格并关联模板
 // 3. 发送几条消息，确保表格数据被自动整理
 // 4. 点击某条用户消息的"卷回到输入框"按钮
-// 5. 验证：表格数据已回退到该消息对应版本的状态
+// 5. 验证：表格数据已回退到该消息对应版本的状态（经 memoryTableStore.save 写回 SQLite）
 // 6. 验证：对话消息列表正确截断

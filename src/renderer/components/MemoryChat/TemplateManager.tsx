@@ -33,7 +33,7 @@ import {
   SaveOutlined
 } from '@ant-design/icons';
 import { TABLE_STRUCTURE_CONFIG, DEFAULT_MEMORY_TEMPLATE } from './stMemoryTemplate';
-import './MemoryChatManager.css';
+import '../../styles/shared/MemoryChatManager.css';
 
 // 表格类型默认字段配置
 const TABLE_DEFAULT_FIELDS: Record<string, string[]> = {

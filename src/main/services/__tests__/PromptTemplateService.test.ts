@@ -27,15 +27,15 @@ describe('PromptTemplateService', () => {
 
   beforeEach(async () => {
     vi.resetModules();
-    const { getPromptTemplateService } = await import('../PromptTemplateService');
+    const { getPromptTemplateService } = await import('../promptTemplateService');
     service = getPromptTemplateService();
   });
 
   // ========== 1. 默认模板测试 ==========
   describe('Default templates', () => {
-    it('getAllTemplates() should return 22 templates (3 character-card + 15 world-book + 4 creative-chat)', () => {
+    it('getAllTemplates() should return 23 templates (3 character-card + 16 world-book + 4 creative-chat)', () => {
       const templates = service.getAllTemplates();
-      expect(templates).toHaveLength(22);
+      expect(templates).toHaveLength(23);
     });
 
     it('each default template should have correct moduleId, name, framework', () => {
@@ -154,7 +154,7 @@ describe('PromptTemplateService', () => {
     it('world-book templates should all exist with correct moduleId prefix', () => {
       const templates = service.getAllTemplates();
       const worldBookTemplates = templates.filter((t: any) => t.moduleId.startsWith('world-book.'));
-      expect(worldBookTemplates).toHaveLength(15);
+      expect(worldBookTemplates).toHaveLength(16);
 
       const expectedModuleIds = [
         'world-book.translate',
@@ -164,6 +164,7 @@ describe('PromptTemplateService', () => {
         'world-book.audit-content',
         'world-book.generate-keywords',
         'world-book.generate-tags',
+        'world-book.generate-entry-tags',
         'world-book.sort-entries',
         'world-book.generate-entries',
         'world-book.generate-from-template',
@@ -603,8 +604,10 @@ describe('PromptTemplateService', () => {
       expect(current.metadata.version).toBe(2);
       expect(current.name).toBe('修改版本');
 
-      // Rollback to version 1
-      const rolled = service.rollback('character-card.translate', 1, 'tester');
+      // Rollback to version 1（【R-05】回滚按 recordId 定位，不再用 version 数值）
+      const history = service.getHistory('character-card.translate');
+      const v1Record = history.find((h: any) => h.version === 1);
+      const rolled = service.rollback('character-card.translate', v1Record.recordId, 'tester');
 
       expect(rolled).not.toBeNull();
       // New version should be 3 (existing was 2, so 2+1=3)

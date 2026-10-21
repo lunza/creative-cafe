@@ -40,6 +40,7 @@ export type TagRagStatus =
  * - embedding：批量 embedding 调用中
  * - storing：批量写入 DB 中
  * - finalizing：写入 meta、最终化
+ * - paused：用户暂停（所有 worker 挂起，已写入数据保留）
  * - done：成功完成
  * - error：失败终止
  * - cancelled：用户取消
@@ -49,6 +50,7 @@ export type TagRagProgressPhase =
   | 'embedding'
   | 'storing'
   | 'finalizing'
+  | 'paused'
   | 'done'
   | 'error'
   | 'cancelled';
@@ -123,6 +125,8 @@ export interface TagRagState {
   lastError?: string;
   /** 持久化元数据（未向量化时为 null） */
   meta: TagRagMeta | null;
+  /** 是否处于暂停态（status='vectorizing' 且所有 worker 挂起时存在） */
+  paused?: boolean;
 }
 
 /**
@@ -209,6 +213,16 @@ export interface TagRagClearResult {
  */
 export interface TagRagCancelResult {
   /** 是否成功（无进行中的任务时返回 false） */
+  success: boolean;
+  /** 消息说明 */
+  message?: string;
+}
+
+/**
+ * 暂停/继续向量化结果（tagRag:pauseVectorization / tagRag:resumeVectorization 返回）。
+ */
+export interface TagRagPauseResumeResult {
+  /** 是否成功（无进行中的任务 / 状态不符时返回 false） */
   success: boolean;
   /** 消息说明 */
   message?: string;

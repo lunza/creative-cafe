@@ -370,7 +370,7 @@ describe('角色一致性端到端集成测试 (Task 11.3)', () => {
 
       // buildCharacterContext 应包含"角色卡为绝对权威"约束
       const characterContext = buildCharacterContext(characterInfo, 'User');
-      expect(characterContext).toContain('【重要】角色卡设定为绝对权威');
+      expect(characterContext).toContain('<authority>');
       expect(characterContext).toContain('老张');
 
       // buildRoleAnchorMessage 应包含深度锚定

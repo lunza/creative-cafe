@@ -18,6 +18,7 @@
  */
 import React from 'react';
 import ChatModal from './ChatModal';
+import FirstRoundPersonaModal from './FirstRoundPersonaModal';
 import { useCharacterDialogueChat } from './CharacterDialogueChat.hooks';
 import { useImageGeneration } from './useImageGeneration';
 import { useChatExport } from './useChatExport';
@@ -71,20 +72,30 @@ const CharacterDialogueChat: React.FC<CharacterDialogueChatProps> = ({
   if (!open && !isFullscreen) return null;
 
   return (
-    <ChatModal
-      characterInfo={characterInfo}
-      open={open}
-      onClose={onClose}
-      avatarPath={avatarPath}
-      characters={characters}
-      onCharacterSelect={onCharacterSelect}
-      chat={chat}
-      imageGen={imageGen}
-      inputActions={inputActions}
-      exportActions={exportActions}
-      configActions={configActions}
-      commandPaletteItems={commandPaletteItems}
-    />
+    <>
+      <ChatModal
+        characterInfo={characterInfo}
+        open={open}
+        onClose={onClose}
+        avatarPath={avatarPath}
+        characters={characters}
+        onCharacterSelect={onCharacterSelect}
+        chat={chat}
+        imageGen={imageGen}
+        inputActions={inputActions}
+        exportActions={exportActions}
+        configActions={configActions}
+        commandPaletteItems={commandPaletteItems}
+      />
+      {/* 首轮强制人设选择弹窗（Spec: optimize-dialogue-state-system-and-coordination / Task 10） */}
+      <FirstRoundPersonaModal
+        open={chat.firstRoundPersonaOpen}
+        characterName={characterInfo.characterCardName}
+        busy={chat.firstRoundInitBusy}
+        error={chat.firstRoundInitError}
+        onSelectPersona={chat.handleFirstRoundPersonaSelected}
+      />
+    </>
   );
 };
 

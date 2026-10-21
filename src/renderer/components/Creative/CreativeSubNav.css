@@ -1,6 +1,6 @@
 .creative-sub-nav {
   background: transparent;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--border-light, #f0f0f0);
   padding: 0 16px;
 }
 
@@ -9,22 +9,22 @@
 }
 
 .creative-sub-nav .creative-sub-tabs .ant-tabs-tab-active .anticon {
-  color: #1890ff;
+  color: var(--color-primary, #1890ff);
 }
 
 .creative-sub-nav .creative-sub-tabs .ant-tabs-tab-active span {
   font-weight: 600;
-  color: #1890ff;
+  color: var(--color-primary, #1890ff);
 }
 
 /* 暗色主题适配 */
 .dark .creative-sub-nav {
-  border-bottom-color: #303030;
+  border-bottom-color: var(--border-light, #303030);
 }
 
 .dark .creative-sub-nav .creative-sub-tabs .ant-tabs-tab-active .anticon,
 .dark .creative-sub-nav .creative-sub-tabs .ant-tabs-tab-active span {
-  color: #40a9ff;
+  color: var(--color-primary-hover, #40a9ff);
 }
 
 /* 响应式调整 */

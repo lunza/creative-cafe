@@ -158,6 +158,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     if (!promptResult.success || !promptResult.data) {
       throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
     }
+    // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+    if (promptResult.data.missingTemplate) {
+      throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+    }
     let systemPrompt = promptResult.data.systemPrompt;
 
     // 如果提供了世界书描述，添加到提示词中
@@ -288,6 +292,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       let systemPrompt = promptResult.data.systemPrompt;
       const userPrompt = promptResult.data.userPrompt;
 
@@ -375,6 +383,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       });
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
       }
       let systemPrompt = promptResult.data.systemPrompt;
       const userPrompt = promptResult.data.userPrompt;
@@ -487,6 +499,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     });
     if (!promptResult.success || !promptResult.data) {
       throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+    }
+    // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+    if (promptResult.data.missingTemplate) {
+      throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
     }
     // Spec: polish-deai-humanizer — 按开关状态注入去AI味规则块（运行时注入，
     // 不烘焙进模板：开关关闭时可完全撤下，且规避存量 DB 模板不更新的坑）
@@ -627,6 +643,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     });
     if (!promptResult.success || !promptResult.data) {
       throw new Error('获取审核提示词模板失败: ' + (promptResult.error || '未知错误'));
+    }
+    // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+    if (promptResult.data.missingTemplate) {
+      throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
     }
     // 去AI味规则注入（Spec: polish-deai-humanizer v3）——审核产出的修订/优化文本
     // 同样是 AI 生成文本，与润色同款规则约束（默认开启）
@@ -785,6 +805,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     });
     if (!promptResult.success || !promptResult.data) {
       throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+    }
+    // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+    if (promptResult.data.missingTemplate) {
+      throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
     }
     let systemPrompt = promptResult.data.systemPrompt;
     const userPrompt = promptResult.data.userPrompt;
@@ -1967,6 +1991,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       let systemPrompt = promptResult.data.systemPrompt;
       const userPrompt = promptResult.data.userPrompt;
 
@@ -2208,6 +2236,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       let systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);
       const userPrompt = promptResult.data.userPrompt;
@@ -2416,6 +2448,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       let systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);
       const userPrompt = promptResult.data.userPrompt;
@@ -2549,6 +2585,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       const systemPrompt = promptResult.data.systemPrompt;
 
       // 拼接全局system_prompt
@@ -2671,6 +2711,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       });
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
       }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       const systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);
@@ -2807,6 +2851,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       });
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
       }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       const systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);
@@ -3032,6 +3080,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
       }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       const systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);
       const userPrompt = promptResult.data.userPrompt;
@@ -3237,6 +3289,10 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       });
       if (!promptResult.success || !promptResult.data) {
         throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      // 【P1 修复 FU-04】模板缺失（空提示词）时中止，避免用空提示词发起 AI 请求
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
       }
       // 去AI味规则注入（Spec: polish-deai-humanizer 扩展 — 生成场景默认开启）
       let systemPrompt = withHumanizerGenerationRules(promptResult.data.systemPrompt);

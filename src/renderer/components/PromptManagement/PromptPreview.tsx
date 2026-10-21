@@ -11,6 +11,7 @@ import {
   Empty,
   Row,
   Col,
+  Alert,
   message,
 } from 'antd';
 import { EyeOutlined, PlayCircleOutlined } from '@ant-design/icons';
@@ -27,13 +28,22 @@ interface PromptPreviewProps {
 // prompt IPC 接口类型（与 window.electronAPI.prompt 一致）
 interface PromptBuildResult {
   success: boolean;
-  data?: { systemPrompt: string; userPrompt: string };
+  data?: {
+    systemPrompt: string;
+    userPrompt: string;
+    // 【P1 修复 R-02/O-5】构建时被替换为空串的变量名
+    missingVariables?: string[];
+    // 【P1 修复 FU-04/O-5】模板未找到（空提示词）
+    missingTemplate?: boolean;
+  };
   error?: string;
 }
 interface PromptAPI {
+  // 【P1 修复 UX-01/O-2】第三个可选参数：传入未保存的模板以反映当前编辑
   build: (
     moduleId: string,
-    variables: Record<string, string>
+    variables: Record<string, string>,
+    template?: PromptTemplate
   ) => Promise<PromptBuildResult>;
 }
 
@@ -74,6 +84,7 @@ const PromptPreview: React.FC<PromptPreviewProps> = ({ template }) => {
   const [builtResult, setBuiltResult] = useState<{
     systemPrompt: string;
     userPrompt: string;
+    missingVariables?: string[];
   } | null>(null);
   const prevIdRef = useRef<string>(template.id);
 
@@ -109,13 +120,21 @@ const PromptPreview: React.FC<PromptPreviewProps> = ({ template }) => {
   const handleBuild = async () => {
     setBuilding(true);
     try {
+      // 【P1 修复 UX-01/O-2】传入 effectiveTemplate（含未保存编辑），让最终预览与
+      // 单步预览一致地反映当前编辑，而非已保存的旧版本。
       const result = await getPromptAPI().build(
         template.moduleId,
-        exampleVariables
+        exampleVariables,
+        template
       );
       if (result.success && result.data) {
-        setBuiltResult(result.data);
-        message.success('最终预览生成成功');
+        // 【P1 修复 FU-04/O-5】模板彻底缺失时给出明确提示，而非展示空内容
+        if (result.data.missingTemplate) {
+          message.warning('未找到该模块的模板，无法生成预览');
+        } else {
+          setBuiltResult(result.data);
+          message.success('最终预览生成成功');
+        }
       } else {
         message.error(result.error || '生成最终预览失败');
       }
@@ -278,6 +297,25 @@ const PromptPreview: React.FC<PromptPreviewProps> = ({ template }) => {
           </div>
         ) : builtResult ? (
           <div>
+            {/* 【P1 修复 R-02/O-5】缺失变量显式提示，避免用户以为预览完整 */}
+            {builtResult.missingVariables &&
+              builtResult.missingVariables.length > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message="以下变量缺失（无示例值且无默认值），已被替换为空串"
+                  description={
+                    <span>
+                      {builtResult.missingVariables.map((v) => (
+                        <Tag key={v} color="warning" style={{ marginBottom: 4 }}>
+                          {`{{${v}}}`}
+                        </Tag>
+                      ))}
+                    </span>
+                  }
+                />
+              )}
             <div style={{ marginBottom: 16 }}>
               <div style={{ marginBottom: 6 }}>
                 <Tag color="purple">System Prompt</Tag>

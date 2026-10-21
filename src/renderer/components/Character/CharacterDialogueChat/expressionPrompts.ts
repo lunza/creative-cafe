@@ -122,7 +122,12 @@ export function parseExpressionFromContent(content: string): { emotion: string |
       const emotion = m[1].toLowerCase();
       let cleanedContent = content.replace(m[0], '').trim();
       // ⚠️ 清理残留的孤立尖括号/下划线标记（如 <<>> 等残缺开始标记碎片）
-      cleanedContent = cleanedContent.replace(/[<>_]{2,}\s*$/, '').trim();
+      // ⚠️ 跨标签污染守卫：仅当没有其它 <<<TAG>>> 结构残留时才剥离尾部括号碎片，
+      // 否则会把兄弟标签（如数值状态 <<<STATE_UPDATE>>> 之于表情标签）的闭合括号 >>> 误当孤立碎片吃掉，
+      // 使兄弟标签畸形、解析后残留 "UPDATE" 等碎片。孤立碎片（如 <<>>）无 <<<TAG> 前缀，仍会被清理。
+      if (!/<<<[A-Z_][A-Z_]*>/.test(cleanedContent)) {
+        cleanedContent = cleanedContent.replace(/[<>_]{2,}\s*$/, '').trim();
+      }
       return { emotion, cleanedContent, matchedPattern: pattern.name };
     }
   }

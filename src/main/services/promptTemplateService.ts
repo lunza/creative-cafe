@@ -5,6 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomUUID } from 'crypto';
 import { getUserDataPath } from '../utils/appPath';
 import { getStorageService } from './storageService';
 import { aiService } from './AIService';
@@ -20,37 +21,96 @@ import {
   PromptFramework,
   PromptMetadata,
   PromptPolishRequest,
-  PromptPolishResult
+  PromptPolishResult,
+  PromptExportBundle,
+  ImportStrategy,
+  PromptImportResult
 } from '../../shared/types/promptTemplate.types';
 
 class PromptTemplateService {
   private static readonly SCHEMA_VERSION = 5; // v5: 新增世界书模块13个提示词模板
+  // 【P2 修复 R-04/O-9】单模块历史上限：防止 history.json 随操作线性膨胀
+  private static readonly MAX_HISTORY_PER_MODULE = 50;
   private templatesPath: string;
   private historyPath: string;
   private templates: Map<string, PromptTemplate> = new Map();
   private history: Map<string, PromptHistoryRecord[]> = new Map();
   private initialized: boolean = false;
+  // 【FP-06 用量统计】各模板被 buildPrompt 调用的次数与最后使用时间
+  private usageStats: Map<string, { count: number; lastUsed: number }> = new Map();
+  private usagePath: string;
 
   constructor() {
     const baseDataPath = path.join(getUserDataPath(), 'data');
     this.templatesPath = path.join(baseDataPath, 'prompt-templates.json');
     this.historyPath = path.join(baseDataPath, 'prompt-templates-history.json');
+    this.usagePath = path.join(baseDataPath, 'prompt-templates-usage.json');
     this.initialize();
   }
 
   /**
-   * 初始化：从文件加载模板和历史记录，失败时使用默认模板
+   * 初始化：从文件加载模板、历史记录与用量统计，失败时使用默认模板
    */
   private initialize(): void {
     try {
       this.loadTemplates();
       this.loadHistory();
+      this.loadUsageStats();
       this.initialized = true;
     } catch (error) {
       console.error('[PromptTemplateService] 初始化失败，使用默认模板:', error);
       this.loadDefaults();
       this.initialized = true;
     }
+  }
+
+  /**
+   * 【FP-06】加载用量统计（文件缺失/损坏时从空统计开始，不影响启动）
+   */
+  private loadUsageStats(): void {
+    try {
+      if (fs.existsSync(this.usagePath)) {
+        const raw = fs.readFileSync(this.usagePath, 'utf-8');
+        const obj: Record<string, { count: number; lastUsed: number }> = JSON.parse(raw);
+        for (const [moduleId, stat] of Object.entries(obj)) {
+          if (stat && typeof stat.count === 'number') {
+            this.usageStats.set(moduleId, { count: stat.count, lastUsed: stat.lastUsed || 0 });
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[PromptTemplateService] 加载用量统计失败，从空统计开始:', error);
+    }
+  }
+
+  /**
+   * 【FP-06】记录一次 buildPrompt 调用（计数 + 最后使用时间），持久化。
+   * 用量文件极小（≤23 条），每次写入开销可忽略。
+   */
+  recordUsage(moduleId: string): void {
+    const now = Date.now();
+    const existing = this.usageStats.get(moduleId);
+    this.usageStats.set(moduleId, { count: (existing?.count || 0) + 1, lastUsed: now });
+    try {
+      const obj: Record<string, { count: number; lastUsed: number }> = {};
+      this.usageStats.forEach((value, key) => {
+        obj[key] = value;
+      });
+      this.atomicWrite(this.usagePath, JSON.stringify(obj, null, 2));
+    } catch (error) {
+      console.warn('[PromptTemplateService] 持久化用量统计失败:', error);
+    }
+  }
+
+  /**
+   * 【FP-06】获取全部用量统计（供侧边栏展示使用频次）
+   */
+  getUsageStats(): Record<string, { count: number; lastUsed: number }> {
+    const obj: Record<string, { count: number; lastUsed: number }> = {};
+    this.usageStats.forEach((value, key) => {
+      obj[key] = value;
+    });
+    return obj;
   }
 
   /**
@@ -69,8 +129,11 @@ class PromptTemplateService {
   /**
    * 从文件加载模板
    *
-   * 持久化策略：
-   * 1. SCHEMA_VERSION 不匹配 → 破坏性重置（结构变更，如 parts 类型定义变化）
+   * 持久化策略（【P0 修复 R-01】SCHEMA 升级非破坏化）：
+   * 1. SCHEMA_VERSION 不匹配 → 先备份旧文件为 .bak-<时间戳>，再做非破坏性迁移：
+   *    保留结构兼容的旧模板（含用户自定义），结构不兼容的取默认种子，再增量补齐
+   *    新模板，最后升版本号写回。杜绝旧逻辑"版本不匹配即 loadDefaults 全量覆盖"
+   *    导致用户自定义数据被静默抹掉的事故。
    * 2. SCHEMA_VERSION 匹配 → 从文件加载用户模板，然后增量合并新增的默认模板
    *    （保留用户对已有模板的修改，自动补充新模板）
    */
@@ -80,17 +143,17 @@ class PromptTemplateService {
         const raw = fs.readFileSync(this.templatesPath, 'utf-8');
         const data = JSON.parse(raw);
 
-        // 检查 schema 版本，不匹配则用默认模板重新初始化（破坏性重置）
+        // 【P0 修复 R-01】SCHEMA 版本不匹配 → 备份旧文件 + 非破坏性迁移（不再静默全量重置）
+        let schemaChanged = false;
         if (data._schemaVersion !== PromptTemplateService.SCHEMA_VERSION) {
-          console.log('[PromptTemplateService] Schema 版本不匹配，使用默认模板重新初始化');
-          this.loadDefaults();
-          this.persistTemplates();
-          return;
+          schemaChanged = true;
+          this.backupTemplatesFile(raw, data._schemaVersion);
         }
 
-        // 移除元数据字段后加载模板
+        // 移除元数据字段后加载模板：按结构兼容性过滤，兼容的保留用户自定义，
+        // 不兼容的取默认种子（见 migrateStructures），替代旧逻辑的全量 loadDefaults。
         delete data._schemaVersion;
-        this.templates = new Map(Object.entries(data));
+        this.templates = this.migrateStructures(data);
 
         // 增量合并：补充默认模板中有但用户文件中缺失的新模板
         this.mergeNewDefaultTemplates();
@@ -105,6 +168,12 @@ class PromptTemplateService {
         // Flash 模型（glm5.3-flash/qwen3.8-flash 等）会忽略"仅处理目标字段"要求，
         // 输出完整角色卡内容；存量副本需迁移到含作用域约束的新种子
         this.migrateCharacterCardFieldScope();
+
+        // SCHEMA 升级后写回新版本号（迁移/合并可能已持久化，这里确保版本号落地）
+        if (schemaChanged) {
+          this.persistTemplates();
+          console.log('[PromptTemplateService] SCHEMA 版本升级迁移完成，已写入新版本号并保留兼容的旧模板');
+        }
       } else {
         // 文件不存在，使用默认模板
         this.loadDefaults();
@@ -114,6 +183,64 @@ class PromptTemplateService {
       console.error('[PromptTemplateService] 加载模板文件失败，使用默认模板:', error);
       this.loadDefaults();
     }
+  }
+
+  /**
+   * 【P0 修复 R-01】SCHEMA 升级前备份旧模板文件。
+   * 备份为 prompt-templates.json.bak-<时间戳>，保证即使迁移取默认也不丢用户数据。失败不影响启动。
+   */
+  private backupTemplatesFile(raw: string, storedSchema: unknown): void {
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = `${this.templatesPath}.bak-${stamp}`;
+      fs.writeFileSync(backupPath, raw, 'utf-8');
+      console.log(`[PromptTemplateService] SCHEMA 版本不匹配（旧=${String(storedSchema)}，新=${PromptTemplateService.SCHEMA_VERSION}），旧模板已备份到 ${backupPath}，执行非破坏性迁移`);
+    } catch (error) {
+      console.error('[PromptTemplateService] 备份旧模板文件失败（仍将继续迁移）:', error);
+    }
+  }
+
+  /**
+   * 【P0 修复 R-01】按结构兼容性迁移旧模板，替代旧逻辑的全量 loadDefaults。
+   * - 结构兼容 → 保留用户自定义（含自定义 metadata）
+   * - 结构不兼容但有对应默认种子 → 用默认种子替换（旧值已在 .bak 备份里）
+   * - 结构不兼容且无默认种子（用户自定义模板）→ 丢弃（旧值已在 .bak 备份里）
+   */
+  private migrateStructures(data: Record<string, any>): Map<string, PromptTemplate> {
+    const result = new Map<string, PromptTemplate>();
+    const defaults = this.getDefaultTemplates();
+    for (const [moduleId, value] of Object.entries(data)) {
+      const t = value as PromptTemplate;
+      if (this.isStructurallyCompatible(t)) {
+        result.set(moduleId, t);
+        continue;
+      }
+      const fresh = defaults.get(moduleId as PromptModuleId);
+      if (fresh) {
+        console.warn(`[PromptTemplateService] ${moduleId} 结构不兼容 SCHEMA ${PromptTemplateService.SCHEMA_VERSION}，已用默认种子替换（旧值见备份文件）`);
+        result.set(moduleId, fresh);
+      } else {
+        console.warn(`[PromptTemplateService] ${moduleId} 结构不兼容且无对应默认种子，已丢弃（旧值见备份文件）`);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 判定模板结构是否兼容当前 SCHEMA。
+   * parts 为非空数组且每个 part 含 string id / string content / 合法 role；
+   * variables 为数组；metadata.version 为数字。任一不满足即视为结构不兼容。
+   */
+  private isStructurallyCompatible(t: PromptTemplate | null | undefined): boolean {
+    if (!t || typeof t !== 'object') return false;
+    if (!Array.isArray(t.parts) || t.parts.length === 0) return false;
+    for (const part of t.parts) {
+      if (!part || typeof part.id !== 'string' || typeof part.content !== 'string') return false;
+      if (part.role !== 'system' && part.role !== 'user') return false;
+    }
+    if (!Array.isArray(t.variables)) return false;
+    if (!t.metadata || typeof t.metadata.version !== 'number') return false;
+    return true;
   }
 
   /**
@@ -330,6 +457,22 @@ class PromptTemplateService {
         const raw = fs.readFileSync(this.historyPath, 'utf-8');
         const data = JSON.parse(raw);
         this.history = new Map(Object.entries(data));
+
+        // 【P1 修复 R-05/O-3】存量历史记录无 recordId，按现有顺序补齐自增主键，
+        // 使旧数据也能被 rollback 精确定位。补齐后持久化一次，后续写入即带 id。
+        let migrated = false;
+        this.history.forEach((records) => {
+          records.forEach((record) => {
+            if (!record.recordId) {
+              record.recordId = randomUUID();
+              migrated = true;
+            }
+          });
+        });
+        if (migrated) {
+          this.persistHistory();
+          console.log('[PromptTemplateService] 已为存量历史记录补齐 recordId');
+        }
       }
     } catch (error) {
       console.error('[PromptTemplateService] 加载历史记录失败:', error);
@@ -367,7 +510,16 @@ class PromptTemplateService {
     try {
       const obj: Record<string, PromptHistoryRecord[]> = {};
       this.history.forEach((value, key) => {
-        obj[key] = value;
+        // 【P2 修复 R-04/O-9】单模块历史上限 50 条：FIFO 淘汰最旧记录（数组末尾为最新），
+        // 防止 history.json 随每次保存/重置/回滚线性膨胀
+        const capped =
+          value.length > PromptTemplateService.MAX_HISTORY_PER_MODULE
+            ? value.slice(-PromptTemplateService.MAX_HISTORY_PER_MODULE)
+            : value;
+        if (capped !== value) {
+          this.history.set(key, capped);
+        }
+        obj[key] = capped;
       });
       this.atomicWrite(this.historyPath, JSON.stringify(obj, null, 2));
     } catch (error) {
@@ -392,7 +544,12 @@ class PromptTemplateService {
     if (!template) {
       // 回退到默认模板
       const defaults = this.getDefaultTemplates();
-      return defaults.get(moduleId) || null;
+      const fallback = defaults.get(moduleId) || null;
+      // 【P2 修复 R-03】回退默认时显式告警，避免模板文件损坏/误删后系统"看起来正常"实则全量退化
+      if (fallback) {
+        console.warn(`[PromptTemplateService] getTemplate ${moduleId} 用户模板缺失，已回退默认种子（请检查 prompt-templates.json 是否损坏或被误删）`);
+      }
+      return fallback;
     }
     return template;
   }
@@ -407,6 +564,7 @@ class PromptTemplateService {
     // 保存当前版本到历史记录
     if (existing) {
       const historyRecord: PromptHistoryRecord = {
+        recordId: randomUUID(),
         version: existing.metadata.version,
         timestamp: now,
         modifiedBy: modifiedBy,
@@ -455,6 +613,7 @@ class PromptTemplateService {
     // 保存当前版本到历史记录
     if (existing) {
       const historyRecord: PromptHistoryRecord = {
+        recordId: randomUUID(),
         version: existing.metadata.version,
         timestamp: now,
         modifiedBy: 'system',
@@ -486,6 +645,29 @@ class PromptTemplateService {
     return resetTemplate;
   }
 
+  /**
+   * 【高级功能·安全兜底】还原全部模板为系统默认值（工厂重置）。
+   * 用默认种子覆盖所有模板，并移除任何不在默认集合中的自定义模板。
+   * 不产生逐模块历史记录（批量还原）；调用方应在操作前提示用户先导出备份。
+   * @return 还原的模板数量
+   */
+  resetAllTemplates(): number {
+    const defaults = this.getDefaultTemplates();
+    const count = defaults.size;
+    defaults.forEach((tpl, moduleId) => {
+      this.templates.set(moduleId, tpl);
+    });
+    // 移除自定义模板（不在默认种子集合中的）
+    this.templates.forEach((_tpl, moduleId) => {
+      if (!defaults.has(moduleId)) {
+        this.templates.delete(moduleId);
+      }
+    });
+    this.persistTemplates();
+    console.log(`[PromptTemplateService] 已还原全部 ${count} 个模板为系统默认值`);
+    return count;
+  }
+
   // ========== 历史管理 ==========
 
   /**
@@ -498,9 +680,12 @@ class PromptTemplateService {
   /**
    * 回滚到指定版本
    */
-  rollback(moduleId: string, version: number, modifiedBy: string): PromptTemplate | null {
+  rollback(moduleId: string, recordId: string, modifiedBy: string): PromptTemplate | null {
     const moduleHistory = this.history.get(moduleId) || [];
-    const historyRecord = moduleHistory.find(h => h.version === version);
+    // 【P1 修复 R-05/O-3】按 recordId 精确定位历史记录，替代按 version 查找——
+    // 回滚前快照与原始记录同号（同 version）时，find(h => h.version === version)
+    // 会命中较早的原始记录而非刚生成的快照，造成不可预期的内容回跳。
+    const historyRecord = moduleHistory.find(h => h.recordId === recordId);
     if (!historyRecord) {
       return null;
     }
@@ -511,6 +696,7 @@ class PromptTemplateService {
     // 保存当前状态到历史记录（回滚前快照）
     if (existing) {
       const currentSnapshot: PromptHistoryRecord = {
+        recordId: randomUUID(),
         version: existing.metadata.version,
         timestamp: now,
         modifiedBy: modifiedBy,
@@ -529,7 +715,7 @@ class PromptTemplateService {
         updatedAt: now,
         createdBy: historyRecord.template.metadata.createdBy,
         modifiedBy: modifiedBy,
-        changeSummary: `从版本 ${version} 回滚`
+        changeSummary: `从版本 ${historyRecord.version} 回滚`
       }
     };
 
@@ -553,6 +739,108 @@ class PromptTemplateService {
     return true;
   }
 
+  // ========== FP-02 导出导入 ==========
+
+  /**
+   * 构建全量导出包：当前所有模板 + 历史记录 + schema 版本。
+   * 用于备份 / 迁移 / 跨机器同步 / 分享（配合 O-1 非破坏性迁移形成数据安全闭环）。
+   */
+  buildExportBundle(): PromptExportBundle {
+    const templates: Record<string, PromptTemplate> = {};
+    this.templates.forEach((value, key) => {
+      templates[key] = value;
+    });
+    const history: Record<string, PromptHistoryRecord[]> = {};
+    this.history.forEach((value, key) => {
+      history[key] = value;
+    });
+    return {
+      _type: 'prompt-template-backup',
+      schemaVersion: PromptTemplateService.SCHEMA_VERSION,
+      exportedAt: Date.now(),
+      templates,
+      history,
+    };
+  }
+
+  /**
+   * 导入导出包，按冲突策略合并模板与历史，随后持久化。
+   *  - overwrite：同名 moduleId 用导入的覆盖现有，该模块历史整体替换为导入的历史
+   *  - skip：同名 moduleId 保留现有，跳过该项（历史不合并）
+   *  - rename：同名 moduleId 导入为 <moduleId>-imported-<n>，历史随新 moduleId 导入
+   * 结构不兼容的模板直接跳过（不落脏数据）；SCHEMA 不一致仅告警不阻断。
+   */
+  importBundle(bundle: PromptExportBundle, strategy: ImportStrategy): PromptImportResult {
+    if (!bundle || bundle._type !== 'prompt-template-backup' || !bundle.templates) {
+      throw new Error('无效的导出包：缺少 _type 或 templates 字段');
+    }
+    if (bundle.schemaVersion !== PromptTemplateService.SCHEMA_VERSION) {
+      console.warn(`[PromptTemplateService] 导入包 SCHEMA ${bundle.schemaVersion} 与当前 ${PromptTemplateService.SCHEMA_VERSION} 不一致，仍按现有结构导入`);
+    }
+
+    const result: PromptImportResult = {
+      imported: [],
+      skipped: [],
+      renamed: {},
+      historyImported: 0,
+    };
+
+    for (const [moduleId, template] of Object.entries(bundle.templates)) {
+      // 结构校验：跳过残缺模板，避免导入脏数据
+      if (!this.isStructurallyCompatible(template)) {
+        console.warn(`[PromptTemplateService] 导入跳过结构不兼容的模板 ${moduleId}`);
+        continue;
+      }
+
+      const existing = this.templates.get(moduleId);
+
+      if (existing && strategy === 'skip') {
+        result.skipped.push(moduleId);
+        continue;
+      }
+
+      let targetId = moduleId;
+      if (existing && strategy === 'rename') {
+        let n = 1;
+        while (this.templates.has(`${moduleId}-imported-${n}`)) {
+          n++;
+        }
+        targetId = `${moduleId}-imported-${n}`;
+        result.renamed[moduleId] = targetId;
+      }
+
+      // rename 分支产生内置联合之外的自定义 moduleId（自定义模板属 FP-03）；
+      // 导入内容来自合法导出，结构已校验，此处安全转换为联合类型
+      const toSave: PromptTemplate =
+        targetId === moduleId
+          ? template
+          : { ...template, id: targetId, moduleId: targetId as PromptModuleId };
+      this.templates.set(targetId, toSave);
+      result.imported.push(targetId);
+
+      const importedHistory = bundle.history?.[moduleId];
+      if (importedHistory && Array.isArray(importedHistory) && importedHistory.length > 0) {
+        // overwrite 覆盖现有模块 → 历史整体替换；rename 用新 moduleId → 无既有历史；skip 已 continue
+        let moduleHistory: PromptHistoryRecord[] = existing && strategy === 'overwrite' ? [] : this.history.get(targetId) || [];
+        for (const record of importedHistory) {
+          if (!record.recordId) {
+            record.recordId = randomUUID();
+          }
+          moduleHistory.push(record);
+          result.historyImported++;
+        }
+        this.history.set(targetId, moduleHistory);
+      }
+    }
+
+    this.persistTemplates();
+    this.persistHistory();
+    console.log(
+      `[PromptTemplateService] 导入完成：新增/覆盖 ${result.imported.length}，跳过 ${result.skipped.length}，重命名 ${Object.keys(result.renamed).length}，历史 ${result.historyImported} 条`
+    );
+    return result;
+  }
+
   // ========== 构建引擎 ==========
 
   /**
@@ -568,26 +856,52 @@ class PromptTemplateService {
         return variables[varName];
       }
       const def = templateVariables.find(v => v.name === varName);
-      if (def && def.defaultValue !== undefined) {
-        return def.defaultValue;
+      if (def) {
+        // 已声明变量：有默认值用默认值，否则留空（保持原有对已声明变量的行为）
+        return def.defaultValue !== undefined ? def.defaultValue : '';
       }
-      return '';
+      // 【统一通配符语义】未在模板变量表声明的 {{...}}（如 {{char}}/{{user}}）是「待下游替换的变量」，
+      // 统一语义为「发送前替换变量」（Spec: unify-prompt-injection-and-remove-dead-pipeline，2026-10-19）。
+      // 模板引擎在此保留原样（return match），由渲染进程 hooks.ts 的 replaceWildcards 在发送前统一替换为
+      // 真实角色名/用户名——不是把 {{char}} 当字面通配符透传给模型。
+      return match;
     });
   }
 
   /**
    * 构建提示词
    */
-  buildPrompt(moduleId: string, variables: Record<string, string>): BuiltPrompt {
-    // 加载模板，找不到则回退到默认模板
-    let template = this.templates.get(moduleId);
+  buildPrompt(
+    moduleId: string,
+    variables: Record<string, string>,
+    // 【P1 修复 UX-01/O-2】可选：调用方直接传入（未保存的）模板，优先级高于按 moduleId
+    // 查找的已保存模板。预览页据此让"最终预览"反映未保存的编辑。
+    templateOverride?: PromptTemplate
+  ): BuiltPrompt {
+    // 优先使用传入模板（其 moduleId 必须匹配，防止张冠李戴），否则按 moduleId 查已保存模板
+    let template: PromptTemplate | undefined =
+      templateOverride && templateOverride.moduleId === moduleId
+        ? templateOverride
+        : this.templates.get(moduleId);
+
+    // 找不到用户模板则回退默认种子（R-03，仅告警，不改回退行为）
     if (!template) {
       const defaults = this.getDefaultTemplates();
       template = defaults.get(moduleId);
+      if (template) {
+        console.warn(`[PromptTemplateService] buildPrompt ${moduleId} 未找到用户模板，已回退默认种子`);
+      }
     }
+
+    // 【P1 修复 FU-04/O-5】模板彻底缺失（用户与默认种子均无）→ 空提示词 + 置位，
+    // 调用方据此中止，而非用空提示词静默发起 AI 请求
     if (!template) {
-      return { systemPrompt: '', userPrompt: '' };
+      console.warn(`[PromptTemplateService] buildPrompt 找不到模板 ${moduleId}，返回空提示词`);
+      return { systemPrompt: '', userPrompt: '', missingTemplate: true };
     }
+
+    // 【FP-06 用量统计】记录一次成功构建
+    this.recordUsage(moduleId);
 
     // 按 order 排序
     const sortedParts = [...template.parts].sort((a, b) => a.order - b.order);
@@ -595,6 +909,38 @@ class PromptTemplateService {
     // 按 role 分组
     const systemParts = sortedParts.filter(p => p.role === 'system');
     const userParts = sortedParts.filter(p => p.role === 'user');
+
+    // 【P1 修复 R-02/FU-04】收集缺失变量（既未提供又无默认值 → 将被替换为空串）。
+    // missingVariables：全部缺失（供预览展示"将为空"）；missingRequiredVariables：其中
+    // required:true 的（供调用方中止 AI 请求——必填缺失即提示词残缺，静默发出会得到
+    // 不可预测输出）。同时服务层记录告警。
+    const missing = new Set<string>();
+    const missingRequired = new Set<string>();
+    for (const part of [...systemParts, ...userParts]) {
+      const re = /\{\{(\w+)\}\}/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(part.content)) !== null) {
+        const name = m[1];
+        const val = variables[name];
+        const hasValue = val !== undefined && val !== null && val !== '';
+        const def = template.variables.find(v => v.name === name);
+        const hasDefault = !!def && def.defaultValue !== undefined && def.defaultValue !== '';
+        if (!hasValue && !hasDefault) {
+          missing.add(name);
+          if (def && def.required) {
+            missingRequired.add(name);
+          }
+        }
+      }
+    }
+    const missingVariables = Array.from(missing);
+    const missingRequiredVariables = Array.from(missingRequired);
+    if (missingVariables.length > 0) {
+      console.warn(
+        `[PromptTemplateService] buildPrompt ${moduleId} 存在缺失变量（将替换为空串）: ${missingVariables.join(', ')}` +
+          (missingRequiredVariables.length > 0 ? `，其中必填: ${missingRequiredVariables.join(', ')}` : '')
+      );
+    }
 
     // 构建系统提示词
     const systemContent = systemParts
@@ -625,7 +971,10 @@ class PromptTemplateService {
 
     return {
       systemPrompt: finalSystemPrompt,
-      userPrompt: userContent
+      userPrompt: userContent,
+      // 仅在确实缺失时携带对应字段
+      ...(missingVariables.length > 0 ? { missingVariables } : {}),
+      ...(missingRequiredVariables.length > 0 ? { missingRequiredVariables } : {})
     };
   }
 
@@ -2656,7 +3005,7 @@ ${frameworkList}
     const ccDialogueInstructionsContent = `【主要任务类型：角色扮演对话】
 
 【对话任务说明】
-你正在扮演 {{char}} 这个角色，与 {{user_name}} 进行角色扮演对话。{{table_edit_instruction}}
+你正在扮演 {{char_name}} 这个角色，与 {{user_name}} 进行角色扮演对话。{{table_edit_instruction}}
 在提示词中，{{char}} 代表 {{char_name}}，{{user_name}} 代表当前对话用户。
 你需要完全代入角色，以角色的身份与用户进行自然的交流。{{table_edit_instruction}}
 

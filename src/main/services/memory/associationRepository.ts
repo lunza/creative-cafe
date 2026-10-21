@@ -10,6 +10,8 @@
 import fs from 'fs';
 import path from 'path';
 import { tableTemplateService } from './tableTemplateService';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格清空改道 SQLite
+import { memoryTableStore } from './MemoryTableStore';
 import {
   addLog,
   getSafeChatId,
@@ -186,19 +188,14 @@ export function clearOrganizingProgress(ctx: ChatLogContext, chatId: string): vo
 }
 
 /**
- * 清理已整理的表格数据（仅删除 chatlog 目录下的表格JSON文件，不影响原始聊天记录）
+ * 清理已整理的表格数据（仅删除该 chat 的表格数据，不影响原始聊天记录）
  */
 export function clearTableData(ctx: ChatLogContext, chatId: string): void {
   const safeChatId = getSafeChatId(chatId);
 
-  // 仅删除 chatlog 目录下的表格数据文件（原始聊天记录在 chats/ 目录，不会被删除）
-  const tableFilePath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
-  if (fs.existsSync(tableFilePath)) {
-    fs.unlinkSync(tableFilePath);
-    addLog(`已删除表格数据文件: ${tableFilePath}`, 'info');
-  } else {
-    addLog(`表格数据文件不存在: ${tableFilePath}`, 'debug');
-  }
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 清空改道 SQLite（DB 行/sheet 全删 + 旧 JSON 兜底删除）
+  memoryTableStore.clear(chatId);
+  addLog(`已清空表格数据（SQLite）: ${chatId}（legacy 路径: ${path.join(ctx.chatlogDir, `${safeChatId}.json`)}）`, 'info');
 
   // 重置关联进度（associations.json 在 chats/ 目录下）
   clearOrganizingProgress(ctx, chatId);

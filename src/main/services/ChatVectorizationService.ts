@@ -197,6 +197,26 @@ export class ChatVectorizationService {
     }
   }
 
+  /**
+   * 获取/初始化角色聊天向量库 backend。
+   *
+   * 【重点标记·bug修复】写入 vectorizeChat 用 sourceId=characterId 把向量存进
+   * character_chat:<characterId> 独立库（见 VectorRepository.resolveBackendByMetadata），
+   * 但原搜索走 vectorStoreService.search({filter}) → 默认策略查 default 库，
+   * 而 default 库里没有聊天向量，导致永远搜不到（与 tag RAG 的 sourceId 错位同款）。
+   * 此处用写入时同样的 sourceId=characterId 直接定位 backend，写读对齐。
+   */
+  private async getChatBackend(characterId: string) {
+    const backend = vectorStoreService.getVecstoreStoreForSource(
+      VectorSourceType.CHARACTER_CHAT,
+      characterId
+    );
+    if (!backend.initialized) {
+      await backend.initialize({ source: VectorSourceType.CHARACTER_CHAT, sourceId: characterId });
+    }
+    return backend;
+  }
+
   async searchChatMessages(characterId: string, query: string, topK: number = 5): Promise<Array<{ id: string; score: number; metadata: Record<string, any> }>> {
     try {
       const embedResult = await embeddingService.generateEmbedding(query);
@@ -204,10 +224,8 @@ export class ChatVectorizationService {
         return [];
       }
 
-      const results = await vectorStoreService.search(embedResult.vector, topK, {
-        source: VectorSourceType.CHARACTER_CHAT,
-        characterId: characterId
-      });
+      const backend = await this.getChatBackend(characterId);
+      const results = await backend.search(embedResult.vector, topK);
 
       return results;
     } catch (error) {
@@ -253,12 +271,12 @@ export class ChatVectorizationService {
         return [];
       }
 
-      // 多取一些候选（topK * 2）以便 minScore 过滤后仍能凑够 topK 条
+      // 多取一些候选（topK * 2）以便 minScore 过滤后仍能凑够 topK 条。
+      // 【bug修复】用写入时同样的 sourceId=chatId 定位 backend（同 getChatBackend），
+      // 不再走默认库 filter 搜索（default 库无聊天向量，永远搜不到）。
       const candidateCount = Math.max(topK * 2, topK);
-      const results = await vectorStoreService.search(embedResult.vector, candidateCount, {
-        source: VectorSourceType.CHARACTER_CHAT,
-        characterId: chatId,
-      });
+      const backend = await this.getChatBackend(chatId);
+      const results = await backend.search(embedResult.vector, candidateCount);
 
       const filtered = results
         .filter(r => r.score >= minScore)

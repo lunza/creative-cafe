@@ -239,7 +239,7 @@ const CameraAngleSelector: React.FC<CameraAngleSelectorProps> = ({
     >
       {/* 标题行 */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
-        <VideoCameraOutlined style={{ color: 'var(--primary-color, #6366f1)', fontSize: 16 }} />
+        <VideoCameraOutlined style={{ color: 'var(--color-primary, #6366f1)', fontSize: 16 }} />
         <span style={{ color: 'var(--text-primary, #e2e8f0)', fontSize: 13, fontWeight: 600 }}>
           视角镜头
         </span>

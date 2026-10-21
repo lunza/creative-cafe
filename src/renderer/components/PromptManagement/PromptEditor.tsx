@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Input, Tag, Tooltip, Typography, Divider, Button, Modal, message, Card, Row, Col, Space } from 'antd';
-import { LockOutlined, EditOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { Input, Tag, Tooltip, Typography, Divider, Button, Modal, message, Card, Row, Col, Space, Switch } from 'antd';
+import { LockOutlined, EditOutlined, ThunderboltOutlined, PlusOutlined } from '@ant-design/icons';
 import type {
   PromptTemplate,
   PromptPart,
@@ -15,6 +15,7 @@ const { Title, Text } = Typography;
 interface PromptEditorProps {
   template: PromptTemplate;
   onPartsChange: (parts: PromptPart[]) => void; // Called when editable parts change
+  onVariablesChange: (variables: PromptVariable[]) => void; // 【FP-04】变量定义变更
   isDirty: boolean; // Whether there are unsaved changes
 }
 
@@ -43,9 +44,12 @@ const renderHighlightedText = (text: string, variables: PromptVariable[]) => {
 const PromptEditor: React.FC<PromptEditorProps> = ({
   template,
   onPartsChange,
+  onVariablesChange,
   isDirty,
 }) => {
   const [parts, setParts] = useState<PromptPart[]>(template.parts);
+  // 【FP-04】本地变量定义状态（与 parts 同款：编辑期本地为真相源，变更时通知父级）
+  const [variables, setVariables] = useState<PromptVariable[]>(template.variables);
   const [optimizingPartId, setOptimizingPartId] = useState<string | null>(null);
   const [compareModal, setCompareModal] = useState<{
     visible: boolean;
@@ -63,6 +67,7 @@ const PromptEditor: React.FC<PromptEditorProps> = ({
     if (newKey !== syncKeyRef.current) {
       syncKeyRef.current = newKey;
       setParts(template.parts);
+      setVariables(template.variables);
     }
   }, [template]);
 
@@ -71,6 +76,20 @@ const PromptEditor: React.FC<PromptEditorProps> = ({
     [parts]
   );
 
+  // 【FP-04】双向校验：分区中使用但未定义变量的占位符（保存校验会报 error）
+  const undefinedPlaceholders = useMemo(() => {
+    const defined = new Set(variables.map((v) => v.name));
+    const found = new Set<string>();
+    for (const p of parts) {
+      const re = /\{\{(\w+)\}\}/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(p.content)) !== null) {
+        if (!defined.has(m[1])) found.add(m[1]);
+      }
+    }
+    return Array.from(found);
+  }, [parts, variables]);
+
   // 本地暂存：编辑可编辑部分时更新本地状态并通知父组件
   const handlePartChange = (partId: string, content: string) => {
     const updatedParts = parts.map((p) =>
@@ -78,6 +97,83 @@ const PromptEditor: React.FC<PromptEditorProps> = ({
     );
     setParts(updatedParts);
     onPartsChange(updatedParts);
+  };
+
+  // 【FP-04】修改单个变量字段；改名时同步更新所有分区内的占位符与引用
+  const handleVariableFieldChange = (
+    name: string,
+    field: keyof PromptVariable,
+    value: string | boolean
+  ) => {
+    if (field === 'name') {
+      const newName = (value as string).trim();
+      if (!newName || newName === name) return;
+      if (variables.some((v) => v.name === newName)) {
+        message.error(`变量名 ${newName} 已存在`);
+        return;
+      }
+      const updatedVars = variables.map((v) =>
+        v.name === name ? { ...v, name: newName } : v
+      );
+      setVariables(updatedVars);
+      onVariablesChange(updatedVars);
+      // 同步更新所有分区的占位符 {{old}}→{{new}} 与 variables 引用
+      const updatedParts = parts.map((p) => ({
+        ...p,
+        content: p.content.split(`{{${name}}}`).join(`{{${newName}}}`),
+        variables: p.variables.map((vn) => (vn === name ? newName : vn)),
+      }));
+      setParts(updatedParts);
+      onPartsChange(updatedParts);
+      return;
+    }
+    const updatedVars = variables.map((v) =>
+      v.name === name ? { ...v, [field]: value } : v
+    );
+    setVariables(updatedVars);
+    onVariablesChange(updatedVars);
+  };
+
+  // 【FP-04】新增变量（解锁 UX-05 死循环：分区里写了 {{var}} 却注册不了）
+  const handleAddVariable = () => {
+    let n = 1;
+    let newName = `new_variable_${n}`;
+    while (variables.some((v) => v.name === newName)) {
+      n++;
+      newName = `new_variable_${n}`;
+    }
+    const newVar: PromptVariable = {
+      name: newName,
+      description: '',
+      source: '手动定义',
+      required: false,
+      defaultValue: '',
+    };
+    const updatedVars = [...variables, newVar];
+    setVariables(updatedVars);
+    onVariablesChange(updatedVars);
+  };
+
+  // 【FP-04】删除变量；被分区引用时二次确认
+  const handleRemoveVariable = (name: string) => {
+    const doRemove = () => {
+      const updatedVars = variables.filter((v) => v.name !== name);
+      setVariables(updatedVars);
+      onVariablesChange(updatedVars);
+    };
+    const usedCount = parts.filter((p) => p.variables.includes(name)).length;
+    if (usedCount > 0) {
+      Modal.confirm({
+        title: '删除变量',
+        content: `变量 ${name} 正被 ${usedCount} 个分区引用，删除后这些分区中的占位符将变为"未定义变量"（保存校验会报错）。是否删除？`,
+        okText: '删除',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: doRemove,
+      });
+    } else {
+      doRemove();
+    }
   };
 
   const handleOptimize = async (partId: string, content: string) => {
@@ -112,7 +208,26 @@ const PromptEditor: React.FC<PromptEditorProps> = ({
 
   const handleAcceptOptimize = () => {
     if (compareModal.polishResult) {
-      handlePartChange(compareModal.partId, compareModal.polishResult.polishedContent);
+      const accept = () => {
+        handlePartChange(compareModal.partId, compareModal.polishResult!.polishedContent);
+        setCompareModal({ visible: false, partId: '', originalContent: '', polishResult: null });
+      };
+      // 【P3 修复 R-12/O-15】长度护栏：润色后超原文 2 倍时警示（token 成本可能大幅上升），需二次确认
+      const originalLen = (compareModal.originalContent || '').length;
+      const polishedLen = (compareModal.polishResult.polishedContent || '').length;
+      if (originalLen > 0 && polishedLen > originalLen * 2) {
+        Modal.confirm({
+          title: '润色后内容明显变长',
+          content: `润色后约 ${polishedLen} 字，是原文（${originalLen} 字）的 ${(polishedLen / originalLen).toFixed(1)} 倍，token 成本可能大幅上升。是否仍要接受？`,
+          okText: '仍要接受',
+          okButtonProps: { danger: true },
+          cancelText: '返回',
+          onOk: accept,
+        });
+      } else {
+        accept();
+      }
+      return;
     }
     setCompareModal({ visible: false, partId: '', originalContent: '', polishResult: null });
   };
@@ -228,6 +343,131 @@ const PromptEditor: React.FC<PromptEditorProps> = ({
           )}
         </div>
       ))}
+
+      {/* 【FP-04】变量定义编辑面板：增删改变量 + 占位符双向校验联动 */}
+      <Divider style={{ margin: '24px 0 12px' }}>
+        变量定义（{variables.length}）
+      </Divider>
+      <Text type="secondary" style={{ display: 'block', marginBottom: 12, fontSize: 13 }}>
+        在分区中写入 <code>{'{{变量名}}'}</code> 后可在此注册变量（说明 / 默认值 / 必填 / 来源）。
+        重命名变量会同步更新所有分区内的占位符。
+      </Text>
+      {undefinedPlaceholders.length > 0 && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: '8px 12px',
+            background: 'var(--color-warning-light, #fff7e6)',
+            border: '1px solid var(--color-warning, #ffd591)',
+            borderRadius: 6,
+          }}
+        >
+          <Text style={{ color: 'var(--color-warning, #fa8c16)' }}>
+            以下占位符在分区中使用但未定义变量（保存校验会报错）：
+          </Text>
+          <div style={{ marginTop: 4 }}>
+            {undefinedPlaceholders.map((p) => (
+              <Tag key={p} color="warning" style={{ marginBottom: 4 }}>
+                {`{{${p}}}`}
+              </Tag>
+            ))}
+          </div>
+        </div>
+      )}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {variables.map((v) => {
+          const usedBy = parts
+            .filter((p) => p.variables.includes(v.name))
+            .map((p) => p.label);
+          return (
+            <Card key={v.name} size="small" style={{ borderRadius: 6 }}>
+              <Row gutter={[12, 8]} align="middle">
+                <Col span={5}>
+                  <Input
+                    size="small"
+                    addonBefore="{{"
+                    addonAfter="}}"
+                    value={v.name}
+                    onChange={(e) =>
+                      handleVariableFieldChange(v.name, 'name', e.target.value)
+                    }
+                    style={{ fontFamily: 'monospace' }}
+                  />
+                </Col>
+                <Col span={7}>
+                  <Input
+                    size="small"
+                    placeholder="变量说明"
+                    value={v.description}
+                    onChange={(e) =>
+                      handleVariableFieldChange(v.name, 'description', e.target.value)
+                    }
+                  />
+                </Col>
+                <Col span={5}>
+                  <Input
+                    size="small"
+                    placeholder="默认值（可空）"
+                    value={v.defaultValue ?? ''}
+                    onChange={(e) =>
+                      handleVariableFieldChange(v.name, 'defaultValue', e.target.value)
+                    }
+                  />
+                </Col>
+                <Col span={4}>
+                  <Input
+                    size="small"
+                    placeholder="来源"
+                    value={v.source}
+                    onChange={(e) =>
+                      handleVariableFieldChange(v.name, 'source', e.target.value)
+                    }
+                  />
+                </Col>
+                <Col span={3} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>必填</span>
+                  <Switch
+                    size="small"
+                    checked={v.required}
+                    onChange={(checked) =>
+                      handleVariableFieldChange(v.name, 'required', checked)
+                    }
+                  />
+                </Col>
+              </Row>
+              <div
+                style={{
+                  marginTop: 8,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                {usedBy.length > 0 ? (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    用于：{usedBy.join('、')}
+                  </Text>
+                ) : (
+                  <Tag color="default" style={{ fontSize: 11 }}>
+                    未在分区中引用
+                  </Tag>
+                )}
+                <Button
+                  size="small"
+                  danger
+                  type="text"
+                  onClick={() => handleRemoveVariable(v.name)}
+                >
+                  删除
+                </Button>
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      <Button icon={<PlusOutlined />} block style={{ marginTop: 12 }} onClick={handleAddVariable}>
+        添加变量
+      </Button>
 
       <Modal
         title="AI 润色结果"

@@ -1,11 +1,38 @@
 /*
  * Global Styles - 统一的全局样式规范
  * 基于 ui-variables.css 中的CSS变量系统
+ *
+ * ==========================================================================
+ * [2026-10-20] UI 样式架构约定（统一化重构后）
+ * --------------------------------------------------------------------------
+ * 1. 单一真源：所有颜色/圆角/间距/动效 token 只在 `ui-variables.css` 定义
+ *    （:root 亮色 / .dark 暗色，PostCSS 无需处理）。改一处即全局生效。
+ *    品牌主色规范名 = `--color-primary`（旧 `--primary-color` 已废弃并全量迁移）。
+ *    语义/背景/文本分别用 `--bg-*` / `--text-*` / `--border-*` / `--color-*`
+ *    / `--accent-*`，禁止在组件 CSS 里写裸 hex。
+ * 2. 分层：styles/ 顶层按职责划分
+ *    - ui-variables.css           token 层（唯一真源）
+ *    - chat-palettes.css          对话配色主题层（覆盖 token）
+ *    - global.css / App.css        基础重置与布局
+ *    - responsive.css / compact.css 响应式与紧凑模式
+ *    - antd-v6-fixes.css / milkdownFixes.css  第三方组件覆盖层
+ *    - animations.css / list-common.css / shared/  跨组件共享样式
+ * 3. 组件私有样式：保持与组件同目录（co-location），命名 `ComponentName.css`。
+ *    仅当一份 CSS 被 >1 个组件引用时，才归拢到 `styles/shared/`。
+ * ==========================================================================
  */
 
 @import './ui-variables.css';
 @import './responsive.css';
 @import './antd-v6-fixes.css';
+/* [2026-10-20] 对话模式配色预设：核心色 → --chat-* / --config-panel-* 变量映射，
+   作用域为对话 Modal 内的 .chat-palette 容器，不影响对话之外的应用界面。 */
+@import './chat-palettes.css';
+
+/* [2026-10-20] 已删除 styles/table-common.css（603 行，从未被任何文件 import，
+   git 历史提交也零引用）。本文件下方的 .ant-table-wrapper / .ant-pagination
+   覆盖样式为其活跃替代实现，故删除不影响渲染。详见
+   docs/屎山代码清除整改清单.md 「〇·再续」节。 */
 
 /* ==========================================================================
    基础样式重置 - Base Reset

@@ -231,6 +231,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.invoke('tagRag:startVectorization', args),
     // 取消进行中的向量化（在当前批次结束后生效）
     cancelVectorization: () => ipcRenderer.invoke('tagRag:cancelVectorization'),
+    // 暂停进行中的向量化（当前批次结束后挂起，已写入数据保留）
+    pauseVectorization: () => ipcRenderer.invoke('tagRag:pauseVectorization'),
+    // 继续已暂停的向量化（挂起的 worker 立即恢复）
+    resumeVectorization: () => ipcRenderer.invoke('tagRag:resumeVectorization'),
     // 语义检索相关标签（query 必填；返回 score 降序的相关标签列表）
     search: (args: {
       query: string;
@@ -268,6 +272,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     import: (sourcePath: string, fileName: string) => ipcRenderer.invoke('character:import', sourcePath, fileName),
     getWorldBookRelations: (path: string) => ipcRenderer.invoke('character:getWorldBookRelations', path),
     setWorldBookRelations: (path: string, relations: any[]) => ipcRenderer.invoke('character:setWorldBookRelations', path, relations),
+    // 数值驱动角色状态：角色卡 character_state 字段读写（旧卡回退内置好感度态）
+    getCharacterState: (path: string) => ipcRenderer.invoke('character:getCharacterState', path),
+    setCharacterState: (path: string, defs: any[]) => ipcRenderer.invoke('character:setCharacterState', path, defs),
     savePNGToDirectory: (base64Data: string, filename: string) => ipcRenderer.invoke('character:savePNGToDirectory', base64Data, filename),
     exportCharacterCard: (params: { base64Image: string; filename: string; characterData: any }) => ipcRenderer.invoke('character:exportCharacterCard', params)
   },
@@ -282,6 +289,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   characterConfig: {
     save: (characterCardId: string, config: any) => ipcRenderer.invoke('characterConfig:save', characterCardId, config),
     load: (characterCardId: string) => ipcRenderer.invoke('characterConfig:load', characterCardId)
+  },
+  // 数值驱动角色状态：运行时状态（per-chatId）
+  characterState: {
+    load: (chatId: string, defs: any[]) => ipcRenderer.invoke('characterState:load', chatId, defs),
+    save: (state: any) => ipcRenderer.invoke('characterState:save', state),
+    update: (chatId: string, defs: any[], deltas: any[], maxDelta?: number, decay?: { enabled: boolean; step: number }) => ipcRenderer.invoke('characterState:update', chatId, defs, deltas, maxDelta, decay),
+    reset: (chatId: string, defs: any[]) => ipcRenderer.invoke('characterState:reset', chatId, defs),
+    restoreFromVersion: (chatId: string, opts: { versionLinkId?: string; targetTimestamp?: number }) => ipcRenderer.invoke('characterState:restoreFromVersion', chatId, opts)
   },
   avatar: {
     list: () => ipcRenderer.invoke('avatar:list'),
@@ -556,6 +571,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     generateBatch: (texts: string[]) => ipcRenderer.invoke('embedding:generateBatch', { texts }),
     testConnection: (config?: any) => ipcRenderer.invoke('embedding:testConnection', config),
     listModels: (config?: any) => ipcRenderer.invoke('embedding:listModels', config),
+    probeModel: (params: { remoteApiUrl: string; remoteApiKey?: string; remoteApiKeyTransmission?: 'header' | 'body'; model?: string }) => ipcRenderer.invoke('embedding:probeModel', params),
     setMode: (mode: string) => ipcRenderer.invoke('embedding:setMode', { mode }),
     getMode: () => ipcRenderer.invoke('embedding:getMode'),
     localTest: (params?: { modelName?: string }) => ipcRenderer.invoke('embedding:localTest', params || {}),
@@ -1147,14 +1163,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
     save: (template: any, modifiedBy: string, changeSummary: string) =>
       ipcRenderer.invoke('prompt:save', template, modifiedBy, changeSummary),
     getHistory: (moduleId: string) => ipcRenderer.invoke('prompt:getHistory', moduleId),
-    rollback: (moduleId: string, version: number, modifiedBy: string) =>
-      ipcRenderer.invoke('prompt:rollback', moduleId, version, modifiedBy),
+    rollback: (moduleId: string, recordId: string, modifiedBy: string) =>
+      ipcRenderer.invoke('prompt:rollback', moduleId, recordId, modifiedBy),
     clearHistory: (moduleId: string) => ipcRenderer.invoke('prompt:clearHistory', moduleId),
-    build: (moduleId: string, variables: Record<string, string>) =>
-      ipcRenderer.invoke('prompt:build', moduleId, variables),
+    build: (moduleId: string, variables: Record<string, string>, template?: any) =>
+      ipcRenderer.invoke('prompt:build', moduleId, variables, template),
     validate: (template: any) => ipcRenderer.invoke('prompt:validate', template),
     reset: (moduleId: string) => ipcRenderer.invoke('prompt:reset', moduleId),
-    optimize: (request: any) => ipcRenderer.invoke('prompt:optimize', request)
+    resetAll: () => ipcRenderer.invoke('prompt:resetAll'),
+    // 【FP-06 用量统计】获取各模板使用频次
+    usageStats: () => ipcRenderer.invoke('prompt:usageStats'),
+    optimize: (request: any) => ipcRenderer.invoke('prompt:optimize', request),
+    // 【FP-02】全量导出/导入（strategy: overwrite | skip | rename）
+    exportAll: () => ipcRenderer.invoke('prompt:exportAll'),
+    import: (strategy: string) => ipcRenderer.invoke('prompt:import', strategy)
   },
   // Token 计数 API（精确 cl100k_base，主进程加载）
   token: {

@@ -11,6 +11,7 @@ import {
 } from '../../../shared/types/writing.types';
 import { WritingStyleResource, WritingStyleAnalysis } from '../../../shared/types/writing.types';
 import { NovelTypeTemplates, PerspectiveGuidance, StyleGuidance } from './NovelTypeTemplates';
+import { buildStoryPhasePrompt } from '../../../shared/writing/storyPhase';
 
 export class PromptBuilder {
   buildSystemPrompt(
@@ -39,13 +40,17 @@ ${styleGuide}
 ## 叙事视角
 ${perspectiveGuide}
 
+<instructions>
+<priority>冲突裁决顺序（高优先级胜出）：1 章节边界（只写本章大纲范围） > 2 剧情阶段预算（当前阶段禁用/允许的表达） > 3 连贯性约束（不重复已写情节） > 4 叙事推进（向前推进剧情） > 5 描写生动。当"描写要生动具体"与"当前阶段禁用某词/某类表达"冲突时，阶段预算优先——宁可换一种同样生动的写法，也不透支被禁的表达。</priority>
+
 ## 创作原则
 1. 保持剧情逻辑一致性和人物行为合理性
 2. 描写生动具体，善用五感描写增强代入感
 3. 对话自然流畅，符合人物性格和身份
 4. 注意段落和章节之间的过渡衔接
 5. 控制节奏张弛有度，高潮与铺垫交替
-6. 语言优美而不浮夸，追求文学性与可读性的平衡${writingStyleContext ? `\n## 学习文风参考\n${writingStyleContext}\n\n## 重要提示\n请将上述学习文风的特征融入到本次创作中，模仿其写作风格、修辞手法和叙事特点。` : ''}`;
+6. 语言优美而不浮夸，追求文学性与可读性的平衡
+</instructions>${writingStyleContext ? `\n## 学习文风参考\n${writingStyleContext}\n\n## 重要提示\n请将上述学习文风的特征融入到本次创作中，模仿其写作风格、修辞手法和叙事特点。` : ''}`;
   }
 
   buildOutlinePrompt(
@@ -203,6 +208,10 @@ ${parameters.forbiddenContent && parameters.forbiddenContent.length > 0 ? `${(!i
       perspective: string;
       constraints?: string[];
       writingStyleContext?: string;
+      /** 剧情阶段输入（Task 11）：缺失时不注入阶段约束 */
+      storyArc?: { beginning: string; development: string; climax: string; resolution: string };
+      chapterIndexForPhase?: number;
+      totalChaptersForPhase?: number;
     }
   ): string {
     const parts: string[] = [];
@@ -222,6 +231,16 @@ ${chapterInfo.characters.join('、')}
 ${chapterInfo.scenes.join('、')}`);
 
     parts.push(...this.buildContextSections(context));
+
+    // 剧情阶段约束（Task 11）：非高潮阶段禁极端词，高潮阶段克制使用，防止全书极端词滥用
+    const phasePrompt = buildStoryPhasePrompt(
+      parameters.storyArc,
+      parameters.chapterIndexForPhase ?? chapterInfo.index,
+      parameters.totalChaptersForPhase ?? 0
+    );
+    if (phasePrompt) {
+      parts.push(phasePrompt);
+    }
 
     parts.push(`
 ## 生成要求
@@ -332,34 +351,35 @@ ${rules.map((rule, index) => `${index + 1}. ${rule}`).join('\n')}
   }): string[] {
     const parts: string[] = [];
 
+    // 只读参考资料：用 XML readonly 边界包裹，与指令显式分离（治本设定复读）
+    const referenceBlocks: string[] = [];
     if (context.resourceContext) {
-      parts.push(`
-## 相关背景资料
-${context.resourceContext}`);
+      referenceBlocks.push(`<world_and_character_bible>\n${context.resourceContext}\n</world_and_character_bible>`);
     }
-
     if (context.tableContext) {
-      parts.push(`
-${context.tableContext}`);
+      referenceBlocks.push(`<data_tables>\n${context.tableContext}\n</data_tables>`);
     }
-
     if (context.chapterSummaries) {
-      parts.push(`
-## 所有章节概要（仅参考，不是写作范围）
-以下其他章节概要只用于保持人物与剧情走向的一致性，严禁把它们的情节写进本次生成内容——本次只写「当前章节」大纲内的剧情：
-${context.chapterSummaries}`);
+      referenceBlocks.push(`<chapter_summaries>\n（以下其他章节概要只用于保持人物与剧情走向的一致性，严禁把它们的情节写进本次生成内容——本次只写「当前章节」大纲内的剧情：）\n${context.chapterSummaries}\n</chapter_summaries>`);
     }
-
     if (context.longTermContext) {
+      referenceBlocks.push(`<world_setting_bible>\n${context.longTermContext}\n</world_setting_bible>`);
+    }
+    if (referenceBlocks.length > 0) {
       parts.push(`
-## 长期设定信息
-${context.longTermContext}`);
+<reference_materials readonly>
+（以下为只读参考资料：用它们保证人物关系、世界观、时间线与既定事实的一致性；禁止把资料原文逐字照抄进正文——要把设定"演"出来，而非"念"出来。资料不是你的写作范围。）
+
+${referenceBlocks.join('\n\n')}
+</reference_materials>`);
     }
 
+    // 连贯性约束是指令性要求，独立于只读资料区
     if (context.continuityConstraints) {
       parts.push(`
-## 连贯性约束
-${context.continuityConstraints}`);
+<instructions>
+${context.continuityConstraints}
+</instructions>`);
     }
 
     return parts;
@@ -576,7 +596,7 @@ ${userSuggestion}`);
     totalShards: number,
     previousShardContents: string,
     chapterInfo: { index: number; title: string; outline: string; characters: string[]; scenes: string[] },
-    parameters: { targetWordCount: number; style: string; perspective: string; constraints?: string[]; writingStyleContext?: string },
+    parameters: { targetWordCount: number; style: string; perspective: string; constraints?: string[]; writingStyleContext?: string; storyArc?: { beginning: string; development: string; climax: string; resolution: string }; chapterIndexForPhase?: number; totalChaptersForPhase?: number },
     context?: { resourceContext?: string; chapterSummaries?: string; longTermContext?: string; continuityConstraints?: string; tableContext?: string },
     userSuggestion?: string,
     generationGuidance?: string
@@ -610,6 +630,16 @@ ${shardOutline.summary}`);
 - 上方「章节大纲」是本章剧情的唯一来源，本分片内容必须只发展大纲范围内 + 本分片剧情简介内的剧情
 - 严禁写其他章节（下一章及以后）的剧情：不得引入大纲未提及的情节，不得替后续章节解决悬念
 - 若本章大纲在悬念处或半途中断，写到该处即止（留悬念完全合格），严禁"主动补全"故事、续写后续章节情节`);
+
+    // 剧情阶段约束（Task 11）：非高潮阶段禁极端词，高潮阶段克制使用
+    const phasePrompt = buildStoryPhasePrompt(
+      parameters.storyArc,
+      parameters.chapterIndexForPhase ?? chapterInfo.index,
+      parameters.totalChaptersForPhase ?? 0
+    );
+    if (phasePrompt) {
+      parts.push(phasePrompt);
+    }
 
     if (context) {
       parts.push(...this.buildContextSections(context));

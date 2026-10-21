@@ -243,6 +243,7 @@ export const DEFAULT_VECTOR_CONFIGS: Record<'remote' | 'local', VectorDefaults> 
     autoVectorizeWorldBook: true,
     autoVectorizeKnowledge: true,
     dimension: 4096,
+    embeddingMaxInputTokens: 480,
   },
   local: {
     localModel: 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
@@ -256,6 +257,7 @@ export const DEFAULT_VECTOR_CONFIGS: Record<'remote' | 'local', VectorDefaults> 
     autoVectorizeWorldBook: true,
     autoVectorizeKnowledge: true,
     dimension: 1024,
+    embeddingMaxInputTokens: 480,
   },
 };
 
@@ -323,6 +325,8 @@ export function buildDefaultSetting(): DefaultSetting {
       contextWindowTokens: 4096,
       autoVectorizeWorldBook: true,
       autoVectorizeKnowledge: true,
+      // Embedding 模型输入 token 预算（默认 480，适配 512 上限模型如 EmbeddingGemma）
+      embeddingMaxInputTokens: 480,
     },
     sdWebui: { ...DEFAULT_SD_WEBUI_CONFIG, selectedLoras: [] },
     tagAutocomplete: { ...DEFAULT_TAG_AUTOCOMPLETE_CONFIG },
@@ -339,6 +343,12 @@ export function buildDefaultSetting(): DefaultSetting {
     dialogueNaturalness: {
       deAiEnabled: true,
       samplingPresetEnabled: false,
+      // Spec: optimize-dialogue-state-system-and-coordination / Task 9.4
+      // 数值状态系统单轮单键 delta 钳制上限（度量衡"极端"档硬边界）
+      stateMaxDelta: 10,
+      // Spec: optimize-dialogue-state-system-and-coordination / Task 12.4
+      // 数值状态可选衰减：每轮 AI 更新后各数值向角色卡默认值回归 step 点（默认关闭）
+      stateDecay: { enabled: false, step: 2 },
     },
     webSearch: { ...DEFAULT_WEB_SEARCH_CONFIG },
     // 主进程实存键：__USER_DATA__ 占位符（消费方读取时解析）

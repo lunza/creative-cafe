@@ -11,7 +11,7 @@ import {
   AntiRepeatPreset,
   MIN_RESPONSE_CHARS_CONFIG,
 } from './parameterConfigs';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 const { TextArea } = Input;
 

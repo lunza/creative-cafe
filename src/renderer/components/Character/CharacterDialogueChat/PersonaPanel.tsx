@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Tooltip } from 'antd';
 import { UserOutlined } from '@ant-design/icons';
 import { UserPersona } from './CharacterDialogueChat.types';
-import './ConfigPanel.css';
+import '../../../styles/shared/ConfigPanel.css';
 
 interface PersonaPanelProps {
   personas: UserPersona[];
@@ -99,7 +99,7 @@ const PersonaPanel: React.FC<PersonaPanelProps> = ({
                   fontSize: 9,
                   padding: '0 4px',
                   borderRadius: 8,
-                  background: 'var(--primary-color, #1890ff)',
+                  background: 'var(--color-primary, #1890ff)',
                   color: '#fff',
                   lineHeight: '16px'
                 }}>通用</span>

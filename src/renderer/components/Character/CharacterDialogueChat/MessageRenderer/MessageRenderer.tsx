@@ -14,16 +14,18 @@ import { remarkTableCellRawHtml } from '../utils/plugins/remark-table-cell-raw-h
 import { rehypeInlineHtmlParse } from '../utils/plugins/rehype-inline-html-parse';
 import { rehypeQuoteNormalize } from '../utils/plugins/rehype-quote-normalize';
 import { rehypeQuoteHighlight } from '../utils/plugins/rehype-quote-highlight';
+// [2026-10-20] 括号动作描写标记（（）→ .message-renderer-action），补齐对白/动作/旁白三类文本的视觉区分
+import { rehypeParenAction } from '../utils/plugins/rehype-paren-action';
 import { rehypeCodeHighlight } from '../utils/plugins/rehype-code-highlight';
 import { rehypeStyleProcessor } from '../utils/plugins/rehype-style-processor';
 
 import './MessageRenderer.styles.css';
 
 const styles: { [key: string]: React.CSSProperties } = {
+  // [2026-10-20] 排印（字体/字号/行高/字距）统一交由 MessageRenderer.styles.css 的
+  // --chat-reading-* 变量控制，此处不再写死数值，避免内联样式覆盖用户设置。
   container: {
-    lineHeight: '1.7',
     color: 'inherit',
-    fontSize: 'inherit',
     wordBreak: 'break-word',
     whiteSpace: 'normal',
   },
@@ -33,7 +35,9 @@ const styles: { [key: string]: React.CSSProperties } = {
   h4: { fontSize: '1.05rem', fontWeight: 600, marginTop: '0.7rem', marginBottom: '0.35rem' },
   h5: { fontSize: '1rem', fontWeight: 600, marginTop: '0.6rem', marginBottom: '0.3rem' },
   h6: { fontSize: '0.95rem', fontWeight: 600, marginTop: '0.5rem', marginBottom: '0.25rem' },
-  p: { marginTop: '0.3rem', marginBottom: '0.6rem' },
+  // [2026-10-20] 段间距由 --chat-reading-para-gap 控制（默认 0.85em），
+  // 仅在段末留白，配合 1.85 行高形成段落呼吸感；首行缩进交给 CSS 的 text-indent。
+  p: { marginTop: 0, marginBottom: 'var(--chat-reading-para-gap, 0.85em)' },
   a: { color: 'var(--mr-link, #4a9eff)', textDecoration: 'underline' },
   img: { maxWidth: '100%', height: 'auto', borderRadius: '4px', marginTop: '0.5rem', marginBottom: '0.5rem' },
   pre: { backgroundColor: 'rgba(0,0,0,0.3)', padding: '12px', borderRadius: '6px', overflowX: 'auto', marginTop: '0.5rem', marginBottom: '0.5rem' },
@@ -134,6 +138,9 @@ export const MessageRenderer: React.FC<MessageRendererProps> = ({
     }
 
     plugins.push(rehypeQuoteHighlight);
+
+    // [2026-10-20] 括号动作标记：放在对白高亮之后，跳过已被高亮的节点，避免嵌套叠加
+    plugins.push(rehypeParenAction);
 
     if (mergedConfig.style.codeHighlight) {
       plugins.push(rehypeCodeHighlight);

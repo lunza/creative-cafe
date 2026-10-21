@@ -15,11 +15,12 @@
  * Task 6 性能优化保留：processMessagesCore 内的 cachedTableData/refreshTableCache/maybeSaveProgress（每 10 条批量落盘）、buildTableContext 第三参数 cachedJsonData
  */
 
-import fs from 'fs';
 import path from 'path';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
 import { tableTemplateService } from './tableTemplateService';
+// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读写改道 SQLite 行级存储
+import { memoryTableStore } from './MemoryTableStore';
 import type { TableTemplate } from './tableTemplateService';
 import { tableEditParser } from './tableEditParser';
 import {
@@ -33,7 +34,7 @@ import {
   callAIAPI, callAIAPIWithRetry, parseAIResponse, parseAIOperations,
 } from './aiClient';
 import { executeTableEditCommands, executeTableOperations } from './tableOperationExecutor';
-import { rollbackTableData, saveProcessingResult } from './tableFileRepository';
+import { saveProcessingResult } from './tableFileRepository';
 import {
   getOrganizingProgress, getAssociatedTemplate, saveAssociation,
   clearOrganizingProgress, saveOrganizingProgress, setSessionProcessedStatus,
@@ -41,7 +42,7 @@ import {
 
 /**
  * 表格数据文件结构（chatlog/<safeChatId>.json）
- * 与 aiPromptBuilder / tableFileRepository / tableOperationExecutor 中的同名接口保持结构一致。
+ * 与 aiPromptBuilder / tableFileRepository 中的同名接口保持结构一致。
  */
 interface TableDataFile {
   sheets: string[];
@@ -159,28 +160,19 @@ export async function processMessagesCore(ctx: ChatLogContext, params: ProcessMe
   // 性能优化：在循环开始前缓存表格数据，避免每条消息都重复读盘
   const PROGRESS_BATCH_SIZE = 10;
   let lastSavedProgressIndex = startIndex > 0 ? startIndex : 0;
-  const safeChatIdForCache = getSafeChatId(chatId);
-  const tableFilePathForCache = path.join(ctx.chatlogDir, `${safeChatIdForCache}.json`);
-  let cachedTableData: TableDataFile | null | undefined = undefined; // undefined=未初始化, null=文件不存在, object=已缓存
+  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格缓存读改道 SQLite
+  let cachedTableData: TableDataFile | null | undefined = undefined; // undefined=未初始化, null=无数据, object=已缓存
   try {
-    if (fs.existsSync(tableFilePathForCache)) {
-      cachedTableData = JSON.parse(fs.readFileSync(tableFilePathForCache, 'utf-8')) as TableDataFile;
-    } else {
-      cachedTableData = null;
-    }
+    cachedTableData = memoryTableStore.load(chatId);
   } catch (cacheError) {
     addLog(`${logPrefix} 初始化表格数据缓存失败: ${cacheError}`, 'warn');
     cachedTableData = null;
   }
 
-  // 刷新缓存（在 executeTableEditCommands 写盘后调用，单次同步 IO）
+  // 刷新缓存（在 executeTableEditCommands 写盘后调用，单次同步 SQLite 读）
   const refreshTableCache = () => {
     try {
-      if (fs.existsSync(tableFilePathForCache)) {
-        cachedTableData = JSON.parse(fs.readFileSync(tableFilePathForCache, 'utf-8')) as TableDataFile;
-      } else {
-        cachedTableData = null;
-      }
+      cachedTableData = memoryTableStore.load(chatId);
     } catch (refreshError) {
       addLog(`${logPrefix} 刷新表格数据缓存失败，保留旧缓存: ${refreshError}`, 'warn');
       // 保留旧缓存（旧数据总比崩溃好）
@@ -535,9 +527,11 @@ async function processChatWithCommonFlow(
     const safeChatId = getSafeChatId(chatId);
     tableFilePath = path.join(ctx.chatlogDir, `${safeChatId}.json`);
 
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 备份读改道 SQLite（全量快照序列化为字符串）
     try {
-      if (fs.existsSync(tableFilePath)) {
-        tableDataBackup = fs.readFileSync(tableFilePath, 'utf-8');
+      const loadedTable = memoryTableStore.load(chatId);
+      if (loadedTable) {
+        tableDataBackup = JSON.stringify(loadedTable);
         addLog(`[TableOrganize][${modeName}] 表格数据备份完成`, 'debug');
       }
     } catch (backupError) {
@@ -674,7 +668,15 @@ async function processChatWithCommonFlow(
     }
 
     // 发生严重错误时回滚表格数据
-    rollbackTableData(tableDataBackup, tableFilePath);
+    // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 回滚写回改道 SQLite（整表事务替换）
+    if (tableDataBackup) {
+      try {
+        memoryTableStore.save(chatId, JSON.parse(tableDataBackup));
+        addLog(`[TableOrganize][${modeName}] 表格数据已回滚到处理前的状态（SQLite）`, 'info');
+      } catch (rollbackError) {
+        addLog(`[TableOrganize][${modeName}] 回滚表格数据失败: ${rollbackError}`, 'error');
+      }
+    }
 
     // 发送失败通知
     sendOrganizeNotification(chatId, `[TableOrganize][${modeName}] 整理失败: ${error}`, 'error');
@@ -738,8 +740,9 @@ function createProgressiveHandler(continueFromLast: boolean, minInterval: number
     },
 
     prepareTableFile(_ctx, chatId, effectiveTemplateId, tableFilePath) {
+      // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 存在性判定改道 SQLite
       const safeChatId = getSafeChatId(chatId);
-      if (!fs.existsSync(tableFilePath)) {
+      if (memoryTableStore.load(chatId) === null) {
         addLog('[TableOrganize][Sync] 创建初始表格数据文件', 'info');
         tableTemplateService.createTableFile(chatId, effectiveTemplateId, safeChatId);
         addLog(`[TableOrganize][Sync] 表格文件已创建: ${tableFilePath}`, 'info');
@@ -766,17 +769,16 @@ const fullModeHandler: OrganizeModeHandler = {
     return { startIndex: 0, completed: false, resumed: false };
   },
 
-  prepareTableFile(ctx, chatId, effectiveTemplateId, tableFilePath) {
-    clearOrganizingProgress(ctx, chatId);
+  prepareTableFile(ctx, chatId, effectiveTemplateId, _tableFilePath) {
+      clearOrganizingProgress(ctx, chatId);
 
-    if (fs.existsSync(tableFilePath)) {
-      fs.unlinkSync(tableFilePath);
-      addLog('[TableOrganize][Full] 已删除现有表格数据文件', 'info');
+      // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 完全整理「删除重建」改道 SQLite（清 DB 行 + 旧 JSON）
+      memoryTableStore.clear(chatId);
+      addLog('[TableOrganize][Full] 已清除现有表格数据（SQLite）', 'info');
+
+      tableTemplateService.createTableFile(chatId, effectiveTemplateId);
+      addLog('[TableOrganize][Full] 已创建新的空表格文件', 'info');
     }
-
-    tableTemplateService.createTableFile(chatId, effectiveTemplateId);
-    addLog('[TableOrganize][Full] 已创建新的空表格文件', 'info');
-  }
 };
 
 /**
