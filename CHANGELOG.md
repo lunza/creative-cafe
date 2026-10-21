@@ -1,5 +1,131 @@
 # Changelog
 
+## [v1.1.0] - 2026-10-20 - 应用版本号统一（package.json 单一真源 + UI 走 app:getVersion）
+
+- **问题**：项目「应用版本」三处长期漂移——UI 侧边栏显示 **1.0.0**（`src/shared/settings.ts` 硬编码 `AppSetting.version`）、打包/运行时为 **1.0.1**（`package.json`，Electron `app.getVersion()` 读此值）、CHANGELOG 最高为 **v1.0.8**（2026-08-01），且 v1.0.8 之后的全部条目只带「[类型]」标签、**无版本号**。
+- **处置（统一为 1.1.0）**：
+  1. `package.json` `version: 1.0.1 → 1.1.0`，确立为**应用版本唯一真源**；electron-builder 产物名 `${version}`、LAN API `server.ts` 的 `version: app.getVersion()` 自动跟随，无需另改。
+  2. 删除 `src/shared/settings.ts` 中硬编码的 `AppSetting.version` 字段（全仓仅 `Layout/Sidebar.tsx` 消费，无持久化依赖）。
+  3. `Layout/Sidebar.tsx` 版本展示改走**既有但零消费方**的 `app:getVersion` IPC（`appHandlers.ts` → `app.getVersion()`），从此 UI 版本永不与打包版本漂移。
+- **概念澄清（三个易混淆的「版本」互不相干，不得混用）**：① **应用版本** = `package.json` `version`；② **数据结构版本** = `src/main/services/storage.types.ts` `CURRENT_VERSION`（`3.0.0`，settings.json `_version` 迁移用）；③ **业务版本** = 记忆表格模板 `version`、聊天快照 `chatVersion.*`、章节 `chapter.versions[]` 等。
+- **版本号纪律**：此后**新条目一律带版本号**（`## [vX.Y.Z] - YYYY-MM-DD - 标题`）；`v1.0.8`（2026-08-01）至本次之间的条目为历史遗留、未编号，**保持原样不改写**。规则已写入 `AGENTS.md`《提交代码版本更新要求》。
+- **README 重写（`README.md`）**：该文件此前**内容已损坏**——git 中依次为 4138/6049/6889/7080 字节，其中 `2001128` 提交起内容被 7080 个 `\0` 字节替换（全 null）。本次先由 `git show ecfff3d:README.md` 恢复可用正文，再**按项目现状整体重写**：
+  - 补齐 v1.0.8 后新增能力：对话模式（配色一键切换 / 阅读体验 / 状态数值版本回退 / RAG / 去 AI 味 / 表情 / 图片生成 / 禁词过滤 / 版本快照）、写作模式 2.0（分片流水线 / 章节版本 / 表格整理 / 文本转写）、智能体中心、提示词管理、局域网 API（8787）、安卓客户端。
+  - 更新技术栈（Electron 33 / antd 6 / Zustand 5 / sqlite-vec + better-sqlite3 / Milkdown 7）、目录结构（`appData/`、`src/main/services/{agent,vector,writing,lanApiServer,manga}` 等）。
+  - 修正失效文档索引：删除已不存在的 `docs/SILLYTAVERN_TECHNICAL_ANALYSIS.md`、`docs/werewolf-game/`，改为现有 9 份文档。
+  - 新增《版本管理》章节（指向 `package.json` 单一真源与 `AGENTS.md` 纪律）与「Node ≥ 22 / `start.bat` 自动下载便携 Node」的启动说明。
+- **验证**：见本轮运行时验证记录（`tsc --noEmit` 零新增错误；dev server 实测 UI 版本显示已由 1.0.0 变为 1.1.0）。
+
+## [清理·死代码] - 2026-10-20 - mtime × 可达性交叉复扫：删除 table-common.css + 未接线 webSearch 工具组 + 重构前备份
+
+- **方法**：以文件 `LastWriteTime` 为线索 + **入口可达性 BFS** 定性（入口 `main/index.ts`/`preload.ts`/`renderer/main.tsx`，测试入口 `*.test.ts`，解析 `@/*`、`@main/*`、`@renderer/*`、`@shared/*` 四个路径别名）；**mtime 只作线索、不作结论**。
+- **⚠️【重点标记】工具自身 bug（本次拦下一次潜在误删）**：首版扫描脚本把别名分支的 `let base` 声明在**块作用域**内，导致**别名 import 边被静默丢弃**（非严格模式下 `base` 退化为全局变量，别名解析读到上一次相对导入留下的陈旧值 → 返回 null），误报 **15 项「强死代码」**——其中 `src/shared/types/index.ts` 实际被 **16 个活跃文件**经 `@shared/types` 引用。把 `base` 提到函数作用域后 [A] 由 15 → **5**，真实新候选仅 **1** 项。教训见 `.learnings/LEARNINGS.md` LRN-20261020-024（若按错误结果删除将造成误删）。
+- **删除 1（强死代码）**：`src/renderer/styles/table-common.css`（603 行，mtime 05-10）——全仓零 `import`（`.ts/.tsx/.css/.html/.md/.json` 全类型 grep 无命中），`git log --all -S"table-common.css"` 证明**历史提交也从未引用**；其 antd 表格/分页覆盖样式已由活跃的 `global.css:765/1039`（`.ant-table-wrapper`/`.ant-pagination`）取代。属**零运行时影响**（该文件从未被打包加载，删与不删渲染结果一致）。
+- **删除 2（未接线工具组，评估后删除）**：`src/main/services/agent/tools/builtin/webSearchTools.ts`（323 行，导出 `webSearch` + `fetchUrl` 两个工具描述符/执行器/注册函数）+ 其唯一引用方 `__tests__/webSearchTools.test.ts`。**证据**：`agentHandlers.ts` 零 `webSearch`/`fetchUrl` 命中、`getToolProvider()` 未注册该工具组、`tools/index.ts` 桶未导出、全仓**仅自身测试引用** → 该工具从未注册进 `ToolRegistry`，智能体侧的网络搜索从未可用。
+  - **⚠️【重点标记】文档与实现不一致**：CHANGELOG 旧条目曾声称「`getToolProvider()` 追加 `registerWebSearchTools(registry, createWebSearchToolServices())`」，但 `createWebSearchToolServices` 全仓**无任何定义**（只出现在注释里），属**声称已接线而实际未接线**。
+  - worldbook 编排侧的 webSearch 走 `worldbookAuthoringService.ts:2053` 自有实现（`config.enableWebSearch === true` 时调用），**不受本次删除影响**。
+- **清理 3（重构前源码副本）**：`.trae/specs/propose-unified-prompt-structure-format/backup/pre-refactor/` 下 6 个 `.ts` 副本（`dialogue/{CharacterDialogueChat.hooks,dialogueRules,promptAssembly,promptCore}.ts`、`shared/storyPhase.ts`、`writing/PromptBuilder.ts`）——均已被现行 `src/**` 同名活跃文件取代，spec 文档零引用，整个 `backup/` 目录删除。
+- **保留（非死代码）**：`png-modules.d.ts`（ambient 声明 `png-chunks-extract`/`png-chunk-text`，被 `characterHandlers.ts`/`characterService.ts`/`characterWrite.ts` 使用）、`renderer/types/electron.d.ts`（ambient 全局 IPC 类型声明）、`renderer/hooks/useSettingChanged.ts`（待接线新功能）、`renderer/utils/perfBaseline.ts`（dev-only 有意保留）。
+- **mtime 复核（老旧 ≠ 死代码）**：src 中 mtime 最老的一批——`optimizerService.ts`(04-28)、`milkdownTheme.ts`(04-28)、`milkdownFixes.css`(04-29)、`renderer/settings.ts`(04-28)、`TableSnapshotService.ts`(05-26)、`writing/LogicCheckRecorder.ts`(05-30)——逐个核查 import 方与导出符号调用，**全部活跃**；根目录散落文件（eslint/prettier/index.html/tsconfig/vite/electron-builder/vitest 配置/package.json/.gitignore/start.bat/start.sh/README/AGENTS/CHANGELOG/CODE_WIKI）**全部活跃**，无垃圾。
+- **验证**：删除后重跑可达性扫描 —— 总文件 730 → **727**，[A] 由 5 → **4**（全部为已记录保留项/ambient 声明），**无连带孤立**；[B] 104 → **102**（webSearchTools 及其测试移除），此前唯一"非测试的测试专用模块"消失。`tsc --noEmit` **509 条**（与基线持平），TS2307 计数 **2**（基线一致），命中已删模块名 **0**。dev server 重启（旧进程全部终止后重跑 `npm run dev`）后 5174 端口监听、启动日志 **160 行**，除预存的 `[agent-handlers] Learning services init failed (degrading: learning IPC returns empty)`（旧日志中同样存在 2 次）外**零 error**。
+- **产出**：`CODE_WIKI.md` §53 补充 4；`docs/屎山代码清除整改清单.md` 新增「〇·再续」节；`.learnings/LEARNINGS.md` LRN-20261020-024；`global.css`、`tools/index.ts` 内写入 `[2026-10-20]` 删除留痕注释。
+
+## [清理·死代码] - 2026-10-20 - 可达性复扫清除 31 项强死代码（方法升级：入口 BFS 可达性 + 别名解析 + 动态引用核查）
+
+- **方法升级（本轮核心）**：此前审计用「文件名主干在全语料出现次数」判零引用，存在**两类系统性误差**——① 子串误判（`WorldBookListPage` 含 `WorldBookList` 子串 → 真实死代码被误判为"有引用"而漏网）；② 单层「被谁 import」会把**只被已死桶文件引用**的子模块误判为活跃（如 `SkillQuickAccess.tsx` 只被自身死桶 `index.ts` 引用）。本轮改用**从应用入口（`main/index.ts`/`preload.ts`/`renderer/main.tsx`）BFS 可达性分析**，并**解析 tsconfig/vite 路径别名**（`@/*`、`@main/*`、`@renderer/*`、`@shared/*`，不解析会产生大量假阴性）+ **核查字符串注册类动态引用**（`registerAdapter`/worker 入口/tool registry），一次性定位 31 项强死代码。
+- **分类**：**[A] 应用与测试均不可达 = 强死代码（31 个，本轮删除）**；**[B] 应用不可达但被测试引用 = 测试专用（106 个，保留）**。
+- **删除（31 项）**：
+  - 主进程服务：`ConfigCleanupService.ts`（常量已抽至 `shared/types/vectorConfigSchema.ts` 取代）、`settingService.ts`（44 行，由 `settingHandlers.ts`+`storageService` 取代）、`modelFileValidator.ts`（**连带孤立**：上轮删 `RerankerWorkerService.ts` 后其唯一 App 消费者消失）+ 其唯一测试 `__tests__/modelFileValidator.test.ts`。
+  - agent 死桶与死模块：`agent/{core,infra,skills,worldbook,memory}/index.ts` 5 个 barrel；`agent/core/context.ts`；`agent/memory/memoryPromptPrepare.ts`；`agent/memory/adapters/{worldBookAdapter,characterAdapter,chatHistoryAdapter,chapterAdapter}.ts`（**`MemoryStore.registerAdapter` 全仓无任何调用**，适配器桥接从未接线）。
+  - 其他 barrel：`services/ai/index.ts`、`services/vector/index.ts`。
+  - 渲染层：`ExpressionManagerModal.tsx`(1053)、`ExpressionGenerateModal.tsx`(1606)（被 `AssetManagerModal`/`AssetGenerateModal` 取代）、`components/Chat/index.ts`、`Common/ChatEngine/index.ts`（**注意 `ChatEngine` 类本身活跃**，仅桶死）、`Common/SkillQuickAccess/`（整模块）、`Creative/FormatExport/`（3 文件，整文件夹死）、`WorldBook/{WorldBookList,WorldBookCreateModal,WorldBookAddEntryModal}.tsx`、`renderer/types/index.ts`、`shared/types/vector.ts`（兼容 shim）。
+  - 同时清理 4 个空目录。
+- **⚠️ 保留**：`useSettingChanged.ts`（待接线新功能，非死代码，同前条结论）、`utils/perfBaseline.ts`（dev-only 有意保留）、[B] 测试专用 106 项（含 `src/main/debug/*`（`test:debug` 引用）、`agent/tools/builtin/webSearchTools.ts`（仅测试引用、未接线））。
+- **验证**：全文件类型（`.ts/.tsx/.json/.mjs/.js/.bat/.sh/.ps1/.yml/.html`）复核零外部引用（非 src 仅命中 `scripts/archive/repro-gguf-embedding.mjs:13` 一句过时注释）；`tsc --noEmit` 错误数 **537 → 509**（-28，已删文件自身错误随之消失），逐项精确匹配已删文件名 **0 HIT**，TS2307 计数与基线一致（2 条预存缺失）；dev server 重启后 Electron 4 进程 + 5174 端口监听 + 启动日志 163 行**零 error**。
+- **本构建真实对话回归已确认（2026-10-20 01:22:38，req-mvfiv9zf-zsfmko）**：`ai-service_20261020.log` 本日志 7 组入参/出参/统计全部 `status=200 / finish=stop / attempts=1`，出参 723 字符三类尾部标签齐全（`<<<STATE_UPDATE>>>`/`<<<SUGGESTED_OPTIONS>>>`/`<<<EXPRESSION>>>desire`）；**0 条 ERROR / 0 条 WARN**；20 个已删模块名在 ai-service 日志与 dev-server 日志中**均 0 命中**（无运行时引用报错）；`你正在扮演` 双空格异常 0 次。dev-server 实时链路完整：`[WorldBookService]` 关键词匹配 5 条、`[EmbeddingService]` 缓存持久化就绪、`[PromptTemplateService]` 构建 `creative-chat.dialogue`、`[AgentLifecycle] run ended finishReason=stop iterations=1`、`[ChatStorage] Chat saved`、`[ExpressionService]` 正常。
+- **产出**：`CODE_WIKI.md` §53 补充 3；`docs/屎山代码清除整改清单.md` 新增「〇·续：可达性复扫」节；`.learnings/LEARNINGS.md` 新增方法论教训条目。
+
+## [清理·死代码] - 2026-10-20 - 执行中可信度死代码处置（M1/M3 删除，M2 保留，依据 docs/屎山代码清除整改清单.md）
+
+- **删除 M1 `RerankerWorkerService.ts`**（350 行，Qwen3-Reranker worker 服务）：二次全文件类型复核（`.ts/.tsx/.json/.mjs/.bat/.sh/.js`）确认零引用——`reranker:init/rerank/test/checkModelStatus` 四个 IPC 通道在 preload **从未暴露**、渲染层零调用方，`vector.rerankerModel` 配置项无任何 UI/存储入口，`registerIpcHandlers()` 无人调用。rerank 功能从未接线，属备用实现死代码。
+- **删除 M3 `Creative/WorldBookEditor.tsx`**（455 行，创作模块世界书编辑器旧版单文件组件）：零引用；活跃替代为 `CreativeManager.tsx:62` 渲染的 `WorldBookListPage`/`WorldBookEditPage` 页面体系。
+- **⚠️ 保留 M2 `useSettingChanged.ts`（判定为待接线新功能，非死代码）**：审计标"新写待接线、误删风险高"。复核证据指向**保留**——主进程 `setting:changed` 广播（`settingHandlers.ts:35`、`VectorConfigManager.ts:59 SETTING_CHANGED_EVENT`）活跃，preload `setting.onChanged`（`preload.ts:136-140`，Spec M-16/N5）已暴露，仅渲染层消费者（本 Hook）缺位。删除将丢失 `settings-feature-optimization-report` Spec 的 M-16/N5 功能件。
+- **验证**：`tsc --noEmit` 537 条错误**全部为基线预存，0 条引用任何已删模块**（较上轮 547 条减少 10 条，即两个已删文件内的预存错误一并消失）；dev server 重启后 Electron 4 进程运行，启动日志 160 行**零 error**（向量/存储/LAN API 服务初始化正常）。上轮清理的真实对话回归已由 2026-10-20 00:42 对话日志确认（见上条）；**本构建（M1/M3 删除后）真实对话回归待用户发起**。
+- **产出**：`docs/屎山代码清除整改清单.md` 〇节执行结果表更新；`CODE_WIKI.md` §53 补充 2。
+
+## [清理·死代码] - 2026-10-19 - 执行高可信度死代码清除 + 根目录垃圾/历史文件移除（依据 docs/屎山代码清除整改清单.md）
+
+- **删除高可信度死代码（H1~H5，逐项 Grep 复核确认零外部引用 + 有明确活跃替换）**：
+  - `AgentQuestionModal.tsx` + `AgentQuestionModal.css`（澄清交互已内联进 `AgentDialogueModal.tsx`）
+  - `WorldBook/WorldBookEntryList.tsx`（→ `WorldBookEntryTable.tsx` + `WorldBookManager.tsx`）
+  - `Common/ChatMessageList/ChatStreamRenderer.tsx`（→ `ChatMessageList.tsx`）
+  - `agent/llm/{mediaCodec,multimodalMessage,streamAdapter}.ts`（未接线的备用实现，→ `llmProvider.ts` + `capabilityDetector.ts`）
+  - `renderer/hooks/useModal.ts`（组件改用 antd `Modal` 受控 `open`）
+- **根目录垃圾/历史文件移除**：`debug-config-panel-scroll.md`（一次性调试笔记）；`.tmp-card-data/`（3 张临时角色卡 JSON，零引用）；`.dbg/`（遗留调试日志 `trae-debug-log-default.ndjson`）；`release/`（1040MB 旧打包产物，可由 `npm run electron:build` 重新生成）。
+- **⚠️ 更正审计 M4 误判**：审计将 `.runtime/`(92MB) 列为「无代码引用」死目录，但执行复核发现它**被 `start.bat:18` / `start.sh:23` 作为便携 Node 运行时引用**（零引用扫描语料只覆盖 `.ts/.tsx`，漏了 `.bat/.sh`），**故保留未删**；本次只删真正无引用的 `.tmp-card-data/`、`.dbg/`。
+- **`scripts/` 一次性脚本归档（M6）**：`optimize-expression-prompts.ts`、`expression-prompt-map.generated.ts`、`expression-prompt-optimization-report.json`、`generate-icon.js`、`smoke-embedding-cache.js`、`repro-gguf-embedding.mjs`、`test-img2img-hires.mjs` → 移入 `scripts/archive/`；`scripts/test-output/`（运行时产物）删除。
+- **验证**：`tsc --noEmit` 547 条错误**全部为基线预存，0 条引用任何已删模块**；dev server 重启后主进程/preload 构建成功，Electron 启动日志 160 行**零 error**，向量/存储/设置服务初始化正常。**真实对话回归已于 2026-10-20 确认**：`ai-service_20261020.log`（00:42:46）4 组入参/出参完整、三类尾部标签齐全、零 error、零已删模块引用、通配符替换正常。
+- **经验教训**：`.learnings/LEARNINGS.md` LRN-20261019-022（零引用扫描必须覆盖 `.bat/.sh/.json` 等非源码文件，否则误删活跃运行时目录）；`AGENTS.md`《废弃代码自检规则》补充「引用扫描必须覆盖全部文件类型」。
+
+## [审计·死代码] - 2026-10-19 - 全项目历史遗留死代码审计 + 清除整改清单（Spec: audit-legacy-dead-code-and-output-remediation-list）
+
+- **性质**：**只读审计**——未删除、未改动任何代码或数据。产出一份整改清单供后续逐项确认后执行。
+- **方法**：mtime 反查 + 零外部引用扫描（src 全部 735 个 `.ts/.tsx` 拼接语料，逐个统计文件名主干出现次数）+ 活跃替换对比。命中 105 个零引用文件，其中 93 个是 `__tests__/*.test.ts`（vitest 按路径约定发现，**非死代码**），真实候选 12 个。
+- **高可信度死代码（零引用 + 明确活跃替换）**：`AgentQuestionModal.tsx/.css`（已从 AgentDialogueModal 移除，CODE_WIKI:1973-1982 记载文件未删）、`WorldBook/WorldBookEntryList.tsx`（→ WorldBookEntryTable/WorldBookManager）、`Common/ChatMessageList/ChatStreamRenderer.tsx`（→ ChatMessageList.tsx）、`agent/llm/{mediaCodec,multimodalMessage,streamAdapter}.ts`（→ llmProvider.ts）、`renderer/hooks/useModal.ts`。
+- **中可信度**：`RerankerWorkerService.ts`、`useSettingChanged.ts`、`Creative/WorldBookEditor.tsx`、无引用的临时目录 `.runtime/`(92MB)/`.tmp-card-data/`/`.dbg/`、`release/`(1040MB)、`scripts/` 一次性生成物、根目录 `debug-config-panel-scroll.md`。
+- **低可信度（默认保留）**：`perfBaseline.ts`、`png-modules.d.ts`、`vitest.debug.*`、`src/main/debug/*.debug.test.ts`、`build/*.png`、`package/*.tar.gz`、`dist/`、活跃数据根、`sillytavern-source`、`android-client`。
+- **关键结论**：`__tests__/*.test.ts` 天然零外部引用，**不可**作死代码判据。删除执行须另立 Spec 并逐项复核证据。
+- **产出**：[docs/屎山代码清除整改清单.md](file:///g:/AI/creative-cafe/docs/屎山代码清除整改清单.md)、`CODE_WIKI.md` §52。
+
+## [重构·提示词管线] - 2026-10-19 - 移除死管线 + 通配符/引擎 sp 注入统一（Spec: unify-prompt-injection-and-remove-dead-pipeline）
+
+- **背景**：对话提示词管线存在多版本并存、无统一抽象的历史遗留——休眠的 `CharacterDialogueChat.hooks.new.ts` + 整套 `pipeline/`（DialoguePipeline/PromptComposer/Provider/Plugin/Task，50 文件）从未接线、无任何组件 import，而活跃路径 `hooks.ts` 直接拼接；`{{char}}`/`{{user}}` 通配符存在三层三语义（`replaceVariables` 保留字面 / `hooks.ts replaceWildcards` 替换 / `AIService.enrichSystemPrompt` 正则反推），引擎 `system_prompt` 被 `hooks.ts` 与 `AIService.enrichSystemPrompt` 重复注入。近几轮修复反复失效的根因即此"多逻辑混乱 + 无单一注入点"。
+- **清理死代码**：删除 `hooks.new.ts` + `pipeline/` 全目录（50 文件）。唯一被活跃 `hooks.ts` 引用的纯函数 `buildForbiddenWordsPrompt` 迁移到 `forbiddenWordsPrompt.ts`（含单测迁移），再删除 `ForbiddenWordsPromptProvider` 类与其余 Provider/Plugin/Task。
+- **统一 `{{char}}`/`{{user}}` 语义**：统一为「发送前替换变量」。`hooks.ts replaceWildcards` 为渲染进程单一权威替换点；`replaceVariables` 对未声明 `{{char}}` 保持 `return match`（保留待下游替换）；`AIService.enrichSystemPrompt` 仅对主进程 `config.systemPrompt` 跨进程副本做正则反推兜底。三处不再是独立语义，是同一「替换变量」语义下按进程边界的分工。
+- **引擎 sp 单一注入**：引擎 sp 由渲染进程单一注入，`AIService.enrichSystemPrompt` 的 prepend 降级为「调用方已注入则 `startsWith` 跳过」的兜底去重。
+- **AGENTS.md 三约束**：废弃代码自检规则、更新日期注释规则、删除/重构后必须 TRAE-debugger 验证（日志/断言/截图）。
+- **验证**：`tsc --noEmit` 改动文件零新增错误、无残留 import；`forbiddenWordsPrompt.test.ts` 11/11 通过；dev server 重启应用启动无崩溃、无对已删模块的运行时引用报错。真实对话日志验证待用户发起。
+- **详见**：`CODE_WIKI.md` §51 补充 2。
+
+## [缺陷修复·提示词] - 2026-10-19 - 对话提示词通配符失效 + 状态更新标签丢失（Spec: fix-dialogue-wildcard-and-state-update-tags）
+
+- **背景**：排查 `logs/ai-service/ai-service_20261019_134440.log` 发现对话提示词存在三处异常：①`你正在扮演  这个角色`（角色名缺失、双空格）；②`<<<STATE_UPDATE>>>` 状态更新标签丢失（但表情/选项正常返回）；③基础提示词"You are a writer..."重复 3 次。
+- **问题 1（通配符失效）根因**：`promptTemplateService.replaceVariables` 把**未声明**的 `{{char}}`/`{{user}}` 落到兜底分支 `return ''` 清空——但它们是**故意留给模型看到的字面通配符**（模板写明"{{char}} 代表 {{char_name}}"），只有 `{{char_name}}`/`{{user_name}}` 才是待替换变量。
+  - **修复**：`replaceVariables` 未命中已声明变量时 `return match`（原样保留字面量）而非 `return ''`；已声明变量仍走 `defaultValue`/留空原逻辑。`creative-chat.dialogue` 模板 `你正在扮演 {{char}}` 改为 `你正在扮演 {{char_name}}`（角色名直接呈现）。回退硬编码模板不经 replaceVariables、本就保留 `{{char}}`，不受影响。
+- **问题 2（STATE_UPDATE 丢失）根因（⚠️ 非初判）**：初判"状态更新指令在系统提示词中部不突出"，但真实根因是 `CharacterDialogueChat.hooks.ts`（活跃对话路径）在**最后一条 user 消息末尾的`【系统提醒】`只提了表情+选项、漏了 STATE_UPDATE**——推理模型遵循最近一条消息的线索，故只输出表情+选项、丢掉 STATE_UPDATE。
+  - **修复**：把`【系统提醒】`按「回复末尾标签顺序」重建——STATE_UPDATE → 选项（辅助模式开启时）→ 表情，只列实际启用标签，明确按序逐行输出；判定沿用 `promptType==='dialogue' && stateDefsForRound.length>0`。同时 `buildStateUpdateInstruction` 强化到与表情/选项同等突出度（加"必须"）。
+- **问题 3（基础提示词重复 3 次）判定为数据问题**：`activeEngine.system_prompt`（引擎全局设置）在 hooks.ts 仅 prepend 一次，"You are a writer..." 全仓库仅出现在 docs/test 数据、代码默认模板不含——**是引擎 `system_prompt` 字段被存了 3 份**。不改代码，需用户在设置里编辑该引擎的 `system_prompt` 去重。
+- **验证**：`tsc --noEmit` 本次改动 3 文件零新增错误（其余 561 为基线预存）；`dialogueRules.statePrompt.test.ts` 15/15 通过；dev server 已重启生效。**真实对话日志验证待用户发起一条对话后确认**（入参 `你正在扮演 Ceroba 这个角色`、`{{char}}` 保留字面、出参含 `<<<STATE_UPDATE>>>` 且表情/选项仍在）。
+- **经验教训**：`.learnings/LEARNINGS.md` LRN-20261019-016/017/018（通配符 vs 变量混淆 / 尾部标签遵从度 / 日志驱动排查）；详见 `CODE_WIKI.md` 相应增量条目。
+
+## [缺陷修复·日志优化] - 2026-10-19 - AIService 补全 AI 引擎请求日志（修复主对话 agent 模式零日志、对话请求不落盘）
+
+- **背景**：排查「对话日志未持久化」发现——主对话走 **agent 模式**（`agent:run` → AgentLifecycle → `AIService.streamChatAPI`，主进程**直接 fetch**），**完全绕过 ai-handler（`ai:request`）**；而 `src/main/services/AIService.ts` 此前**连 logger 都没导入、零日志**。导致对话及世界书/剧情检查/质检/风格学习等所有走 AIService 的主进程 AI 请求，完整入参/出参从未落盘，无法排查参数/管线问题。
+- **修复**：给 `AIService.streamChatAPI`（流式）/ `callChatAPI`（非流式）补上**与 ai-handler 完全统一格式**的「完整入参 + 完整出参 + 精简统计」日志（新 logger 模块 `ai-service`，写入 `logs/ai-service/`）：
+  - `▶ 入参 | POST <url> | model=<m> | streaming=<b>` + 完整美化 JSON 请求体（不截断，`api_key` 脱敏为 `[REDACTED]`）
+  - `◀ 出参 | AI完整回复（N 字符）` + 完整回复内容（流式=累加后完整文本；非流式=content；均不截断）
+  - `统计 | status=<s> | ttfb=<ms> | total=<ms> | gen=<ms> | finish=<reason> | attempts=<n>`（流式）/ `status/total/bytes`（非流式）
+  - 错误路径：`请求失败`（含 status + 响应体）、`流请求最终失败`、`请求被中止`、瞬时错误`准备重试`；入参在重试循环外记一次，统计带 attempts 反映实际尝试次数
+- **两套 AI 路径日志现状**：ai-handler（`ai:request` 代理路径，渲染端功能）+ AIService（agent 模式 + 主进程服务）**现已均记录完整入参/出参/统计**，格式统一可对照排查。
+- **验证**：`tsc --noEmit` 本次文件零新增错误；dev server 重启后主进程正常初始化存活；待用户发起一条对话后确认 `logs/ai-service/` 落盘
+- **详见**：`CODE_WIKI.md` §50（含 §50 补充：AIService 路径）
+
+## [缺陷修复·日志优化] - 2026-10-19 - ai-handler 请求日志收敛（移除原始 SSE 噪音、出参取消截断、每请求收敛为入参/出参/统计三类）
+
+- **背景**：`ai-handler`（`src/main/ipc/handlers/aiHandlers.ts`）设计初衷是记录每次请求 AI 引擎的**完整输入与完整输出**，便于排查参数/管线问题。但实际实现每次流式请求都把**原始 SSE 分片（`data: {...}`，最多 50KB）以 INFO 级落盘**，而真正有意义的 AI 回复反而被**截断到 20KB**——日志塞满传输层噪音、打满 10MB 轮转，完整入参/出参被稀释甚至丢失，偏离设计初衷。
+- **修复（Spec: fix-ai-handler-request-logging）**：
+  - 移除流式成功路径 INFO 级"流式响应原始数据"（50KB SSE 分片）落盘；原始数据仅在**解析失败错误路径**保留（截断 50KB + 总长度）用于诊断
+  - 流式/非流式**出参取消 20KB 截断**，完整记录 AI 回复（流式=所有 `delta.content` 累加后的完整文本；非流式=美化 JSON 的完整 `data`）
+  - 移除无意义的 `parsedData`（SSE 最后一个分片行，实为单个增量片段）字段
+  - 冗余/噪音日志收敛：入参处 `请求头`/`请求体摘要`（debug）合并为 1 条完整入参；删除 `开始读取流式响应数据...`、`正在发送流式请求`、`正在发送请求`、`收到响应，状态码`、`流式数据读取完成`，统计合并为 1 条精简统计
+  - 每次请求统一收敛为 **1 条完整入参 + 1 条完整出参 + 1 条精简统计**，均带 `requestId` 关联
+- **日志格式**（直观可检索）：
+  - `▶ 入参 | POST <url> | model=<m> | streaming=<b> | timeout=<t>` + 完整美化 JSON 请求体
+  - `◀ 出参 | AI完整回复（N 字符）` + 完整回复内容（不截断）
+  - `统计 | status=<s> | ttfb=<ms> | stream_read=<ms> | total=<ms> | chunks=<n> | bytes=<n> | backpressure_pauses=<n>`
+- **验证**：`tsc --noEmit` 本次文件零新增错误（其余为基线预存错误）；解析失败错误路径仍保留原始数据（截断）+ 总长度；超长回复（>20KB）完整落盘无截断标记
+- **详见**：`CODE_WIKI.md` §50；`.trae/specs/fix-ai-handler-request-logging/`
+
 ## [重大重构] - 2026-10-07 - 移除写作模式 1.0（V2 已达生产就绪，V1 整体下线）
 
 - **背景**：写作模式 2.0（`src/renderer/components/Creative/WritingModeV2/`）已开发完成并达到生产就绪状态，写作模式 1.0（`src/renderer/components/Creative/WritingMode/`）整体移除

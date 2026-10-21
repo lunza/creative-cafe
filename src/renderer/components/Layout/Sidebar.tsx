@@ -6,7 +6,6 @@ import {
 } from '@ant-design/icons';
 import { useUIStore } from '../../stores/uiStore';
 import { useSettingStore } from '../../stores/settingStore';
-import { AppSetting } from '../../settings';
 import { getMenuRoutes, RouteConfig } from '../../routeConfig';
 import { useAgentMode } from '../../hooks/useAgentMode';
 import './Sidebar.css';
@@ -54,6 +53,15 @@ const Sidebar: React.FC = () => {
   const debugMode = setting?.debugMode || false;
   const { isActive: isAgentModeActive } = useAgentMode();
 
+  // [2026-10-20] 应用版本号单一真源 = package.json（经 app:getVersion IPC 读取）。
+  // 原实现读硬编码的 AppSetting.version（长期停留在 1.0.0，与打包版本漂移），已废弃。
+  const [appVersion, setAppVersion] = React.useState('');
+  React.useEffect(() => {
+    window.electronAPI?.app?.getVersion()
+      .then(setAppVersion)
+      .catch(() => setAppVersion(''));
+  }, []);
+
   const menuRoutes = getMenuRoutes(debugMode);
   // Agent 模式关闭时隐藏智能体中心菜单
   const visibleRoutes = menuRoutes.filter(route => route.key !== 'agent-center' || isAgentModeActive);
@@ -88,7 +96,7 @@ const Sidebar: React.FC = () => {
         <Tooltip
           title={
             <div>
-              <p>Creative-Cafe: v{AppSetting.version}</p>
+              <p>Creative-Cafe: v{appVersion}</p>
             </div>
           }
           placement="right"
@@ -97,7 +105,7 @@ const Sidebar: React.FC = () => {
             {!sidebarCollapsed && (
               <>
                 <h2 style={{ color: isDark ? '#40a9ff' : '#1890ff', marginBottom: 0 }}>Creative-Cafe</h2>
-                <span style={{ fontSize: 11, color: isDark ? '#888' : '#999', fontWeight: 400, marginLeft: 4 }}>v{AppSetting.version}</span>
+                <span style={{ fontSize: 11, color: isDark ? '#888' : '#999', fontWeight: 400, marginLeft: 4 }}>v{appVersion}</span>
               </>
             )}
           </div>
