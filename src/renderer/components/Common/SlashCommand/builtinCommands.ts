@@ -9,6 +9,7 @@ export interface SlashCommandCallbacks {
   onPolish?: () => void;
   onAIReply?: () => void;
   onClear?: () => void;
+  onRollDice?: () => void;
   onModelChange?: (model: string) => void;
   onHelp?: () => void;
 }
@@ -80,5 +81,12 @@ export function registerBuiltinCommands() {
     description: '清空当前对话',
     requireConfirm: true,
     handler: () => callbacksRef.onClear?.(),
+  });
+
+  slashCommandRegistry.register({
+    name: 'roll',
+    description: '掷一次 1-100 判定点数（下一条消息生效）',
+    aliases: ['check', '鉴定', '掷点'],
+    handler: () => callbacksRef.onRollDice?.(),
   });
 }

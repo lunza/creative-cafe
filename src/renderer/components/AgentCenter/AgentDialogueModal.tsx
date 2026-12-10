@@ -16,7 +16,9 @@
  *  - 头部功能标识（人格/辅助模式标签）
  */
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { Modal, Tooltip, message } from 'antd';
+import { Tooltip, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   SendOutlined, StopOutlined, RobotOutlined, ThunderboltOutlined,
   LoadingOutlined, VerticalAlignBottomOutlined, BulbOutlined,

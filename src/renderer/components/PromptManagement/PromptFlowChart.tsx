@@ -2,9 +2,9 @@ import React, { useMemo, useState, useEffect } from 'react';
 import { Empty, Button, Space, Typography } from 'antd';
 import { ZoomInOutlined, ZoomOutOutlined, UndoOutlined } from '@ant-design/icons';
 import type { PromptTemplate, PromptPart, PromptVariable } from '../../../shared/types/promptTemplate.types';
-// Spec: settings-feature-optimization-report / N6, M-17（统一封装）
-import { getSettingAPI } from '../../services/settingServiceClient';
 import { useUIStore } from '../../stores/uiStore';
+import { useSettingStore } from '../../stores/settingStore';
+import type { AppSetting as AppSettingType } from '../../types/setting';
 
 interface PromptFlowChartProps {
   template: PromptTemplate;
@@ -57,20 +57,13 @@ const truncateText = (text: string, maxLen: number = 22): string => {
   return text.slice(0, maxLen) + '...';
 };
 
-const loadEngineSystemPrompt = async (): Promise<string> => {
-  try {
-    // Spec: settings-feature-optimization-report / N6, M-17（统一封装）
-    const result = await getSettingAPI()?.load() ?? { success: false, error: 'setting API 不可用' };
-    if (result.success && result.setting) {
-      const engines = result.setting.aiEngines || [];
-      const activeEngineId = result.setting.activeEngineId;
-      // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底，
-      // 与 Preview 行为统一，避免无活跃引擎时误显示第一个引擎的提示词）
-      const activeEngine = engines.find((e: any) => e.id === activeEngineId);
-      return activeEngine?.system_prompt?.trim() || '';
-    }
-  } catch {}
-  return '';
+// 【页面进入性能】改为复用 settingStore 的全局设置，不再每个组件各发一次 setting:load
+const getEngineSystemPrompt = (setting: AppSettingType | null): string => {
+  const engines = setting?.aiEngines || [];
+  // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底，
+  // 与 Preview 行为统一，避免无活跃引擎时误显示第一个引擎的提示词）
+  const activeEngine = engines.find((e: any) => e.id === setting?.activeEngineId);
+  return activeEngine?.system_prompt?.trim() || '';
 };
 
 interface NodePosition {
@@ -86,10 +79,11 @@ const PromptFlowChart: React.FC<PromptFlowChartProps> = ({ template }) => {
   const COLORS = (theme === 'dark' ? COLORS_DARK : COLORS_LIGHT) as typeof COLORS_LIGHT;
   // 【P3 修复 UI-06/O-15】缩放：变量多时图过宽溢出，支持缩放查看全貌
   const [zoom, setZoom] = useState(1);
+  const setting = useSettingStore(s => s.setting);
   const [engineSystemPrompt, setEngineSystemPrompt] = useState('');
   useEffect(() => {
-    loadEngineSystemPrompt().then(setEngineSystemPrompt);
-  }, []);
+    setEngineSystemPrompt(getEngineSystemPrompt(setting));
+  }, [setting]);
 
   const { variables, parts } = useMemo(() => {
     const sortedParts = [...template.parts].sort((a, b) => a.order - b.order);

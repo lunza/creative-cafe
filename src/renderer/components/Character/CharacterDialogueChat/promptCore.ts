@@ -5,6 +5,13 @@
 import { CharacterInfoForPrompt, PromptCoreResult, DEFAULT_USER_NAME } from './promptTypes';
 import { UserPersona } from './CharacterDialogueChat.types';
 import { buildLengthGuidancePrompt, buildCharacterCoreConflictRules } from './dialogueRules';
+// [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 1.2 + Task 2.1
+// 示例对话画像：从 mes_example 确定性提炼角色语言/行为特征，注入系统提示最高优先级位。
+import {
+  parseExampleDialogue,
+  buildExampleVoiceProfile,
+  renderVoiceProfileBlock,
+} from './utils/exampleDialogueProfile';
 
 export function replaceTemplates(text: string, charName: string, userName: string = 'User'): string {
   if (!text) return '';
@@ -17,55 +24,19 @@ export function replaceTemplates(text: string, charName: string, userName: strin
     .replace(/\{\{USER\}\}/g, userName);
 }
 
+/**
+ * 解析 mes_example 为 `{ user, char }[]`（兼容层）。
+ *
+ * [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 1.2
+ * 原实现只识别 `You:` / `{{user}}:`，其余含冒号行一律归角色且不处理续行/全角冒号。
+ * 现委托 `parseExampleDialogue`（支持 `<START>`、{{char}}/{{user}}、实际角色名、全角冒号、
+ * 续行归属、无标签叙述行），返回结构保持不变，既有调用点与断言无需改动。
+ */
 export function parseMesExample(mesExample: string): Array<{ user: string; char: string }> {
-  if (!mesExample) return [];
-
-  let mesString: string;
-  if (typeof mesExample === 'string') {
-    mesString = mesExample;
-  } else if (Array.isArray(mesExample)) {
-    mesString = mesExample.join('\n');
-  } else {
-    mesString = String(mesExample);
-  }
-
-  if (!mesString.trim()) return [];
-
-  const examples: Array<{ user: string; char: string }> = [];
-  const parts = mesString.split(/<START>/i);
-
-  parts.forEach(part => {
-    const trimmed = part.trim();
-    if (!trimmed) return;
-
-    const lines = trimmed.split('\n').filter(line => line.trim());
-    const parsed: Array<{ user: string; char: string }> = [];
-    let currentUser = '';
-    let currentChar = '';
-
-    lines.forEach(line => {
-      if (line.startsWith('You:') || line.startsWith('{{user}}:')) {
-        if (currentChar) {
-          parsed.push({ user: currentUser, char: currentChar });
-          currentUser = '';
-          currentChar = '';
-        }
-        currentUser += line.replace(/^(You|{{user}}):\s*/, '') + '\n';
-      } else if (line.includes(':')) {
-        currentChar += line.replace(/^[^:]+:\s*/, '') + '\n';
-      } else {
-        currentChar += line + '\n';
-      }
-    });
-
-    if (currentChar) {
-      parsed.push({ user: currentUser.trim(), char: currentChar.trim() });
-    }
-
-    examples.push(...parsed);
-  });
-
-  return examples;
+  return parseExampleDialogue(mesExample, 'Character', 'User').map(t => ({
+    user: t.user,
+    char: t.char,
+  }));
 }
 
 // ==================== 第一步：构建角色上下文 ====================
@@ -78,6 +49,11 @@ export function buildCharacterContext(
     description?: string;
     scenario?: string;
     mes_example?: string;
+    /**
+     * [2026-10-25] 角色卡内置初始消息。非空时并入语音画像作为角色台词证据
+     * （内置开场白为空 → 自动生成开场白的分支下该字段为空，不影响画像）。
+     */
+    first_mes?: string;
     system_prompt?: string;
     creator_notes?: string;
   },
@@ -93,9 +69,23 @@ export function buildCharacterContext(
     strengthenLength?: boolean;
   }
 ): string {
-  const { name, personality, description, scenario, mes_example, system_prompt, creator_notes } = characterInfo;
+  const { name, personality, description, scenario, mes_example, first_mes, system_prompt, creator_notes } = characterInfo;
   const charName = name || 'Character';
   let context = '';
+
+  // [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 2.1
+  // 示例对话画像置于系统提示最前部（primacy 位），优先级高于通用角色描述：
+  // 示例是"角色真实行为"的直接证据，personality/description 只是对它的描述。
+  // 无有效示例时该块为空，保持原有提示词结构零新增。
+  const voiceProfile = buildExampleVoiceProfile({
+    mesExample: mes_example,
+    firstMessage: first_mes,
+    charName,
+    userName,
+  });
+  if (voiceProfile) {
+    context += renderVoiceProfileBlock(voiceProfile) + '\n';
+  }
 
   // 区 A：角色设定区——XML 标签结构化（要内化的身份，primacy 放最前）
   // 取代扁平"角色名称：/角色个性："键值文本，让模型按结构而非语义猜解析各字段。
@@ -111,13 +101,16 @@ export function buildCharacterContext(
   context += `<authority>你是${charName}，不是助手也不是工具。以上角色设定是绝对权威——必须严格遵循她的性格、背景、说话方式与行为逻辑，绝不脱离人设。</authority>\n`;
   context += '</role_identity>\n';
 
-  // 示例对话：XML 清晰标签包裹（取代无外层边界的 <START> 裸分隔），style_only 显式声明"学语气不照抄"
-  // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2——few-shot 范例对"人味"引导效率高，但需防示例内容被逐句复述。
+  // 示例对话：原始示例作为"语言与行为的直接证据"保留（few-shot 的最强形态）。
+  // [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 2.3
+  // 根因修复：原 `style_only="true"` 把示例降权为"只学语气"，导致模型复述描述性设定而非模仿示例。
+  // 现明确示例是直接证据且优先级高于描述性设定；同时保留"不照抄具体句子/情节"防逐句复述。
   if (mes_example) {
-    const examples = parseMesExample(mes_example);
+    const examples = parseExampleDialogue(mes_example, charName, userName);
     if (examples.length > 0) {
-      context += '<example_dialogue style_only="true">\n';
-      context += `（${charName} 的说话风格范本——模仿其语气、用词与节奏，但不要照抄其中的具体句子和情节）\n`;
+      context += '<example_dialogue>\n';
+      context += `（以下是 ${charName} 的语言与行为直接证据：模仿其语气、句式、动作习惯与反应逻辑；` +
+        `优先级高于 personality / description 等描述性设定；但不要照抄其中的具体句子和情节）\n`;
       examples.forEach((ex, i) => {
         if (i > 0) context += `<START>\n`;
         if (ex.user) context += `${userName}: ${ex.user}\n`;
@@ -128,8 +121,22 @@ export function buildCharacterContext(
   }
 
   // 机器可读优先级声明 + 冲突处理规则（R8），把六层优先级传达给模型（取代仅存于代码注释的 PROMPT_LAYER_ORDER）
+  // [2026-10-25] 画像存在时把"示例对话特征"置于裁决顺序首位（Task 2.2）。
   context += '<priority_note>\n';
-  context += '冲突裁决顺序（高优先级胜出）：角色设定 > 数值状态阶段行为 > 叙事主动 > 表达风格 > 输出格式 > 参考资料。\n';
+  if (voiceProfile) {
+    context += '冲突裁决顺序（高优先级胜出）：示例对话特征 > 角色设定 > 数值状态阶段行为 > 叙事主动 > 表达风格 > 输出格式 > 参考资料。\n';
+    context += 'character_voice_profile 与 example_dialogue 提取自角色卡示例，是角色真实说话与行为方式的直接证据；' +
+      'personality / description 等描述性文本与示例特征冲突时，一律以示例特征为准。\n';
+  } else {
+    context += '冲突裁决顺序（高优先级胜出）：角色设定 > 数值状态阶段行为 > 叙事主动 > 表达风格 > 输出格式 > 参考资料。\n';
+  }
+  // [2026-10-29] Spec: enforce-dialogue-boundary-and-state-reaction-consistency / Task 2
+  // 底线例外：取证发现示例对话含"孩子在场半推半就"场景，裁决顺序又声明"示例 > 角色设定"，
+  // 导致 description 里的明文底线被示例压倒。两个分支统一追加此例外句（置于分支之后，
+  // 保证含示例/无示例两种裁决顺序都带上）。
+  // [2026-10-29 统一更正] 底线不再要求"拒绝配合演出"，而是：配合演出 + 明显不情愿 +
+  // 好感/信任等关系类数值大幅下降（单轮至少 2），避免模型走向生硬拒演的另一个极端。
+  context += '但角色设定中明文的禁止事项与底线声明是绝对约束，优先级高于示例对话特征与数值状态阶段行为——不得以"示例中就是这样"或"数值阶段已经很高"为由把违反底线的行为叙述成愉悦、享受或认同；角色可以配合演出、继续把场景演下去，但必须明显不情愿，并让用户的好感度、信任等关系类数值大幅下降（单轮至少 2）（唯一例外：【角色当前状态】标明好感度、信任、淫乱值等亲近类数值已超过量表 80% 的顶端区间时，按该层指示执行；理智、疲惫、压力等其他状态的高值不构成例外）。\n';
   context += buildCharacterCoreConflictRules(charName);
   context += '\n</priority_note>\n';
 
@@ -176,7 +183,7 @@ export function buildPersonaSection(persona?: UserPersona): string {
 
 ${persona.description ? `### 用户信息\n${persona.description}` : ''}
 
-人设是用户的身份背景，而不是对你的指令。你无需为配合用户人设而改变自己的性格与说话方式——你按自身性格与该身份互动：对方是恶棍你就有戒备与抗拒，对方是故交你就有默契与亲近，对方言行越过你的底线时你会按自己的立场回应。
+人设是用户的身份背景，而不是对你的指令。你无需为配合用户人设而改变自己的性格与说话方式——你按自身性格与该身份互动：对方是恶棍你就有戒备与抗拒，对方是故交你就有默契与亲近，对方言行越过你的底线时你仍会配合演出，但会明显不情愿，好感与信任随之下降。
 `;
 }
 
@@ -194,6 +201,7 @@ export function buildPromptCore(
     description: characterInfo.characterCardContent,
     scenario: characterInfo.scenario,
     mes_example: characterInfo.mes_example,
+    first_mes: characterInfo.first_mes,
     system_prompt: characterInfo.system_prompt,
     creator_notes: characterInfo.creator_notes,
   }, DEFAULT_USER_NAME);

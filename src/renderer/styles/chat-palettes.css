@@ -9,8 +9,9 @@
       - `.chat-palette`（映射层，只写一次）：把核心色 `--pal-*` 派生成全部
         `--chat-*` / `--config-panel-*` 变量，透明度用 color-mix 现算
         （Electron 33 / Chromium 130 已支持）。
-      - `.chat-palette--<id>`（配色层）：只声明 13 个核心色。
-      这样加一套新配色只需 13 行，不必复制 70+ 个变量。
+      - `.chat-palette--<id>`（配色层）：只声明核心色（[2026-10-25] 由 13 增至 15，
+        新增 `--pal-solid`/`--pal-solid-2`：承载白字的实心色，按 WCAG 对比度 ≥4.5 校准）。
+      这样加一套新配色只需十几行，不必复制 70+ 个变量。
    3. 亮/暗两套：`.chat-palette--x` 为亮色，`.dark .chat-palette--x` 为暗色，
       后者特异性更高故暗色下必然生效。
    4. 语义色（error 红 / organizing 琥珀）刻意不参与换色，避免破坏语义。
@@ -54,10 +55,12 @@
   --chat-scrollbar-thumb-hover: color-mix(in srgb, var(--pal-text) 34%, transparent);
 
   /* --- 气泡（用户 / 助手） --- */
-  --chat-bubble-user-bg: linear-gradient(135deg, var(--pal-primary) 0%, var(--pal-primary-2) 100%);
+  /* [2026-10-25] 用户气泡改用 --pal-solid*（按白色正文对比度 ≥4.5 校准过的实心色），
+     原先直接用 --pal-primary 渐变时，sage/sepia/slate 主题白字对比度仅 2.2-2.9:1（看不清）。 */
+  --chat-bubble-user-bg: linear-gradient(135deg, var(--pal-solid) 0%, var(--pal-solid-2) 100%);
   --chat-bubble-user-color: #ffffff;
-  --chat-bubble-user-shadow: 0 4px 12px color-mix(in srgb, var(--pal-primary) 30%, transparent);
-  --chat-bubble-user-shadow-hover: 0 6px 16px color-mix(in srgb, var(--pal-primary) 40%, transparent);
+  --chat-bubble-user-shadow: 0 4px 12px color-mix(in srgb, var(--pal-solid) 30%, transparent);
+  --chat-bubble-user-shadow-hover: 0 6px 16px color-mix(in srgb, var(--pal-solid) 40%, transparent);
   --chat-bubble-assistant-bg: var(--pal-surface);
   --chat-bubble-assistant-color: var(--pal-text);
   --chat-bubble-assistant-shadow: 0 2px 8px color-mix(in srgb, var(--pal-text) 7%, transparent);
@@ -108,8 +111,9 @@
   --chat-header-persona-text: var(--pal-text);
 
   /* --- 发送按钮 --- */
-  --chat-send-btn-bg: linear-gradient(135deg, var(--pal-primary) 0%, var(--pal-primary-2) 100%);
-  --chat-send-btn-shadow: 0 4px 12px color-mix(in srgb, var(--pal-primary) 38%, transparent);
+  /* [2026-10-25] 与用户气泡一致，改用白字安全的 --pal-solid*，避免浅色主题下白图标对比不足 */
+  --chat-send-btn-bg: linear-gradient(135deg, var(--pal-solid) 0%, var(--pal-solid-2) 100%);
+  --chat-send-btn-shadow: 0 4px 12px color-mix(in srgb, var(--pal-solid) 38%, transparent);
   --chat-send-btn-disabled-bg: color-mix(in srgb, var(--pal-text) 8%, transparent);
   --chat-send-btn-disabled-border: var(--pal-border-strong);
 
@@ -164,7 +168,7 @@
   --config-panel-button-bg: color-mix(in srgb, var(--pal-text) 6%, transparent);
   --config-panel-button-border: var(--pal-border-strong);
   --config-panel-button-hover: color-mix(in srgb, var(--pal-text) 10%, transparent);
-  --config-panel-button-active-bg: var(--pal-primary);
+  --config-panel-button-active-bg: var(--pal-solid);
   --config-panel-button-active-text: #ffffff;
   --config-panel-button-active-shadow: 0 2px 8px color-mix(in srgb, var(--pal-primary) 35%, transparent);
   /* [2026-10-20] 补齐的 config-panel token 也纳入映射（此前全项目无定义，导致兜底 hex 生效） */
@@ -211,9 +215,13 @@
   --pal-area-bg-2: #e8eaf0;
   --pal-surface: #ffffff;
   --pal-text: #1a1a2e;
-  --pal-text-2: #6b7280;
+  /* [2026-10-25] 次要文字/用户名色加深到 ≥4.6:1（原 4.02 在 #e8eaf0 上偏淡） */
+  --pal-text-2: #616874;
   --pal-primary: #6366f1;
   --pal-primary-2: #8b5cf6;
+  /* [2026-10-25] 白字安全实心色（白色正文对比度 ≥4.6）：用于用户气泡/发送按钮/选中按钮 */
+  --pal-solid: #5e61e5;
+  --pal-solid-2: #8457ea;
   --pal-accent: #7c3aed;
   --pal-accent-2: #4f46e5;
   --pal-dialogue: #b45309;
@@ -229,6 +237,8 @@
   --pal-text-2: #9ca3af;
   --pal-primary: #6366f1;
   --pal-primary-2: #8b5cf6;
+  --pal-solid: #5e61e5;
+  --pal-solid-2: #8457ea;
   --pal-accent: #a78bfa;
   --pal-accent-2: #818cf8;
   --pal-dialogue: #f0b670;
@@ -243,11 +253,13 @@
   --pal-area-bg-2: #e4eae2;
   --pal-surface: #fbfcfa;
   --pal-text: #1f2620;
-  --pal-text-2: #6f7a70;
+  --pal-text-2: #5e685f;
   --pal-primary: #5b8266;
   --pal-primary-2: #7fa08c;
+  --pal-solid: #45634e;
+  --pal-solid-2: #617a6a;
   --pal-accent: #3f6b51;
-  --pal-accent-2: #4a7a5e;
+  --pal-accent-2: #436f56;
   --pal-dialogue: #96681f;
   --pal-action-color: #4a6a7a;
 }
@@ -261,6 +273,8 @@
   --pal-text-2: #93a397;
   --pal-primary: #6f9c80;
   --pal-primary-2: #8bb59a;
+  --pal-solid: #4b6a57;
+  --pal-solid-2: #5f7b69;
   --pal-accent: #a5c9b0;
   --pal-accent-2: #8bb59a;
   --pal-dialogue: #e0b878;
@@ -275,11 +289,13 @@
   --pal-area-bg-2: #efe5d4;
   --pal-surface: #fffaf0;
   --pal-text: #3a3126;
-  --pal-text-2: #8a7c68;
+  --pal-text-2: #6c6151;
   --pal-primary: #b08968;
   --pal-primary-2: #c9a887;
-  --pal-accent: #8c6239;
-  --pal-accent-2: #a0703f;
+  --pal-solid: #765c46;
+  --pal-solid-2: #87715a;
+  --pal-accent: #825b35;
+  --pal-accent-2: #744f2b;
   --pal-dialogue: #9c5116;
   --pal-action-color: #7a5f4a;
 }
@@ -293,6 +309,8 @@
   --pal-text-2: #b3a48d;
   --pal-primary: #c9a887;
   --pal-primary-2: #dcc0a3;
+  --pal-solid: #776350;
+  --pal-solid-2: #827160;
   --pal-accent: #e0bd90;
   --pal-accent-2: #c9a887;
   --pal-dialogue: #e8a860;
@@ -307,11 +325,13 @@
   --pal-area-bg-2: #e3e8ee;
   --pal-surface: #fbfcfd;
   --pal-text: #1e2632;
-  --pal-text-2: #6b7889;
+  --pal-text-2: #5c6776;
   --pal-primary: #5b7b9e;
   --pal-primary-2: #7d9ab8;
+  --pal-solid: #465f7a;
+  --pal-solid-2: #60778e;
   --pal-accent: #46648a;
-  --pal-accent-2: #4f7398;
+  --pal-accent-2: #48698a;
   --pal-dialogue: #8a5a1d;
   --pal-action-color: #5c6b8a;
 }
@@ -325,6 +345,8 @@
   --pal-text-2: #92a2b6;
   --pal-primary: #7d9ab8;
   --pal-primary-2: #96b0cb;
+  --pal-solid: #54677b;
+  --pal-solid-2: #647688;
   --pal-accent: #a8c2da;
   --pal-accent-2: #96b0cb;
   --pal-dialogue: #e2b475;

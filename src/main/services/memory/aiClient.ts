@@ -13,6 +13,8 @@ import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
 import { addLog, AIProcessingResult } from './logger';
 import { callAIAPIWithFetch } from '../ai/aiHttpClient';
 import type { AIAPIConfig, AIAPIParams } from '../ai/aiHttpClient';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { buildChatCompletionsUrl } from '../../../shared/utils/apiUrl';
 
 /**
  * AI 引擎记录的最小结构（仅声明本模块实际访问的字段）。
@@ -52,10 +54,9 @@ export function buildOrganizeConfig(
     apiMode: config?.apiMode || 'chat_completion'
   };
 
-  let apiEndpoint = aiConfig.apiUrl;
-  if (!apiEndpoint.endsWith('/v1/chat/completions')) {
-    apiEndpoint += '/v1/chat/completions';
-  }
+  // [2026-11-29] 原实现只判「是否已含 /v1/chat/completions」，地址写成 .../proxy/v1 时会拼出
+  // /v1/v1/chat/completions（404）；统一走共享构建器
+  const apiEndpoint = buildChatCompletionsUrl(aiConfig.apiUrl);
 
   return { aiConfig, apiEndpoint };
 }

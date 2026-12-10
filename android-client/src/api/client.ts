@@ -38,6 +38,21 @@ export function normalizeServerAddress(input: string): string {
   if (!/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(s)) {
     throw new ApiError('parse', '地址格式无效，应为 host:port（例如 192.168.1.100:8787）');
   }
+  // [2026-12-07] 常见误填：0.0.0.0 是电脑端「监听所有网卡」的占位地址，不是可连接地址；
+  // localhost / 127.0.0.1 在手机上指向手机自己。二者都会表现为「连接超时/不可达」。
+  const host = s.split(':')[0].toLowerCase();
+  if (host === '0.0.0.0') {
+    throw new ApiError(
+      'parse',
+      '0.0.0.0 是电脑端监听地址，手机无法连接；请填写电脑的局域网 IP（如 192.168.1.100），可在电脑端启动日志「手机端请填写」处查看'
+    );
+  }
+  if (host === 'localhost' || host === '127.0.0.1') {
+    throw new ApiError(
+      'parse',
+      'localhost / 127.0.0.1 在手机上指向手机自身；请填写电脑的局域网 IP（如 192.168.1.100）'
+    );
+  }
   return s;
 }
 
@@ -148,33 +163,17 @@ export async function apiPut<T>(
   });
 }
 
-export async function apiDelete<T>(
-  baseUrl: string,
-  path: string,
-  opts: { timeoutMs?: number } = {}
-): Promise<T> {
-  return requestOnce<T>(baseUrl, path, {
-    method: 'DELETE',
-    timeoutMs: opts.timeoutMs ?? SLOW_TIMEOUT,
-  });
-}
-
 // ==================== 业务接口封装 ====================
 
 import type {
   CharacterSummary,
-  CharacterDetail,
-  CharacterCardEditData,
-  CharacterWorldBookRelation,
-  WorldBookSummary,
   ChatMessage,
   ExpressionEntry,
   SessionConfig,
   PersonaSummary,
-  KnowledgeScope,
-  ImageAttachment,
   ImageGenResponse,
   MemoryTableData,
+  NarrativeMemoryData,
 } from '../types';
 
 export interface HealthInfo {
@@ -251,8 +250,29 @@ export function rollbackChat(
   baseUrl: string,
   characterId: string,
   messageId: string
-): Promise<{ success: boolean; content: string; removedCount: number }> {
-  return apiPost<{ success: boolean; content: string; removedCount: number }>(
+): Promise<{
+  success: boolean;
+  content: string;
+  removedCount: number;
+  /** 叙事记忆回退结果（记忆模式为 narrative 时返回；Spec: improve-mobile-chat-memory-parity） */
+  memoryRollback?: {
+    deletedEvents: number;
+    restoredFacts: number;
+    removedFacts: number;
+    deletedArcs: number;
+  };
+}> {
+  return apiPost<{
+    success: boolean;
+    content: string;
+    removedCount: number;
+    memoryRollback?: {
+      deletedEvents: number;
+      restoredFacts: number;
+      removedFacts: number;
+      deletedArcs: number;
+    };
+  }>(
     baseUrl,
     `/api/chats/${encodeURIComponent(characterId)}/rollback`,
     { messageId }
@@ -266,6 +286,7 @@ export function assetUrl(baseUrl: string, relativeUrl: string): string {
 
 // ==================== 会话配置 / 人设 / 图片 / 表格（Spec: fix-android-chat-feature-parity / Task 6） ====================
 
+/** 读取会话配置（手机端只读：仅用于驱动渲染，不再写入） */
 export function getSessionConfig(baseUrl: string, characterId: string): Promise<SessionConfig> {
   return apiGet<{ config: SessionConfig }>(
     baseUrl,
@@ -273,30 +294,10 @@ export function getSessionConfig(baseUrl: string, characterId: string): Promise<
   ).then(r => r.config);
 }
 
-/** PUT 会话配置（服务端字段级合并：请求中出现的白名单字段覆盖，其余保持） */
-export function putSessionConfig(
-  baseUrl: string,
-  characterId: string,
-  config: Partial<SessionConfig>
-): Promise<SessionConfig> {
-  return apiPut<{ config: SessionConfig }>(
-    baseUrl,
-    `/api/chats/${encodeURIComponent(characterId)}/session-config`,
-    config
-  ).then(r => r.config);
-}
-
 export function fetchPersonas(baseUrl: string): Promise<PersonaSummary[]> {
   return apiGet<{ personas: PersonaSummary[] }>(baseUrl, '/api/personas', {
     timeoutMs: SLOW_TIMEOUT,
   }).then(r => r.personas || []);
-}
-
-/** 知识库作用域清单（已向量化条目，供会话配置绑定选择） */
-export function fetchKnowledgeScopes(baseUrl: string): Promise<KnowledgeScope[]> {
-  return apiGet<{ scopes: KnowledgeScope[] }>(baseUrl, '/api/knowledge-scopes', {
-    timeoutMs: SLOW_TIMEOUT,
-  }).then(r => r.scopes || []);
 }
 
 /**
@@ -332,89 +333,17 @@ export function fetchMemoryTable(baseUrl: string, characterId: string): Promise<
   );
 }
 
-// ==================== 角色卡编辑（Spec: add-mobile-character-card-editor / Task 2.2） ====================
-
-/** 角色卡详情（含完整 data 与 worldBooks） */
-export function fetchCharacterCard(baseUrl: string, characterId: string): Promise<CharacterDetail> {
-  return apiGet<{ character: CharacterDetail }>(
-    baseUrl,
-    `/api/characters/${encodeURIComponent(characterId)}`,
-    { timeoutMs: SLOW_TIMEOUT }
-  ).then(r => r.character);
-}
-
-/** 更新角色卡字段（白名单字段级合并） */
-export function putCharacterCard(
-  baseUrl: string,
-  characterId: string,
-  patch: Partial<CharacterCardEditData>
-): Promise<void> {
-  return apiPut(baseUrl, `/api/characters/${encodeURIComponent(characterId)}/card`, patch);
-}
-
-/** 更换头像（base64 PNG 载体图） */
-export function putCharacterAvatar(
-  baseUrl: string,
-  characterId: string,
-  imageBase64: string
-): Promise<void> {
-  return apiPut(
-    baseUrl,
-    `/api/characters/${encodeURIComponent(characterId)}/avatar`,
-    { imageBase64 },
-    { timeoutMs: 30000 }
-  );
-}
-
-/** 新建角色卡（载体图 + 字段） */
-export function createCharacter(
-  baseUrl: string,
-  imageBase64: string,
-  fields: Partial<CharacterCardEditData>
-): Promise<{ id: string }> {
-  return apiPost<{ id: string }>(
-    baseUrl,
-    '/api/characters',
-    { imageBase64, fields },
-    { timeoutMs: 30000 }
-  );
-}
-
-/** 删除角色卡（仅删卡文件，对话历史不动） */
-export function deleteCharacter(baseUrl: string, characterId: string): Promise<void> {
-  return apiDelete<{ success: boolean }>(
-    baseUrl,
-    `/api/characters/${encodeURIComponent(characterId)}`
-  ).then(() => undefined);
-}
-
-/** 读世界书绑定 */
-export function getWorldBookRelations(
+/**
+ * 叙事记忆只读预览（Spec: improve-mobile-chat-memory-parity）
+ * 返回事件时间线 / 分层摘要 / 事实档案 / 统计；数据全部来自 PC 端 SQLite。
+ */
+export function fetchNarrativeMemory(
   baseUrl: string,
   characterId: string
-): Promise<CharacterWorldBookRelation[]> {
-  return apiGet<{ relations: CharacterWorldBookRelation[] }>(
+): Promise<NarrativeMemoryData> {
+  return apiGet<NarrativeMemoryData>(
     baseUrl,
-    `/api/characters/${encodeURIComponent(characterId)}/worldbook-relations`
-  ).then(r => r.relations || []);
-}
-
-/** 写世界书绑定（整组替换） */
-export function putWorldBookRelations(
-  baseUrl: string,
-  characterId: string,
-  relations: CharacterWorldBookRelation[]
-): Promise<void> {
-  return apiPut(
-    baseUrl,
-    `/api/characters/${encodeURIComponent(characterId)}/worldbook-relations`,
-    { relations }
+    `/api/chats/${encodeURIComponent(characterId)}/memory-narrative`,
+    { timeoutMs: SLOW_TIMEOUT }
   );
-}
-
-/** 世界书清单（供绑定选择） */
-export function fetchWorldbooks(baseUrl: string): Promise<WorldBookSummary[]> {
-  return apiGet<{ worldbooks: WorldBookSummary[] }>(baseUrl, '/api/worldbooks', {
-    timeoutMs: SLOW_TIMEOUT,
-  }).then(r => r.worldbooks || []);
 }

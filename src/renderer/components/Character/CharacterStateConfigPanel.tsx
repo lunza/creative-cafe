@@ -13,13 +13,21 @@
  * character_state 字段（character.setCharacterState）。
  */
 import React, { useState, useCallback } from 'react';
-import { Modal, Button, Input, InputNumber, Space, Tooltip, message, Tag, Checkbox, Radio, Segmented } from 'antd';
+import { Button, Input, InputNumber, Space, Tooltip, message, Tag, Checkbox, Radio, Segmented } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { PlusOutlined, DeleteOutlined, RobotOutlined, EditOutlined, BulbOutlined, AimOutlined } from '@ant-design/icons';
 import type { AIEngine } from '../../types/setting';
 import { sendAssistantAIStreamRequest } from '../../utils/characterAIUtils';
 import { AFFINITY_STATE_DEF } from '@shared/characterState/presets';
 import type { CharacterStateDef, StageDef } from '@shared/characterState/types';
 import { anchorForIndex, getScale, STAGE_COUNT, StateScale, DEFAULT_SCALE } from '@shared/characterState/stageCalc';
+// [2026-10-24] 「AI 定义角色初始值」实现抽出为共享模块，与首轮对话自动补全共用同一方法
+import { aiDefineInitialValues } from './characterInitialValuesAI';
+// [2026-11-30] 「AI 分析角色推荐状态」提示词构建（含用户引导语），纯函数便于单测
+import { buildStateRecommendPrompts, STATE_RECOMMEND_GUIDANCE_LIMIT } from './stateRecommendPrompts';
+// [2026-12-02] 20 阶段「AI 生成 / AI 润色」的用户自定义引导指令（仅本次有效）
+import { buildStageCustomInstructionSection, STAGE_CUSTOM_INSTRUCTION_LIMIT } from './stagePromptUtils';
 import { useSettingStore } from '../../stores/settingStore';
 
 /** 两种数值范围预设（对称型双极态度 / 绝对型单极量），添加自定义状态时供用户选择 */
@@ -131,53 +139,40 @@ const scaleFromType = (type: 'symmetric' | 'absolute'): StateScale => {
 };
 
 /**
- * 容错解析 AI 输出的初始值 JSON 对象 {key: number}，钳制进各状态范围并取整。
- * 只返回能匹配到已有状态键且为有限数字的项。
+ * 模块级 AI 生成 20 阶段定义（StageEditorModal 与「保存并生成阶段」循环共用）。
+ * 流式请求 → 解析 20 阶段 JSON → 失败返回 `{ stages: null, error }`。
+ *
+ * [2026-11-30] 由「失败返回 null」改为返回失败原因：此前引擎不可用/返回空内容时
+ * 只有内部日志，用户看到的是"按钮点了没反应"，误判为按钮失效。
  */
-function parseInitialValues(raw: string, defs: CharacterStateDef[]): Record<string, number> | null {
-  if (!raw) return null;
-  const stripped = raw.replace(/```json/gi, '').replace(/```/g, '').trim();
-  const start = stripped.indexOf('{');
-  const end = stripped.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) return null;
-  try {
-    const obj = JSON.parse(stripped.slice(start, end + 1));
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-    const result: Record<string, number> = {};
-    for (const def of defs) {
-      const sc = getScale(def);
-      const v = obj[def.key];
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        result[def.key] = Math.max(sc.min, Math.min(sc.max, Math.round(v)));
-      }
-    }
-    return Object.keys(result).length > 0 ? result : null;
-  } catch {
-    return null;
-  }
+interface StageGenerationOutcome {
+  stages: StageDef[] | null;
+  /** 失败原因（给用户看的简短文案）；成功时为 null */
+  error: string | null;
 }
 
-/**
- * 模块级 AI 生成 20 阶段定义（StageEditorModal 与「保存并生成阶段」循环共用）。
- * 流式请求 → 解析 20 阶段 JSON → 失败返回 null。锚点按传入 scale 计算。
- */
 async function aiGenerateStages(opts: {
   label: string;
   key: string;
   scale: StateScale;
   characterCardContext?: string;
   stageHint?: string;
+  /**
+   * [2026-12-02] 用户自定义引导指令（仅本次生成/润色有效，不持久化）。
+   * 与 stageHint 的分工：stageHint 定义「数值是什么」，本字段说明「这次怎么写」。
+   */
+  customInstruction?: string;
   /** 行为描述目标字数（有语义引导词时生效） */
   wordMin?: number;
   wordMax?: number;
   getActiveEngineConfig: () => AIEngine | null;
   addLog: (msg: string, level?: 'info' | 'error' | 'warn' | 'debug') => void;
-}): Promise<StageDef[] | null> {
-  const { label, key, scale, characterCardContext, stageHint, wordMin = 100, wordMax = 250, getActiveEngineConfig, addLog } = opts;
+}): Promise<StageGenerationOutcome> {
+  const { label, key, scale, characterCardContext, stageHint, customInstruction, wordMin = 100, wordMax = 250, getActiveEngineConfig, addLog } = opts;
   const engine = getActiveEngineConfig();
   if (!engine) {
     addLog(`[StateConfig] AI 生成「${label}」失败：未配置 AI 引擎`, 'error');
-    return null;
+    return { stages: null, error: '未配置 AI 引擎' };
   }
   const rangeDesc = `数值 ${scale.min} 到 ${scale.max}，每档 ${Math.round(scale.width)} 点共 20 阶段，阶段 1 锚点 ${anchorForIndex(1, scale)}，阶段 20 锚点 ${anchorForIndex(STAGE_COUNT, scale)}`;
   const contextDesc = characterCardContext
@@ -188,7 +183,7 @@ async function aiGenerateStages(opts: {
     : '';
   const systemPrompt = `你是角色数值状态阶段定义生成器。用户给出一个数值状态的名称，你要生成 20 个连续阶段的定义（${rangeDesc}），从最低阶段到最高阶段单调递进。请依据这个状态的实际含义、数值范围与用户提供的语义引导自然生成，不要套用任何预设模板、也不要参照其它类型状态的描述风格。
 
-${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
+${BEHAVIOR_RULES}${hintDesc}${contextDesc}${buildStageCustomInstructionSection(customInstruction)}`;
   const userPrompt = `数值状态：${label}（标识键：${key}）。请根据这个状态名称，生成该数值从最低到最高的 20 个阶段定义。`;
   let err: string | null = null;
   try {
@@ -202,17 +197,24 @@ ${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
       onError: (msg) => { err = msg; },
       onComplete: (full) => { if (full) finalText = full; },
     });
-    const text = finalText || acc;
+    const text = (finalText || acc).trim();
+    // [2026-11-30] 空回复单独提示：引擎/模型不可用时服务端常返回 200 + 空内容，
+    // 若只走「格式不符」会误导用户以为是自己填错了状态名。
+    if (!text) {
+      const reason = err || 'AI 返回空内容（激活引擎不可用，或模型名/API 地址配置错误）';
+      addLog(`[StateConfig] AI 生成「${label}」失败：${reason}`, 'error');
+      return { stages: null, error: reason };
+    }
     const parsed = parseStageJson(text, scale);
     if (!parsed) {
       addLog(`[StateConfig] AI 生成「${label}」解析失败，原始输出：${text.slice(0, 200)}`, 'warn');
-      return null;
+      return { stages: null, error: 'AI 输出格式不符，未能解析出 20 阶段 JSON' };
     }
-    return parsed;
+    return { stages: parsed, error: null };
   } catch (e) {
     const msg = err || (e instanceof Error ? e.message : String(e));
     addLog(`[StateConfig] AI 生成「${label}」异常：${msg}`, 'error');
-    return null;
+    return { stages: null, error: msg };
   }
 }
 
@@ -244,6 +246,8 @@ const StageEditorModal: React.FC<{
   const [stages, setStages] = useState<StageDef[]>(initial);
   const [aiLoading, setAiLoading] = useState(false);
   const [hint, setHint] = useState<string>(stageHint ?? '');
+  /** [2026-12-02] 自定义引导指令（仅本次弹窗有效；组件随 Modal destroyOnClose 卸载即清空） */
+  const [customInstruction, setCustomInstruction] = useState('');
   const [wordMin, setWordMin] = useState<number>(Number.isFinite(stageWordMin) ? stageWordMin! : 100);
   const [wordMax, setWordMax] = useState<number>(Number.isFinite(stageWordMax) ? stageWordMax! : 250);
 
@@ -306,16 +310,19 @@ const StageEditorModal: React.FC<{
   /** AI 生成：用户仅输入状态名称，AI 自动生成 20 阶段定义（参考角色卡 + 语义引导，支持 NSFW） */
   const handleAiGenerate = useCallback(async () => {
     setAiLoading(true);
-    const parsed = await aiGenerateStages({
-      label, key, scale, characterCardContext, stageHint: hint, wordMin, wordMax,
+    const { stages: parsed, error } = await aiGenerateStages({
+      label, key, scale, characterCardContext, stageHint: hint, customInstruction, wordMin, wordMax,
       getActiveEngineConfig, addLog,
     });
     setAiLoading(false);
     if (parsed) {
       setStages(parsed);
-      addLog(`[StateConfig] AI 生成「${label}」20 阶段定义成功`, 'info');
+      addLog(`[StateConfig] AI 生成「${label}」20 阶段定义成功${customInstruction.trim() ? `（自定义引导：${customInstruction.trim()}）` : ''}`, 'info');
+      return;
     }
-  }, [label, key, scale, characterCardContext, hint, wordMin, wordMax, getActiveEngineConfig, addLog]);
+    // [2026-11-30] 失败必须给用户可见反馈，否则表现为"点了没反应"
+    message.error(`AI 生成失败：${error ?? '未知错误'}`);
+  }, [label, key, scale, characterCardContext, hint, customInstruction, wordMin, wordMax, getActiveEngineConfig, addLog]);
 
   /** AI 润色：对现有 20 阶段定义原地优化（保留递进结构，提升描述具体度，支持 NSFW，参考角色卡） */
   const handleAiPolish = useCallback(async () => {
@@ -325,7 +332,7 @@ const StageEditorModal: React.FC<{
 2. 润色行为描述：更具体（补上动作、说话语气、生理反应、互动细节），去掉空泛形容词与 AI 腔，并统一为**可能性/示例口吻**（"可能、或许、往往、比如、例如"），把确定性断言（"一定会/正在/总是"）改写为倾向与范例。阶段名若是文绉绉的固定四字搭配、成语或书面套话，改写成自然说人话的程度表达——简单程度两三个字（烂醉、清醒），复杂程度带形容词说具体（醉得不成样子、嘴上嫌弃心里软），长度 2 字以上不设上限，保持程度递进不变。
 3. 依据该状态的实际含义与用户语义引导自然润色，不要套用任何预设模板、也不要参照其它类型状态的描述风格。
 
-${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
+${BEHAVIOR_RULES}${hintDesc}${contextDesc}${buildStageCustomInstructionSection(customInstruction)}`;
     const parsed = await runStageAiCall(
       systemPrompt,
       `数值状态「${label}」（标识键：${key}）的现有 20 阶段定义：\n${JSON.stringify(current, null, 0)}\n请润色这 20 个阶段定义。`,
@@ -333,9 +340,9 @@ ${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
     );
     if (parsed) {
       setStages(parsed);
-      addLog(`[StateConfig] AI 润色「${label}」20 阶段定义成功`, 'info');
+      addLog(`[StateConfig] AI 润色「${label}」20 阶段定义成功${customInstruction.trim() ? `（自定义引导：${customInstruction.trim()}）` : ''}`, 'info');
     }
-  }, [runStageAiCall, stages, label, key, addLog, rangeDesc, hintDesc, contextDesc, wordMin, wordMax]);
+  }, [runStageAiCall, stages, label, key, addLog, rangeDesc, hintDesc, contextDesc, customInstruction, wordMin, wordMax]);
 
   const handleConfirm = () => {
     const invalid = stages.findIndex(s => !s.name.trim() || !s.behavior.trim());
@@ -357,7 +364,7 @@ ${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
       width={640}
       destroyOnClose
     >
-      <Space style={{ marginBottom: 12 }} wrap>
+      <Space style={{ marginBottom: 8 }} wrap>
         <Button
           icon={<RobotOutlined />}
           loading={aiLoading}
@@ -375,10 +382,22 @@ ${BEHAVIOR_RULES}${hintDesc}${contextDesc}`;
             AI 润色
           </Button>
         </Tooltip>
-        <span style={{ fontSize: 12, color: 'var(--text-secondary, #94a3b8)' }}>
-          只需输入状态名称即可 AI 生成（质量对齐内置好感度，支持 NSFW）；生成/手写后可 AI 润色或逐行修改。每个阶段覆盖一个数值区间（每 10 点一阶段，如阶段 12 = 0~9 分），区间按索引自动计算。
-        </span>
+        {/* [2026-12-02] 自定义引导指令：生成/润色共用，仅本次弹窗有效（不写入角色卡） */}
+        <Tooltip title="可选：告诉 AI 这次怎么写（如「多写身体反应；不要心理独白」）。生成与润色都会带上，仅本次有效；与下方「数值语义引导」不同，后者定义数值本身的含义">
+          <Input
+            value={customInstruction}
+            onChange={(e) => setCustomInstruction(e.target.value)}
+            placeholder="自定义引导指令（可选，仅本次有效）"
+            maxLength={STAGE_CUSTOM_INSTRUCTION_LIMIT}
+            allowClear
+            disabled={aiLoading}
+            style={{ width: 300 }}
+          />
+        </Tooltip>
       </Space>
+      <div style={{ marginBottom: 12, fontSize: 12, color: 'var(--text-secondary, #94a3b8)' }}>
+        只需输入状态名称即可 AI 生成（质量对齐内置好感度，支持 NSFW）；生成/手写后可 AI 润色或逐行修改。每个阶段覆盖一个数值区间（每 10 点一阶段，如阶段 12 = 0~9 分），区间按索引自动计算。
+      </div>
       <div style={{ marginBottom: 12 }}>
         <div style={{ marginBottom: 4, fontSize: 12, color: 'var(--text-secondary, #94a3b8)' }}>
           数值语义引导（可选）——告诉 AI 这个数值的真实语义，AI 生成/润色阶段时会严格据此划分（优先级高于"数值越大程度越高"）
@@ -453,6 +472,11 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
   const [recommendOpen, setRecommendOpen] = useState(false);
   const [recommendList, setRecommendList] = useState<RecommendedState[]>([]);
   const [recommendChecked, setRecommendChecked] = useState<number[]>([]);
+  /**
+   * [2026-11-30] 用户引导语：告诉 AI 想推荐哪些状态（如「战斗压力、羞耻心」）。
+   * 非空时以最高优先级注入提示词；为空时行为与旧版完全一致。
+   */
+  const [recommendHint, setRecommendHint] = useState('');
   const [generating, setGenerating] = useState(false);
   const globalTemplate = useSettingStore(s => s.setting?.characterStateTemplate);
 
@@ -558,25 +582,15 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
     try {
       let acc = '';
       let finalText = '';
+      const recommendPrompts = buildStateRecommendPrompts({
+        characterCardContext,
+        existingKeys: value.map(d => d.key),
+        globalKeys,
+        guidance: recommendHint,
+      });
       await sendAssistantAIStreamRequest(engine, [
-        {
-          role: 'system',
-          content: `你是角色扮演平台的角色数值状态设计师。用户会给出一个角色卡的全部内容，你要分析这个角色的性格、身份、关系模式与剧情特征，推荐在扮演该角色时应该追踪哪些影响角色行为、表现、状态的数值属性（如：淫乱值、理智值、饥饿度、健康度、受孕程度、羞耻心、阴道使用程度等——完全依据角色特点，不要泛泛而谈）。
-要求：
-1. 推荐多个状态（根据角色复杂度灵活决定，不强求凑数），每个给出：名称（label，2-10 字中文）、标识键（key，英文小写单词，如 trust / fear / hunger）、一句推荐理由（reason，说明该角色为什么需要这个数值），以及数值范围类型 scale——判断这个数值是【双极态度型】还是【单极量型】：有正负两端、两端代表相反含义的（如好感/厌恶、恐惧/安心、羞耻/坦然）用 "symmetric"（-100~100）；只有高低、没有正负的（如理智、健康、饥饿、受孕程度、信任积累，从 0 或低值一路升到满值）用 "absolute"（0~200）。
-2. 不要推荐"好感度"（affinity 是内置状态，所有角色已有）。
-3. 不要推荐用户已列出的已有状态。
-4. 只输出严格 JSON 数组，每个元素形如 { "label": "状态名", "key": "英文键", "reason": "推荐理由", "scale": "symmetric" 或 "absolute" }。不要输出任何多余文字、解释、markdown 或代码块标记。`,
-        },
-        {
-          role: 'user',
-          content: `已有状态（本卡 + 全局模板，勿重复推荐）：affinity${value.map(d => `、${d.key}`).join('')}${globalKeys.length > 0 ? `、${globalKeys.join('、')}` : ''}
-` +`
-\n\n角色卡内容：
-${characterCardContext}
-
-请分析这个角色应该具备哪些数值属性。`,
-        },
+        { role: 'system', content: recommendPrompts.system },
+        { role: 'user', content: recommendPrompts.user },
       ], {
         onStream: (chunk) => { if (chunk) acc += chunk; },
         onError: (msg) => { err = msg; },
@@ -604,7 +618,7 @@ ${characterCardContext}
       setRecommendList(fresh);
       setRecommendChecked(fresh.map(r => r.id));
       setRecommendOpen(true);
-      addLog(`[StateConfig] AI 分析角色推荐 ${fresh.length} 个数值状态（已去重）`, 'info');
+      addLog(`[StateConfig] AI 分析角色推荐 ${fresh.length} 个数值状态（已去重）${recommendHint.trim() ? `；引导：${recommendHint.trim()}` : ''}`, 'info');
     } catch (e) {
       const msg = err || (e instanceof Error ? e.message : String(e));
       addLog(`[StateConfig] AI 分析角色状态异常：${msg}`, 'error');
@@ -612,7 +626,7 @@ ${characterCardContext}
     } finally {
       setAnalyzing(false);
     }
-  }, [characterCardContext, getActiveEngineConfig, globalTemplate, value, addLog]);
+  }, [characterCardContext, getActiveEngineConfig, globalTemplate, value, addLog, recommendHint]);
 
   /** 校验勾选的推荐项：剔除空 key、key 与本卡/全局/彼此重复的项，返回可用项与被跳过原因 */
   const validateChosen = (chosen: RecommendedState[]): { valid: RecommendedState[]; skipped: string[] } => {
@@ -663,6 +677,7 @@ ${characterCardContext}
     const loadingKey = 'stateGenProgress';
     message.loading({ content: `准备为 ${valid.length} 个状态 AI 生成 20 阶段…${skipped.length ? `（跳过 ${skipped.length} 个无效项）` : ''}`, key: loadingKey, duration: 0 });
     const builtDefs: CharacterStateDef[] = [];
+    const failures: string[] = [];
     let successCount = 0;
     for (let i = 0; i < valid.length; i++) {
       const r = valid[i];
@@ -674,70 +689,49 @@ ${characterCardContext}
         defaultValue: preset.default, isBuiltin: false, stages: emptyStages(scale),
       };
       message.loading({ content: `正在生成「${r.label}」(${i + 1}/${valid.length})…`, key: loadingKey, duration: 0 });
-      const stages = await aiGenerateStages({
+      const { stages, error } = await aiGenerateStages({
         label: r.label, key: r.key, scale, characterCardContext,
         getActiveEngineConfig, addLog,
       });
       if (stages) { def.stages = stages; successCount++; }
+      else if (error) { failures.push(`${r.label}：${error}`); }
       builtDefs.push(def);
     }
     onChange([...value, ...builtDefs]);
     setGenerating(false);
     setRecommendOpen(false);
-    message.success({
-      content: `已添加 ${builtDefs.length} 个状态，${successCount} 个完成 20 阶段生成${successCount < builtDefs.length ? `，${builtDefs.length - successCount} 个失败可稍后手动补全` : ''}`,
-      key: loadingKey,
-    });
-    addLog(`[StateConfig] 保存并生成：${builtDefs.length} 个状态写入，${successCount} 个阶段生成成功${skipped.length ? `，跳过：${skipped.join('、')}` : ''}`, 'info');
+    const failedCount = builtDefs.length - successCount;
+    const failHint = failures.length > 0 ? `；失败原因：${failures[0]}${failures.length > 1 ? `（另有 ${failures.length - 1} 个）` : ''}` : '';
+    // [2026-11-30] 全部失败时用 warning 明确提示，而不是伪装成「成功添加」让用户以为按钮没反应
+    const notifyContent = `已添加 ${builtDefs.length} 个状态，${successCount} 个完成 20 阶段生成${failedCount > 0 ? `，${failedCount} 个失败可稍后手动补全${failHint}` : ''}`;
+    if (failedCount > 0) {
+      message.warning({ content: notifyContent, key: loadingKey });
+    } else {
+      message.success({ content: notifyContent, key: loadingKey });
+    }
+    addLog(`[StateConfig] 保存并生成：${builtDefs.length} 个状态写入，${successCount} 个阶段生成成功${failedCount > 0 ? `，${failedCount} 个失败：${failures.join('；')}` : ''}${skipped.length ? `，跳过：${skipped.join('、')}` : ''}`, failedCount > 0 ? 'warn' : 'info');
   }, [recommendList, recommendChecked, characterCardContext, getActiveEngineConfig, addLog, onChange, value, globalTemplate]);
 
   /**
    * AI 为角色定义初始值：结合角色卡内容 + 每个数值状态的名称/范围/阶段两端含义，
-   * 为每个状态设定符合该角色设定的初始值（不同角色因设定不同，初始值各异），写入本卡 defaultValue。
+   * 为每个状态设定符合该角色设定的初始值（不同角色因设定不同，初始值各异），写入本卡 defaultValue；
+   * 同时把 AI 给出的定义理由写入 initialValueReason，在「阶段定义」按钮后展示。
    */
   const handleDefineInitialValues = useCallback(async () => {
     if (!characterCardContext) return;
     const engine = getActiveEngineConfig();
     if (!engine) { message.warning('未配置 AI 引擎，无法定义初始值'); return; }
     setDefiningInit(true);
-    let err: string | null = null;
     try {
-      const stateLines = value.map(def => {
-        const sc = getScale(def);
-        const s1 = def.stages[0]?.name ?? '（未定义）';
-        const s20 = def.stages[STAGE_COUNT - 1]?.name ?? '（未定义）';
-        return `- ${def.key}（${def.label}）：范围 ${sc.min}~${sc.max}，阶段 1 =「${s1}」，阶段 ${STAGE_COUNT} =「${s20}」`;
-      }).join('\n');
-      let acc = '';
-      let finalText = '';
-      await sendAssistantAIStreamRequest(engine, [
-        {
-          role: 'system',
-          content: `你是角色扮演平台的角色数值状态设计师。用户给出一个角色卡的内容，以及它的全部数值状态（每个状态的名称、数值范围、最低阶段与最高阶段的含义）。你要结合这个角色的性格、身份、背景与初始处境，为【每一个】数值状态设定一个符合该角色设定的初始值（必须落在该状态范围内，取整）。不同角色因设定不同，初始值应各不相同——请基于这个角色此刻的真实状态合理推断，不要一律给 0 或中间值。只输出严格 JSON 对象，键为状态标识键，值为初始值数字，形如 { "affinity": -20, "hunger": 60 }。不要输出任何多余文字、解释、markdown 或代码块标记。`,
-        },
-        {
-          role: 'user',
-          content: `角色卡内容：\n${characterCardContext}\n\n该角色的数值状态：\n${stateLines}\n\n请为每个状态设定符合该角色设定的初始值。`,
-        },
-      ], {
-        onStream: (chunk) => { if (chunk) acc += chunk; },
-        onError: (msg) => { err = msg; },
-        onComplete: (full) => { if (full) finalText = full; },
-      });
-      const text = finalText || acc;
-      const parsed = parseInitialValues(text, value);
-      if (!parsed) {
-        addLog(`[StateConfig] AI 初始值解析失败，原始输出：${text.slice(0, 200)}`, 'warn');
-        message.error('AI 定义初始值失败或格式不符，请重试');
-        return;
-      }
-      onChange(value.map(d => (parsed[d.key] !== undefined ? { ...d, defaultValue: parsed[d.key] } : d)));
-      addLog(`[StateConfig] AI 已为 ${Object.keys(parsed).length} 个状态设定符合角色设定的初始值`, 'info');
-      message.success(`已为 ${Object.keys(parsed).length} 个状态设定符合该角色设定的初始值`);
-    } catch (e) {
-      const msg = err || (e instanceof Error ? e.message : String(e));
-      addLog(`[StateConfig] AI 定义初始值异常：${msg}`, 'error');
-      message.error(`AI 定义初始值失败：${msg}`);
+      // [2026-10-24] 走共享实现（characterInitialValuesAI），与首轮对话自动补全同一方法
+      const parsed = await aiDefineInitialValues({ defs: value, characterCardContext, engine, addLog });
+      if (!parsed) { message.error('AI 定义初始值失败或格式不符，请重试'); return; }
+      const { values, reasons } = parsed;
+      onChange(value.map(d => (values[d.key] !== undefined
+        ? { ...d, defaultValue: values[d.key], initialValueReason: reasons[d.key] }
+        : d)));
+      addLog(`[StateConfig] AI 已为 ${Object.keys(values).length} 个状态设定符合角色设定的初始值（${Object.keys(reasons).length} 个附有理由）`, 'info');
+      message.success(`已为 ${Object.keys(values).length} 个状态设定符合该角色设定的初始值`);
     } finally {
       setDefiningInit(false);
     }
@@ -748,7 +742,7 @@ ${characterCardContext}
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ fontSize: 13, color: 'var(--text-secondary, #94a3b8)' }}>
-        {description ?? '配置角色的数值状态（-100~100，每 10 点一阶段）。内置好感度态不可删除；可添加自定义数值（信任度/恐惧度等），阶段定义可手写或由 AI 生成。保存后写入角色卡 character_state 字段。'}
+        {description ?? '配置角色的数值状态（-100~100，每 10 点一阶段）。内置好感度态不可删除；可添加自定义数值（信任度/恐惧度等），阶段定义可手写或由 AI 生成。保存后写入角色卡 character_state 字段。每个状态可设置「自然回落」步长：本轮 AI 未提及该状态时每轮向初始值回归的点数（0=不回落，留空=自动：情欲/愤怒/疲惫等瞬时状态默认 3，好感/信任等关系类默认 0）。'}
       </div>
       {value.map(def => {
         const defScale = getScale(def);
@@ -781,24 +775,48 @@ ${characterCardContext}
               min={defScale.min}
               max={defScale.max}
               value={def.defaultValue}
-              onChange={(v) => updateDef(def.key, { defaultValue: Math.max(defScale.min, Math.min(defScale.max, v ?? defScale.min)) })}
+              onChange={(v) => updateDef(def.key, {
+                defaultValue: Math.max(defScale.min, Math.min(defScale.max, v ?? defScale.min)),
+                // 用户手动改了初始值，此前 AI 给出的理由不再对应当前值 → 清空
+                initialValueReason: undefined,
+              })}
               style={{ width: 80 }}
             />
+            {/* [2026-12-07] 自然回落：本轮 AI 未提及该状态时向初始值回归的步长（0=不回落；留空=自动） */}
+            <Tooltip title="自然回落：本轮 AI 未提及该状态时，每轮向初始值回归的点数。0=不回落；留空=自动（情欲/愤怒/疲惫等瞬时状态默认 3，好感/信任等关系类默认 0）">
+              <Space size={4}>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary, #94a3b8)' }}>回落</span>
+                <InputNumber
+                  size="small"
+                  min={0}
+                  max={10}
+                  value={def.decayStep}
+                  placeholder="自动"
+                  onChange={(v) => updateDef(def.key, {
+                    decayStep: typeof v === 'number' ? Math.max(0, Math.min(10, v)) : undefined,
+                  })}
+                  style={{ width: 72 }}
+                />
+              </Space>
+            </Tooltip>
             <Tooltip title="编辑 20 阶段定义（手写 / AI 生成）">
               <Button size="small" icon={<EditOutlined />} onClick={() => setEditingKey(def.key)}>阶段定义</Button>
             </Tooltip>
-            <Tooltip title="跨阶段阈值触发世界书（Task 12.2）：数值跨阶段时强制注入的世界书文件路径，多条用英文逗号分隔，无需关键词命中">
-              <Input
-                size="small"
-                placeholder="世界书路径（逗号分隔，可选）"
-                value={def.worldBookPaths?.join(', ') ?? ''}
-                onChange={(e) => {
-                  const paths = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
-                  updateDef(def.key, { worldBookPaths: paths.length > 0 ? paths : undefined });
-                }}
-                style={{ width: 240 }}
-              />
-            </Tooltip>
+            {/* [2026-10-29] 原「世界书路径（跨阶段阈值触发）」输入框已移除，改为展示 AI 定义初始值时给出的理由 */}
+            {def.initialValueReason && (
+              <Tooltip title={`AI 定义初始值的理由：${def.initialValueReason}`}>
+                <span style={{
+                  fontSize: 11,
+                  color: 'var(--text-secondary, #94a3b8)',
+                  maxWidth: 260,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}>
+                  AI 定义原因：{def.initialValueReason}
+                </span>
+              </Tooltip>
+            )}
             <Button
               size="small"
               danger
@@ -822,11 +840,26 @@ ${characterCardContext}
       <Space wrap>
         <Button icon={<PlusOutlined />} onClick={() => setAddingOpen(true)}>添加自定义状态</Button>
         {characterCardContext && (
-          <Tooltip title="AI 分析当前角色卡全部内容，推荐该角色应具备的数值属性（含名称+键+范围类型），与全局状态模板及本卡已有状态去重后写入本卡，并可一步 AI 生成 20 阶段">
-            <Button icon={<BulbOutlined />} loading={analyzing} onClick={handleAnalyzeCharacter}>
-              AI 分析角色推荐状态
-            </Button>
-          </Tooltip>
+          <Space.Compact style={{ width: 460 }}>
+            {/* [2026-11-30] 用户引导输入：用分号（; 或 ；）分隔，每段代表一个独立状态；Enter 直接触发分析 */}
+            <Tooltip title="可选：告诉 AI 想生成哪些状态，每项用分号（; 或 ；）隔开，每一段会单独生成一条推荐。如「战斗压力；羞耻心」">
+              <Input
+                value={recommendHint}
+                onChange={(e) => setRecommendHint(e.target.value)}
+                onPressEnter={() => { if (!analyzing) void handleAnalyzeCharacter(); }}
+                placeholder="可选：每项用分号隔开，如 战斗压力；羞耻心"
+                maxLength={STATE_RECOMMEND_GUIDANCE_LIMIT}
+                allowClear
+                disabled={analyzing}
+                style={{ flex: 1, minWidth: 200 }}
+              />
+            </Tooltip>
+            <Tooltip title="AI 分析当前角色卡全部内容（结合左侧引导语），推荐该角色应具备的数值属性（含名称+键+范围类型），与全局状态模板及本卡已有状态去重后写入本卡，并可一步 AI 生成 20 阶段">
+              <Button icon={<BulbOutlined />} loading={analyzing} onClick={handleAnalyzeCharacter}>
+                AI 分析角色推荐状态
+              </Button>
+            </Tooltip>
+          </Space.Compact>
         )}
         {characterCardContext && (
           <Tooltip title="AI 结合角色卡内容与各数值的名称/范围/阶段含义，为该角色每个状态设定符合其设定的初始值（不同角色初始值各异，分别存储在本卡）">

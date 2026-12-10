@@ -2,8 +2,13 @@ import { ipcMain } from 'electron';
 import { randomUUID } from 'crypto';
 import { createLogger } from '../../services/logger';
 import { BoundedQueue } from './utils/boundedQueue';
+import { createIdleGuard, resolveIdleArmMs } from './utils/idleGuard';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
+// [2026-11-29] 端点 URL 单一真源（模型列表与测试连通性/聊天共用同一套地址规范化）
+import { buildModelsUrl } from '../../../shared/utils/apiUrl';
+// [2026-11-30] 测试连通性时探测模型元数据（上下文窗口 / 最大输出 token，供自动回填）
+import { probeModelMetadata } from '../../services/ai/modelMetadataProbe';
 import { aiService } from '../../services/AIService';
 import { getStorageService } from '../../services/storageService';
 
@@ -48,6 +53,18 @@ const DEFAULT_CONNECTION_TIMEOUT = DEFAULT_ENGINE_PARAMS.connectionTimeout;
 const DEFAULT_REQUEST_TIMEOUT = DEFAULT_ENGINE_PARAMS.requestTimeout;
 
 /**
+ * [2026-11-10] 流式**空闲**超时（毫秒）。
+ *
+ * 用户要求「超时不设总时长，只要流式还在响应就一直等」：
+ * - 不再用「请求开始一次性 timer」限制单次请求的总时长；
+ * - 每收到一段流数据就重设本计时器，**连续 IDLE_TIMEOUT_MS 没有任何新数据**才 abort；
+ * - 起始即布防，顺带覆盖「服务器完全不回话」（TTFB）——与连接超时互补。
+ *
+ * 设为 0 可关闭（不建议：服务端半开连接会让请求永久挂住，渲染进程只看到「一直在转圈」）。
+ */
+export const IDLE_TIMEOUT_MS = 120000;
+
+/**
  * 从用户设置中读取当前激活引擎的超时配置。
  *
  * 优先级：调用方传入 > 用户设置（引擎级）> 硬编码默认值
@@ -79,6 +96,11 @@ interface ActiveRequest {
   controller: AbortController;
   timeoutId?: NodeJS.Timeout;
   connectionTimeoutId?: NodeJS.Timeout;
+  /**
+   * [2026-11-10] 流式空闲看门狗的撤防函数。
+   * 句柄封装在 `utils/idleGuard` 内部，取消/退出清理时用它撤防（非流式路径仍用 timeoutId）
+   */
+  disarmIdle?: () => void;
 }
 const activeRequests = new Map<number, ActiveRequest>();
 
@@ -88,6 +110,8 @@ ipcMain.handle('ai:cancel', async (event) => {
   const activeRequest = activeRequests.get(senderId);
   if (activeRequest) {
     activeRequest.controller.abort();
+    // [2026-11-10] 流式空闲计时器句柄封装在 idleGuard 里，优先用它撤防
+    activeRequest.disarmIdle?.();
     if (activeRequest.timeoutId) {
       clearTimeout(activeRequest.timeoutId);
     }
@@ -128,11 +152,26 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
   const startTime = new Date();
   const startTimeStr = startTime.toISOString();
 
+  // [2026-11-10] 流式空闲超时是否触发（catch 里据此给出准确文案，而不是笼统的「请求超时」）
+  let streamIdleTimedOut = false;
+
   try {
     const { url, method, headers, body, timeout, streaming = false } = requestConfig;
 
+    /**
+     * 【全量流式化】除调用方显式流式外，对话补全（POST /chat/completions）一律以 stream=true 发出：
+     * 非流式响应要等整段生成完才返回响应头，本地慢模型（如 27B）长输出会在 connection_timeout
+     * （默认 120s）处被中止并报「请求超时」；流式在首字节即拿到响应头，之后只要还在出字就不再
+     * 受总时长约束（符合「流未结束即不视为超时」）。调用方拿到的仍是聚合后的 chat.completion JSON。
+     */
+    const wantsStreaming = streaming === true;
+    const isChatCompletionRequest = method.toUpperCase() === 'POST'
+      && /\/chat\/completions(?:[?#]|\/?$)/i.test(url);
+    const shouldStreamInternally = wantsStreaming || isChatCompletionRequest;
+    const effectiveBody = shouldStreamInternally ? { ...body, stream: true } : body;
+
     // 脱敏处理请求体
-    const sanitizedBody = { ...body };
+    const sanitizedBody = { ...effectiveBody };
     if (sanitizedBody.api_key) {
       sanitizedBody.api_key = '[REDACTED]';
     }
@@ -143,7 +182,7 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
     // 请求头不再单独记录（仅 Authorization 脱敏，对排查参数/管线无价值）。
     const fullBodyStr = JSON.stringify(sanitizedBody, null, 2);
     logger.info(
-      `[${requestId}] ▶ 入参 | ${method} ${url} | model=${sanitizedBody.model || 'N/A'} | streaming=${streaming} | timeout=${timeout ?? '默认'}`,
+      `[${requestId}] ▶ 入参 | ${method} ${url} | model=${sanitizedBody.model || 'N/A'} | streaming=${wantsStreaming ? 'client' : (shouldStreamInternally ? 'forced' : 'false')} | timeout=${timeout ?? '默认'}`,
       fullBodyStr
     );
 
@@ -200,25 +239,23 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
       };
     }
     
-    // 如果启用流式响应
-    if (streaming) {
+    // 如果启用流式响应（显式流式，或对话补全的内部强制流式）
+    if (shouldStreamInternally) {
       // 使用 Node.js 的 fetch (Electron 支持)
       const controller = new AbortController();
-      let timeoutId: NodeJS.Timeout | undefined;
+      // [2026-11-10] 流式分支不再自持空闲计时句柄（交给 utils/idleGuard）
       let connectionTimeoutId: NodeJS.Timeout | undefined;
 
       // 存储 AbortController 以便外部取消
       const senderId = event.sender.id;
 
-      // 超时策略：连接超时（用户设置或默认 120s TTFB 兜底）+ 请求超时（用户设置或默认 300s，调用方可覆盖）
-      // 调用方显式传 timeout=0 表示"完全无限制"：同时跳过连接超时与请求超时。
-      // 注意：非流式 LLM 生成完成前不会返回响应头，若只跳过请求超时而保留连接超时，
-      // 长生成仍会在 connection_timeout（默认 120s）处被中止并报"请求超时"。
-      const { connectionTimeout: configuredConnectionTimeout, requestTimeout: configuredRequestTimeout } = getTimeoutSettingsFromConfig();
+      // 超时策略（[2026-11-10] 流式改为「空闲超时」，不再限制总时长）：
+      // - 连接超时（TTFB）：服务器完全不回话时兜底，响应头到达后立即清除；
+      // - 流式空闲超时：只要还在出数据就一直等，连续 IDLE_TIMEOUT_MS 无新数据才中止；
+      // - 调用方显式传 timeout=0 = 「不设总时长」，连接超时也跳过，活性兜底只剩空闲超时。
+      const { connectionTimeout: configuredConnectionTimeout } = getTimeoutSettingsFromConfig();
       const callerUnlimited = timeout === 0;
       const CONNECTION_TIMEOUT = callerUnlimited ? 0 : configuredConnectionTimeout;
-      // 传具体值则覆盖用户设置的请求超时；不传则用用户设置或默认值
-      const effectiveTimeout = callerUnlimited ? 0 : (timeout || configuredRequestTimeout);
 
       activeRequests.set(senderId, { controller, timeoutId: undefined, connectionTimeoutId: undefined });
 
@@ -235,41 +272,66 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         }, CONNECTION_TIMEOUT);
       }
 
-      // 设置请求超时
-      if (effectiveTimeout > 0) {
-        timeoutId = setTimeout(() => {
-          logger.warn(`[${requestId}] AI 请求响应超时 (${effectiveTimeout}ms)，正在中止请求`, undefined, {
-            requestId,
-            timestamp: new Date().toISOString(),
-            url: url,
-            requestTimeout: effectiveTimeout
-          });
-          controller?.abort();
-        }, effectiveTimeout);
-      }
-      
-      // 更新 Map 中的 timeoutId
-      activeRequests.set(senderId, { controller, timeoutId, connectionTimeoutId });
+      // [2026-11-10] 流式空闲超时：每收到一段数据就重设计时器。
+      //
+      // 口径分两档（见 `resolveIdleArmMs`）：**首个数据 chunk 之前**用宽口径
+      // `max(IDLE_TIMEOUT_MS, connection_timeout)`；收到首个 chunk 之后才是严格 IDLE_TIMEOUT_MS。
+      // 两者不能混：
+      // 本地 27B 首字节可能要一两分钟，若起始就用 120s 空闲口径，会把「正在加载模型」
+      // 误判成「流已死」，等于重新引入总时长限制。
+      // [2026-11-10] 计时器逻辑抽到 `utils/idleGuard`（零依赖、可单测）。
+      // 此前埋在这个 1000+ 行闭包里，「119s 不 abort / 121s abort / 每段数据重置」
+      // 三条 CEO 决策行为零测试覆盖，回退了也没人发现。
+      const idleGuard = createIdleGuard((wait: number) => {
+        streamIdleTimedOut = true;
+        logger.warn(`[${requestId}] AI 流式请求空闲超时（${wait}ms 无新数据），正在中止请求`, undefined, {
+          requestId,
+          timestamp: new Date().toISOString(),
+          url: url,
+          idleTimeout: wait
+        });
+        controller?.abort();
+      });
+      const armIdleTimeout = (ms: number = IDLE_TIMEOUT_MS): void => {
+        idleGuard.arm(ms);
+        // 让 ai:cancel / 退出清理能撤掉当前这一枚计时器（否则 Map 里留着上一轮的旧句柄）
+        activeRequests.set(senderId, {
+          controller,
+          timeoutId: undefined,
+          connectionTimeoutId,
+          disarmIdle: idleGuard.disarm,
+        });
+      };
+      const disarmIdleTimeout = (): void => {
+        idleGuard.disarm();
+        activeRequests.set(senderId, { controller, timeoutId: undefined, connectionTimeoutId });
+      };
+      // 起始即布防：服务器完全不回话（TTFB 无限等）也由它兜底。
+      // 非「完全无限制」调用方沿用连接超时口径（connection_timeout 未配置时退回 IDLE_TIMEOUT_MS）；
+      // 显式 timeout=0 的调用方没有连接超时，用 IDLE_TIMEOUT_MS 兜住「首字节永远不来」。
+      armIdleTimeout(resolveIdleArmMs('pre_first_byte', CONNECTION_TIMEOUT, IDLE_TIMEOUT_MS));
       
       try {
         const response = await fetch(url, {
           method,
           headers,
-          body: JSON.stringify(body),
+          body: JSON.stringify(effectiveBody),
           signal: controller?.signal
         });
         
-        // 连接成功，清除连接超时
+        // 连接成功（响应头到达），只清除**连接**超时。
+        // [2026-11-10] 流式空闲超时绝不能在这里清掉——它要陪跑整条流，
+        // 旧实现正是在这里清掉了唯一的计时器，导致「流中途卡死」永远等不到任何兜底。
         if (connectionTimeoutId) {
           clearTimeout(connectionTimeoutId);
           connectionTimeoutId = undefined;
         }
-        
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          // 清理 timeoutId，但保留 controller 直到请求完成
-          activeRequests.set(senderId, { controller, timeoutId: undefined, connectionTimeoutId: undefined });
-        }
+        // [2026-11-10] 响应头到达 ≠ 首字节到达：本地大模型「正在加载模型」阶段可能持续数分钟。
+        // 所以这里继续沿用宽口径（max(IDLE_TIMEOUT_MS, CONNECTION_TIMEOUT)），
+        // 否则用户把 connection_timeout 调到 300s 后会被这里骤降回 120s，
+        // 把「正在加载模型」误判成「流已死」——正是本函数 265-268 行注释要避免的事。
+        // 收到**首个数据 chunk** 后，由下方读循环切到严格 IDLE_TIMEOUT_MS。
+        armIdleTimeout(resolveIdleArmMs('pre_first_byte', CONNECTION_TIMEOUT, IDLE_TIMEOUT_MS));
         
         // 记录响应时间（首字节 TTFB）与状态码，供最终精简统计使用
         const endTime = new Date();
@@ -372,6 +434,8 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
           accumulatedData: string;
         }>, phase: string): void => {
           if (items.length === 0) return;
+          // 内部强制流式的调用方没有注册 chunk 监听，不广播事件（只做本地聚合）
+          if (!wantsStreaming) return;
           // renderer 已销毁时丢弃数据，避免 throw
           if (event.sender.isDestroyed()) {
             logger.warn(`[${requestId}] 渲染进程已销毁，丢弃流式数据`, undefined, {
@@ -419,6 +483,9 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
             break;
           }
 
+          // [2026-11-10] 收到新数据 → 重置空闲计时（只要还在出字就一直等）。
+          // 此时已过首字节，切到严格空闲口径（不受 connection_timeout 拉长）。
+          armIdleTimeout(resolveIdleArmMs('streaming', CONNECTION_TIMEOUT, IDLE_TIMEOUT_MS));
           chunkCount++;
           const chunkSize = value.length;
           totalBytesReceived += chunkSize;
@@ -429,25 +496,31 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
 
           // 入队（带背压）：高水位时 await，暂停 reader.read() 生产者
           // 直到消费者 drain 后低于低水位才唤醒
-          if (backpressureQueue.isPaused) {
-            backpressurePauseCount++;
-            logger.debug(`[${requestId}] 流式队列触发背压，暂停读取`, undefined, {
-              requestId,
-              chunk_index: chunkCount,
-              queue_size: backpressureQueue.size,
-              high_watermark: QUEUE_HIGH_WATERMARK
+          // 内部强制流式时没有 IPC 消费者，跳过入队，避免有界队列写满后永久阻塞读取
+          if (wantsStreaming) {
+            if (backpressureQueue.isPaused) {
+              backpressurePauseCount++;
+              logger.debug(`[${requestId}] 流式队列触发背压，暂停读取`, undefined, {
+                requestId,
+                chunk_index: chunkCount,
+                queue_size: backpressureQueue.size,
+                high_watermark: QUEUE_HIGH_WATERMARK
+              });
+            }
+            await backpressureQueue.push({
+              chunk,
+              chunkIndex: chunkCount,
+              chunkSize,
+              accumulatedData
             });
-          }
-          await backpressureQueue.push({
-            chunk,
-            chunkIndex: chunkCount,
-            chunkSize,
-            accumulatedData
-          });
 
-          // 调度异步消费者：drain 队列并发送 IPC
-          scheduleDrain();
+            // 调度异步消费者：drain 队列并发送 IPC
+            scheduleDrain();
+          }
         }
+
+        // 流已读完：解除空闲计时（后续处理不再受「无数据」约束）
+        disarmIdleTimeout();
 
         // 循环结束后，确保所有积压消息已发送至 renderer
         // 再发送 ai:stream:complete，避免 complete 先于部分 chunk 到达
@@ -475,6 +548,12 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         
         // 解析最终数据 - 修复：改进 SSE 解析逻辑
         let data;
+        // 聚合后的完整正文与元信息（非流式调用方内部走流式时用于合成 chat.completion）
+        let fullContent = '';
+        let lastFinishReason = '';
+        let lastUsage: any;
+        let lastResponseId = '';
+        let lastResponseModel = '';
         try {
           // 处理 SSE 格式
           // 【Bug 修复 - GLM SSE 注释行导致解析失败】
@@ -496,8 +575,7 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
               .filter(line => line && line !== '[DONE]');
             
             if (jsonLines.length > 0) {
-              // 先合并所有 data: 行获取完整内容（用于日志）
-              let fullContent = '';
+              // 先合并所有 data: 行获取完整内容（用于日志 / 强制流式聚合）
               for (const line of jsonLines) {
                 try {
                   const parsed = JSON.parse(line);
@@ -506,6 +584,12 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
                   } else if (parsed.choices?.[0]?.message?.content) {
                     fullContent = parsed.choices[0].message.content;
                   }
+                  if (parsed.choices?.[0]?.finish_reason) {
+                    lastFinishReason = parsed.choices[0].finish_reason;
+                  }
+                  if (parsed.usage) lastUsage = parsed.usage;
+                  if (parsed.id) lastResponseId = parsed.id;
+                  if (parsed.model) lastResponseModel = parsed.model;
                 } catch (e) { /* ignore */ }
               }
 
@@ -586,6 +670,24 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
               data = null;
             }
           }
+
+          // 【强制流式聚合】调用方未要求流式（如角色卡生成、世界书翻译等发送 streaming=false）：
+          // 主进程已改用 stream=true 请求，这里把 SSE 增量还原成调用方期望的 chat.completion 结构，
+          // 避免调用方读到「最后一个分片」导致内容只剩一两个字。
+          if (!wantsStreaming && fullContent) {
+            data = {
+              id: lastResponseId || requestId,
+              object: 'chat.completion',
+              created: Math.floor(Date.now() / 1000),
+              model: lastResponseModel || sanitizedBody?.model,
+              choices: [{
+                index: 0,
+                message: { role: 'assistant', content: fullContent },
+                finish_reason: lastFinishReason || 'stop'
+              }],
+              ...(lastUsage ? { usage: lastUsage } : {})
+            };
+          }
         } catch (e) {
           // ===== 出参日志：解析失败时记录原始数据（截断防膨胀） =====
           logger.error(`[${requestId}] 解析响应数据失败: ${e instanceof Error ? e.message : '未知错误'}`, e instanceof Error ? e.stack || e.message : undefined, {
@@ -660,17 +762,19 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
           }
         }
         
-        // 发送流式响应完成信号
+        // 发送流式响应完成信号（仅显式流式调用方；内部强制流式不广播事件）
         // 【重点标记】修复：此前检查 data?.content?.length，但 SSE 解析后内容在
         // data?.choices?.[0]?.message?.content，导致日志永远显示 0 chars，误导诊断。
-        const completeContentLength = data?.choices?.[0]?.message?.content?.length
-          || data?.choices?.[0]?.text?.length
-          || data?.content?.length
-          || 0;
-        console.log(`[ai-handler] [${requestId}] Sending ai:stream:complete event to renderer (content length: ${completeContentLength} chars, data is null: ${data === null})`);
-        // 【流式监听器泄漏与跨请求串扰修复】complete 事件携带 requestId，渲染进程据此过滤
-        event.sender.send('ai:stream:complete', { data, requestId });
-        console.log(`[ai-handler] [${requestId}] ai:stream:complete event sent`);
+        if (wantsStreaming) {
+          const completeContentLength = data?.choices?.[0]?.message?.content?.length
+            || data?.choices?.[0]?.text?.length
+            || data?.content?.length
+            || 0;
+          console.log(`[ai-handler] [${requestId}] Sending ai:stream:complete event to renderer (content length: ${completeContentLength} chars, data is null: ${data === null})`);
+          // 【流式监听器泄漏与跨请求串扰修复】complete 事件携带 requestId，渲染进程据此过滤
+          event.sender.send('ai:stream:complete', { data, requestId });
+          console.log(`[ai-handler] [${requestId}] ai:stream:complete event sent`);
+        }
         
         // 清理 AbortController
         activeRequests.delete(senderId);
@@ -683,9 +787,9 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         // 清理 AbortController 和超时定时器
         activeRequests.delete(senderId);
         
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-        }
+        // [2026-11-10] 空闲计时器改用 idleGuard 撤防：流式分支已不再自持 timeoutId，
+        // 若还按旧写法清理，异常退出后残留的计时器会晚 120s 打一条假的「空闲超时」日志。
+        disarmIdleTimeout();
         if (connectionTimeoutId) {
           clearTimeout(connectionTimeoutId);
         }
@@ -741,7 +845,7 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
         const response = await fetch(url, {
           method,
           headers,
-          body: JSON.stringify(body),
+          body: JSON.stringify(effectiveBody),
           signal: controller.signal
         });
 
@@ -906,6 +1010,23 @@ ipcMain.handle('ai:request', async (event, requestConfig: {
           details: '请检查服务器是否运行或网络连接是否正常。如果使用本地服务器，请确保服务器已启动并监听在指定端口。',
           errorType: 'network'
         };
+      } else if (streamIdleTimedOut) {
+        logger.error(`[${requestId}] 流式空闲超时: ${IDLE_TIMEOUT_MS}ms 没有收到任何新数据`, error.stack || error.message, {
+          requestId,
+          errorType: 'TimeoutError',
+          errorLocation: 'aiHandlers.ts:handleRequest:catch:idleTimeout',
+          timestamp: endTimeStr,
+          url: requestConfig.url,
+          method: requestConfig.method,
+          idleTimeout: IDLE_TIMEOUT_MS,
+          response_time_ms: responseTime
+        });
+        return {
+          success: false,
+          error: '流式响应中断（长时间无新数据）',
+          details: `连续 ${IDLE_TIMEOUT_MS}ms 没有收到任何新数据，已中止；这不是总时长限制（流只要还在出字就一直等），服务端恢复后可继续使用。`,
+          errorType: 'timeout'
+        };
       } else if (error.message.includes('abort')) {
         logger.error(`[${requestId}] 请求超时: API请求超过了设定的超时时间`, error.stack || error.message, {
           requestId,
@@ -959,13 +1080,12 @@ ipcMain.handle('ai:listModels', async (_event, params: { apiUrl?: string; apiKey
       return { success: false, models: [], error: '未配置 API 地址' };
     }
 
-    const baseUrl = apiUrl
-      .replace(/\/chat\/completions$/, '')
-      .replace(/\/completions$/, '')
-      .replace(/\/embeddings$/, '')
-      .replace(/\/models$/, '')
-      .replace(/\/$/, '');
-    const modelsUrl = baseUrl.endsWith('/v1') ? `${baseUrl}/models` : `${baseUrl}/v1/models`;
+    // [2026-11-29] 与「测试连通性 / 聊天」共用同一套地址规范化口径（src/shared/utils/apiUrl.ts），
+    // 避免出现「模型列表能通、聊天 404」的割裂。
+    const modelsUrl = buildModelsUrl(apiUrl);
+    if (!modelsUrl) {
+      return { success: false, models: [], error: '未配置 API 地址' };
+    }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (apiKey) {
@@ -1001,6 +1121,8 @@ ipcMain.handle('ai:listModels', async (_event, params: { apiUrl?: string; apiKey
 
 // 探测 AI 模型能力（Spec: add-model-capability-detection-and-image-recognition / Task 3）
 // 并行探测 vision / thinking / tool-calling 等能力，供前端在连通性测试后展示徽章
+// [2026-11-30] 同时探测模型元数据（上下文窗口 / 最大输出 token），供测试连通性后自动回填引擎配置。
+// 元数据探测失败不影能力探测结果（metadata 为空 + notes 说明原因）。
 ipcMain.handle('ai:probeCapabilities', async (_event, args: {
   apiUrl: string;
   apiKey: string;
@@ -1008,13 +1130,23 @@ ipcMain.handle('ai:probeCapabilities', async (_event, args: {
   modelName: string;
 }) => {
   try {
-    const capabilities = await aiService.probeAllCapabilities({
-      baseUrl: args.apiUrl,
-      apiKey: args.apiKey,
-      apiKeyTransmission: args.apiKeyTransmission,
-      modelName: args.modelName,
-    });
-    return { success: true, capabilities };
+    const [capabilities, metadata] = await Promise.all([
+      aiService.probeAllCapabilities({
+        baseUrl: args.apiUrl,
+        apiKey: args.apiKey,
+        apiKeyTransmission: args.apiKeyTransmission,
+        modelName: args.modelName,
+      }),
+      probeModelMetadata({
+        apiUrl: args.apiUrl,
+        apiKey: args.apiKey,
+        modelName: args.modelName,
+      }).catch((error) => ({
+        modelId: args.modelName,
+        notes: [`元数据探测异常：${error instanceof Error ? error.message : String(error)}`],
+      })),
+    ]);
+    return { success: true, capabilities, metadata };
   } catch (error) {
     return {
       success: false,
@@ -1035,6 +1167,8 @@ export function abortAllAIRequests(): number {
   for (const [senderId, activeRequest] of activeRequests) {
     try {
       activeRequest.controller.abort();
+      // [2026-11-10] 同上：流式看门狗用自己的撤防函数
+      activeRequest.disarmIdle?.();
       if (activeRequest.timeoutId) {
         clearTimeout(activeRequest.timeoutId);
       }

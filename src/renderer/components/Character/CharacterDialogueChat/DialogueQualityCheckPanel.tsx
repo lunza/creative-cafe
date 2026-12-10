@@ -10,7 +10,9 @@
  * - 检查历史：评分趋势（最近若干次检查的综合评分）
  */
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Button, Spin, Tag, Empty, message, Collapse, Input, Popconfirm, Progress, Divider, Alert } from 'antd';
+import { Button, Spin, Tag, Empty, message, Collapse, Input, Popconfirm, Progress, Divider, Alert } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { CheckCircleOutlined, HistoryOutlined, ClearOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { qualityCheck } from '../../../services/characterChatService';
 import {

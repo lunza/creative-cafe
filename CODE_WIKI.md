@@ -5,6 +5,272 @@
 
 ---
 
+## 角色卡字段填写提示（v1.35.0，2026-12-02）
+
+### 概述
+
+角色卡编辑弹窗「角色信息」「对话与指令」两个页签的全部字段，标题右侧带小问号，
+悬浮展示填写示例。实现集中在通用组件 `FieldEditor` 的 `hint` 属性，避免逐字段手写 Tooltip。
+
+### 实现
+
+| 位置 | 说明 |
+|---|---|
+| `Character/FieldEditor.tsx` | 新增可选 `hint?: ReactNode`；渲染 `QuestionCircleOutlined` + Tooltip（字符串按 `white-space: pre-line` 保留换行，`maxWidth 360`，`aria-label="<字段>填写说明"`） |
+| `Character/CharacterEditModal.tsx` | 模块级 `FIELD_HINTS`：角色信息 10 项（含「仅群组问候」复选框）+ 对话与指令 6 项 |
+
+### 文案依据（必须与真实消费链路一致）
+
+- `tags`：保存时 `split(/[,，]/)` → 示例用逗号分隔；
+- `mes_example` / `alternate_greetings`：保存时按**空行**分段；示例消息额外支持
+  `{{char}}:` / `{{user}}:` 与 `<START>`（`exampleDialogueProfile` 的解析口径）；
+- `post_history_instructions` / `creator_notes` / `group_only_greetings`：当前不进入对话提示词，
+  文案中**如实标注**，不制造"写了就生效"的错觉。
+
+### 维护约定
+
+新增角色卡字段时，同步在 `FIELD_HINTS` 里补一条；问号由 `FieldEditor` 自动渲染，不要在字段上再手写 Tooltip。
+
+---
+
+## AI 端点 URL 构建（v1.31.3，2026-11-29）
+
+### 概述
+
+OpenAI 兼容端点的拼接统一由 `src/shared/utils/apiUrl.ts` 提供，禁止再在各处内联拼
+`${apiUrl}/v1/chat/completions`。起因：用户把引擎地址写成 `http://127.0.0.1:5000/proxy/v1`
+（已含 `/v1`），模型列表能通、测试连通性与聊天全部 404（拼成 `/proxy/v1/v1/chat/completions`）。
+
+### API
+
+| 函数 | 语义 |
+|---|---|
+| `normalizeApiBaseUrl(apiUrl)` | 去空白/末尾斜杠 → 剥端点后缀（`/v1/chat/completions`、`/v1/completions`、`/chat/completions`、`/v1/models`、`/models`、`/v1/embeddings`、`/embeddings`）→ 剥末尾 `/v1` |
+| `buildChatCompletionsUrl(apiUrl, apiMode?)` | 已带完整端点原样返回；否则基础地址 + `/v1/chat/completions`（`text_completion` 为 `/v1/completions`） |
+| `buildModelsUrl(apiUrl)` | 基础地址 + `/v1/models` |
+
+### 消费方（均禁止再自行拼接）
+
+- 渲染层：`stores/settingStore.ts`（测试连通性）、`utils/apiUtils.ts`、`Common/AIService.tsx`、
+  `Common/ChatEngine/ChatEngine.ts`、`Creative/ChatModeCore/runtime/electronLlmPort.ts`、
+  `WorldBook/hooks/useWorldBookAIOperations.ts`（14 处）
+- 主进程：`services/AIService.ts`（含 vision / tool 探测）、`services/ai/AIConfigProvider.ts`
+  （`getAIConfig` / `getConfig` 直接返回规范化后的 baseUrl）、`lanApiServer/dialogue.ts`、
+  `memory/aiClient.ts`、`memory/organizeOrchestrator.ts`、`characterFormAnchorService.ts`、
+  `writing/HumanizerService.ts`、`ipc/handlers/aiHandlers.ts`（模型列表）
+
+### 约定
+
+- `aiConfigProvider.getAIConfig()/getConfig()` 返回的 `baseUrl` 已**不含** `/v1` 与端点后缀，
+  下游直接 `buildChatCompletionsUrl(baseUrl)` 或 `baseUrl + '/v1/...'` 均安全。
+- 新增任何 AI 端点拼接，必须复用 `apiUrl.ts` 并补 `apiUrl.test.ts` 用例（地址形态矩阵：
+  纯主机 / 末尾斜杠 / 带 `/v1` / 完整端点）。
+
+---
+
+## 角色状态推荐 + 用户引导（v1.33.0，2026-11-30）
+
+### 概述
+
+角色卡编辑 → 状态配置 → 「AI 分析角色推荐状态」支持在按钮左侧输入**引导语**，决定 AI 推荐哪些状态
+（如「战斗压力、羞耻心」）。空引导时行为与旧版完全一致。
+
+### 分层
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 纯函数 | `src/renderer/components/Character/stateRecommendPrompts.ts` | `buildStateRecommendPrompts`：角色卡上下文 + 已有状态键 + 全局键 + guidance → system/user |
+| UI | `CharacterStateConfigPanel.tsx` | 内联输入（上限 500，Enter 触发）+ 按钮；`recommendHint` 状态 |
+| IPC | 复用 `sendAssistantAIStreamRequest` | 无新增通道 |
+
+### 关键决策
+
+1. **引导以最高优先级注入 system**：点名状态必须覆盖（去重后），未点名由 AI 按角色补充；
+   输出 JSON 格式要求**不得被引导覆盖**（单测锁定）。
+2. **空引导零变化**：不产生引导段，避免影响既有行为（回归用例）。
+3. **提示词抽成纯函数**：本仓库无 React 测试库，组件内逻辑不可单测，故按项目约定先抽纯函数再断言。
+4. 推荐日志追加「引导：…」，便于回溯结果是否由引导驱动。
+5. **分号切分（v1.33.1）**：`splitGuidanceItems` 按 `;` / `；` 切分，每段 = 一个独立状态，
+   以编号清单注入并要求"每项各出一条推荐、不得合并/遗漏"；顿号与逗号**不作分隔符**
+   （常出现在一句话内部，拆开会语义反转）。
+
+### 20 阶段编辑器的自定义引导指令（v1.34.0）
+
+| 项 | 说明 |
+|---|---|
+| UI | 阶段编辑器按钮行内联输入框（`AI 生成 20 阶段` / `AI 润色` 共用），placeholder「自定义引导指令（可选，仅本次有效）」 |
+| 纯函数 | `stagePromptUtils.buildStageCustomInstructionSection`：空指令返回空串；非空注入【用户自定义引导指令（最高优先级）】，上限 300 字 |
+| 注入位置 | system prompt 末尾（生成与润色两条链路） |
+| 持久化 | **不持久化**（用户选择「仅本次有效」）；与持久化的「数值语义引导 stageHint」分工：后者定义数值含义，前者定义本次写法 |
+| 失败可见性 | `aiGenerateStages` 返回 `{ stages, error }`，空回复单独提示「激活引擎不可用/模型名或地址错误」，不再静默 |
+
+---
+
+## 模型元数据探测与自动回填（v1.32.0，2026-11-30）
+
+### 概述
+
+「测试连通性」成功后会同时探测模型元数据（上下文窗口 / 最大输出 token），并按用户拍板规则回填引擎配置：
+**强制覆盖**、**无真实值不猜并提示**。起因：用户要求「点击测试模型链接自动获取模型所有属性并填充，如最大 token 数」。
+
+### 架构分层
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 共享类型 | `src/shared/types/aiModelMetadata.ts` | `AIModelMetadata`（contextWindow / maxOutputTokens / source / notes） |
+| 主进程探测 | `src/main/services/ai/modelMetadataProbe.ts` | 多来源探测 + 纯提取函数（可单测） |
+| IPC | `src/main/ipc/handlers/aiHandlers.ts` `ai:probeCapabilities` | 与 capabilities 并行返回 `{ capabilities, metadata }` |
+| 渲染层回填 | `Settings/hooks/useAIEngineSettings.ts` | `applyModelMetadata`（强制覆盖写表单）+ 主面板持久化 |
+| UI | `Settings/AIEngineSettingsPanel.tsx` | 新增 context_window 输入项、结果区元数据展示 |
+
+### 探测来源（按顺序，命中即停）
+
+| 端点 | 典型运行时 | 字段 |
+|---|---|---|
+| `GET {base}/v1/models` | vLLM / 部分网关 | `max_model_len` / `max_context_length` / `context_length` / `max_output_tokens` |
+| `GET {base}/props` | llama.cpp llama-server | `default_generation_settings.n_ctx` |
+| `GET {base}/api/v0/models` | LM Studio | `max_context_length` |
+| `POST {base}/api/show` | Ollama | `model_info["*.context_length"]` |
+
+### 关键决策
+
+1. **禁止估算**：没有 `maxOutputTokens` 就留空（用户明确否掉「上下文 ÷ 4」），结果区给出原因。
+2. **强制覆盖**：探测到真实值即覆盖表单，不判断用户是否手改过。
+3. **两个入口语义不同**：主面板测试 → 回填并持久化激活引擎；引擎弹窗测试 → 只回填表单，由「保存修改」落盘。
+4. `context_window` 未知时**不回退默认值**（`buildEngineFormValuesFromSetting` 返回 undefined），
+   避免伪造窗口导致跑团裁剪算错；`0/空` 语义为「未知，不裁剪」。
+
+---
+
+## 群聊模式（Spec: add-group-chat-mode，v1.22.0，2026-11-03）
+
+### 概述
+
+创作中心第三个独立面板：多个角色卡在同一会话中按逻辑时序**自主发起 / 承接对话**，
+支持统一人物设定与全局规则约束、分角色参数/状态/记忆知识库/图片/阅读外观配置，
+以及与写作模式对齐的**可选大纲**（开启引导剧情、关闭自由演进）。模块可独立部署，
+不修改既有单角色对话链路。
+
+### 架构分层
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 共享契约 | `src/shared/types/groupChat.types.ts` | 会话/席位/规则/策略/图片/阅读/大纲/消息实体、IPC 请求响应、默认值与 chatId 生成 |
+| 主进程 | `src/main/services/groupChat/GroupChatStorageService.ts` | 会话 JSON 持久化（`appData/data/groupChats/<id>.json`，tmp+rename 原子写、id sanitize、列表按 updatedAt 倒序） |
+| 主进程 | `src/main/services/groupChat/GroupChatOutlineService.ts` | AI 生成大纲 + AI 导演选人（复用 `AIService.callChatAPI`，JSON 容错解析） |
+| 主进程 | `src/main/services/groupChat/GroupChatSetupGeneratorService.ts` | 描述 → 模式判定 + 规则/法官/角色/大纲生成（v1.25.0，复用 `AIService.callChatAPI` + `extractJson`，返回前统一归一化） |
+| IPC | `src/main/ipc/handlers/groupChatHandlers.ts` | 7 通道：`listSessions/loadSession/saveSession/deleteSession/generateOutline/directSpeaker/generateSetup` |
+| 纯逻辑 | `GroupChatMode/engine/{groupPromptBuilder,speakerSelector,outlineDirector,imageTrigger}.ts` | 提示词分层、选人启发式、大纲推进、图片触发（全部纯函数、可单测） |
+| 引擎 | `GroupChatMode/engine/{GroupChatEngine,GroupChatTurnRunner}.ts` | 状态机、单轮串行调度、epoch 守卫、轮次预算、失败阈值、状态/大纲/图片后处理 |
+| 装配 | `GroupChatMode/services/groupChatEngineWiring.ts` | 引擎依赖注入：每轮读 store 快照组装引擎配置/记忆/知识/状态，状态落库、SD 出图、选人 IPC |
+| UI | `GroupChatMode/{GroupChatEntry.tsx,components/*}` | 列表/新建向导/工作区/顶栏/控制栏/消息气泡/输入条/配置面板/大纲抽屉 |
+| 事件总线 | `GroupChatMode/stores/{useGroupChatSessionStore,useGroupChatUIStore}.ts` | 会话快照 + 600ms 防抖落盘；UI 开关（配置/大纲/选中席位） |
+
+### 关键设计决策
+
+1. **单轮串行而非并行请求**：同一会话同时只允许 1 个在途 `ChatEngine` 请求，避免多角色
+   流式回调相互串话；「逻辑上的多角色并发」通过串行轮转实现。
+2. **每轮新建 ChatEngine 实例**：不复用单例，杜绝上一轮监听器/abort 状态污染下一轮。
+3. **epoch 代次守卫**：每轮 `turnEpoch += 1`，用户介入/停止时再递增；迟到回调对比 epoch，
+   不匹配则丢弃，保证「中断后无幽灵消息」。
+4. **配置热更新**：每轮 `deps.getSession()` 重新读取 zustand 快照，规则/参数/大纲开关
+   在下一轮立即生效，无需重启自动推进。
+5. **大纲禁用零注入**：`buildOutlineSection` 仅在 `outline.enabled` 时返回段落；
+   关闭时提示词中不存在任何大纲文本，剧情完全自由发散。
+6. **隔离 chatId**：分角色记忆/状态 `group:{sessionId}:{roleId}`，全局记忆 `group:{sessionId}:global`，
+   与单角色对话的 chatId 空间不重叠。
+7. **图片异步不阻塞**：图片任务独立 Promise，失败只标记该消息 `image.status='error'`，
+   不改变对话轮次状态。
+
+### 数据与状态
+
+- 会话 `schemaVersion = GROUP_CHAT_SCHEMA_VERSION (1)`，独立于 `storage.types` 的 `CURRENT_VERSION`。
+- `runtime.status`: `idle | running | paused | waiting_user | error`；`turnCount` 累计成功轮次。
+- 消息 `status`: `sending | sent | failed | interrupted`；`speakerId = 'user'` 表示用户介入。
+- 状态增量：引擎剥离 `<<<STATE_UPDATE>>>...<<<END_STATE_UPDATE>>>` 后调用
+  `characterState.update(chatId, defs, deltas, 5)`；标签剥离复用 `parseStateUpdateTag`。
+- 大纲进度：AI 输出 `<<<OUTLINE_DONE:nodeId>>>`，`outlineDirector.advanceOutline` 纯函数推进；
+  节点耗尽返回 `{ exhausted: true }`，引擎自动暂停。
+
+### 描述驱动生成与一键存卡（v1.25.0）
+
+- 向导 `GroupChatNewSessionWizard` 分「选择角色卡 / AI 生成设定」两条路径；AI 路径调用
+  `groupChat.generateSetup({ description, userName, roleCount })`，生成结果先预览（标题可改）再创建。
+- 生成结果经 `createGeneratedGroupChatSession` 落地为会话内席位（`characterCardId=''`、头像留空）；
+  法官为 `kind='judge'`、`order=-1`，`trpg` 时写入 `config.trpg.judgeRoleId/judgeName`；
+  `script` 启用大纲并激活首节点，`free` 保持大纲关闭。
+- 工作台顶栏「存为角色卡」列出非法官且未绑定角色卡的席位；`saveRoleToCard` 用 Canvas 画 256×256 占位头像，
+  `character.createFromImage` 写 PNG 卡，`character.setCharacterState` 写状态定义，重名自动追加 `-2/-3`。
+- 保存成功后宿主 `patchSession` 回填 `characterCardId / characterCardName / avatarDataUrl` 并 `saveNow()`。
+
+### 涉及文件
+
+- 新增：`src/shared/types/groupChat.types.ts`
+- 新增：`src/main/services/groupChat/{GroupChatStorageService,GroupChatOutlineService}.ts`
+- 新增：`src/main/ipc/handlers/groupChatHandlers.ts`
+- 新增：`src/renderer/components/Creative/GroupChatMode/**`（入口、组件、engine、services、stores、样式）
+- 修改：`src/main/ipc/index.ts`（注册 handler）、`src/main/preload.ts`（`groupChat` 命名空间）、
+  `src/renderer/types/electron.d.ts`（类型声明）、
+  `src/renderer/components/Chat/CreationCenter.tsx`（第三面板 + 懒加载对话框）
+- 新增（v1.25.0）：`src/main/services/groupChat/GroupChatSetupGeneratorService.ts`、
+  `GroupChatMode/services/saveRoleToCard.ts`、`GroupChatMode/components/SaveRoleToCardModal.tsx`
+- 修改（v1.25.0）：`GroupChatNewSessionWizard.tsx`（双路径）、`ChatModeWorkspaceHost.tsx`（存卡入口）、
+  `GroupChatMode/services/castFactory.ts`（`createGeneratedGroupChatSession`）、
+  `ChatModeCore/adapters/migrateV2ToV3.ts`（修正 `deriveMode`）
+
+### 验证结果（2026-11-03）
+
+- 新增测试 5 文件 45 项全部通过（存储 / 提示词 / 选人 / 大纲与图片 / 引擎）。
+- `tsc --noEmit` 错误总数 498，与改动前基线一致，群聊相关文件零错误。
+- dev 运行时日志：`[group-chat] handler 已注册（会话 CRUD + 大纲 + 选人）`、
+  `[setting-handler] 设置加载成功`；vite 5174 监听、electron 进程存活。
+- 按要求**未做 UI 截图测试**。
+- 已知基线失败（与本次无关）：`CharacterDialogueChat/__tests__/e2e-performance.test.ts`
+  中 2 项 `retrieveChatHistory` 在本地 jsdom 环境失败。
+
+### ⚠️ 重点标记（开发中踩坑与规避）
+
+1. **相对路径层级**：`GroupChatMode/engine|services` 到 `src/shared` 是 **5 层**
+   （`../../../../../shared`），到 `components/Character` 是 **3 层**；曾多次写成 4/6 层导致编译失败。
+2. **暂停状态被覆盖**：`loop` 末尾无条件 `setStatus(autoRunning?'running':'idle')` 会把
+   `paused` 冲掉；修复为在 `runTurn` 后显式检查 `pauseRequested` 并提前 return。
+3. **状态标签残留**：引擎最初不剥离 `STATE_UPDATE`，UI 会显示原始标签；改为先
+   `extractOutlineProgress` 再 `parseStateUpdateTag`，用 `cleanedContent` 作为最终内容。
+4. **大纲分支类型**：`GroupOutlineNode.branchOptions` 是结构化 `{id,label,hint?}[]`，
+   模型返回字符串时必须归一化，直接 `asStringArray` 会触发 tsc 类型不兼容。
+5. **列表排序测试不稳**：`saveSession` 会刷新 `updatedAt`，测试需直接写文件构造固定时间戳。
+
+## 群聊跑团模式（TRPG）UI（Spec: refactor-group-chat-to-trpg-mode，Task 4 / 5，2026-11-05）
+
+### 概述
+
+在既有群聊模式之上新增跑团（TRPG）UI 层：模式开关、法官席位、轮次/阶段展示、
+消息可见性徽标与跑团配置面板。引擎与共享类型（`GroupChatTrpgConfig`、
+`GroupChatRole.kind / visibility / roundIndex / phase / actionKind`）已先期完成，
+本次仅做渲染层接入，不改动引擎逻辑。
+
+### 关键实现
+
+| 位置 | 职责 |
+|---|---|
+| `GroupChatMode/services/castFactory.ts` | 新增纯函数 `ensureTrpgJudge(session, displayName?)`：复用现有法官，否则追加固定 id `trpg-judge`、`kind='judge'`、`order=-1` 的席位并回填 `config.trpg.judgeRoleId`；幂等 |
+| `GroupChatMode/components/GroupChatModeSwitch.tsx` | 自由群聊 ↔ 跑团开关；开启时自动补法官并同步 `judgeName`；关闭仅置 `enabled=false`，保留席位数据；`running` 时 `Modal.confirm` 提示作废在途轮次 |
+| `GroupChatMode/components/GroupChatHeader.tsx` | 跑团时展示法官名 + 「法官」金色 Tag、`第 N 轮 · 申报/裁决/发布`、排除法官的玩家数；法官头像单独渲染，玩家头像列表过滤 `kind==='judge'` |
+| `GroupChatMode/components/GroupChatMessageBubble.tsx` | 跑团模式可见性徽标：仅法官 / 定向→角色名 / 私密；行动徽标：申报 / 裁决；法官消息琥珀左边框与头像光环；用户仍可见全部消息（不按可见性过滤） |
+| `GroupChatMode/components/GroupChatMessageArea.tsx` | 传入 `trpgEnabled` 与 `roleNames`（席位 id → 展示名）供定向目标解析 |
+| `GroupChatMode/components/GroupChatControlBar.tsx` | 跑团模式下单步按钮文案改为「单步（推进一个阶段）」 |
+| `GroupChatMode/components/GroupChatConfigPanel.tsx` | 新增「跑团」Tab：启用开关、法官席位选择/新建、法官名、主持人规则、申报/用户介入可见性、单次推进轮数、允许私聊；席位页法官打金色「法官」标签 |
+| `GroupChatMode/components/TrpgRolePermissionPanel.tsx` | 分角色权限（可私聊 / 可隐藏行动 / 可接收定向信息），经 `getTrpgRolePermission` 读取、`patchConfig` 写入；信息隔离不可关闭 |
+| `GroupChatMode/stores/useGroupChatUIStore.ts` | `GroupChatConfigTab` 新增 `'trpg'` |
+
+### 验证结果（2026-11-05）
+
+- `npx vitest run src/renderer/components/Creative/GroupChatMode`：8 文件 69 项全部通过。
+- 新增测试：`trpg/__tests__/TrpgEngine.test.ts`（运行中修改法官规则/申报可见性，下一轮生效）、
+  `services/__tests__/castFactory.trpg.test.ts`（`ensureTrpgJudge` 唯一性与幂等）。（`TrpgEngine` 该实现已于 v1.24.0 下线）
+- `tsc --noEmit` 错误总数 498，与基线一致；本次改动文件零错误。
+- 按要求**未做 UI 截图 / 浏览器测试**。
+
 ## 写作模式 2.0（Spec: refactor-writing-mode-v2，Phase 0 + Phase 1 完成，2026-09-29）
 
 ### 概述
@@ -7362,3 +7628,975 @@ const cands = [base, ...]                  // 别名分支读到的其实是上�
 
 **验证**：删除后重跑 BFS —— 总文件 730 → **727**，[A] 5 → **4**（全为保留/ambient），[B] 104 → **102**，**无连带孤立**；`tsc --noEmit` **509 条**（基线持平）、TS2307 **2**（基线一致）、命中已删模块名 **0**；dev server（旧进程全终止后重启）5174 端口监听、启动日志 **160 行**、除预存 `[agent-handlers] Learning services init failed (degrading...)`（旧日志同样存在）外**零 error**。
 
+## §54 剧情随机判定点数（2026-11-01）
+
+### 定位
+
+只为给 AI 一个每回合唯一的概率判定依据：每条用户消息由主进程公平生成一个 1-100 的点数，注入系统提示词后，AI 按角色卡、设定或前文中写明的百分比直接判定事件是否发生。系统不保存判定规则、不做区间匹配、不计算修正，也不提供任何判定 UI。
+
+### 分层与数据流
+
+| 层 | 文件 | 职责 |
+| --- | --- | --- |
+| 主进程服务 | `src/main/services/checkService.ts` | `CheckRollResponse = { success: true; value } \| { success: false; error }`；`CheckService(rng?)` 默认 `crypto.randomInt(1, 101)`（max 为排他边界，得到 1-100 闭区间）；`roll()` 校验有限整数 1-100，非法值返回 `success: false` 而不抛异常；导出单例 `checkService` 与 `rollCheck()` |
+| IPC | `src/main/ipc/handlers/checkHandlers.ts` | 注册 `check:roll`（无入参），try/catch 将异常降级为 `success: false` |
+| 桥接 | `src/main/preload.ts` | 暴露 `electronAPI.check.roll()` |
+| 桥接 | `src/renderer/services/characterChatService.ts` | 渲染层封装 `check.roll()` |
+| 提示词 | `CharacterDialogueChat/checkPrompts.ts` | 唯一函数 `buildRandomCheckPrompt(value)`，产出 `<random-check>` 段 |
+| 命令入口 | `Common/SlashCommand/builtinCommands.ts`、`ChatInputBar.tsx`、`ChatActionBar.tsx` | 注册 `/roll`（别名 `/check`、`/鉴定`、`/掷点`），回调 `ChatInputBar` → `hooks.rollDice()` |
+| 手动点数暂存 | `CharacterDialogueChat/CharacterDialogueChat.hooks.ts` | `pendingManualRollRef` 暂存手动点数；下一条 dialogue 消息优先消费并清除 |
+| 注入 | `CharacterDialogueChat/CharacterDialogueChat.hooks.ts`（L1748-1775） | `dialogue` 模式下优先取手动点数、否则自动掷点，并把提示词追加到 `effectiveSystemPrompt` |
+
+数据流（自动）：`dialogue` 请求 → `checkService.roll()`（`crypto.randomInt(1, 101)`）→ `buildRandomCheckPrompt(value)` → 追加到 `effectiveSystemPrompt`（`</instructions>` 闭合前）→ 随请求进入模型。
+
+数据流（手动 `/roll`）：输入 `/roll` → `rollDice()` → `checkService.roll()` → 存入 `pendingManualRollRef` 并提示用户 → 下一条 `dialogue` 请求优先消费该点数（记录 `[RandomCheck] 使用手动点数=N`）→ 用后立即清除，只生效一次。
+
+### 手动掷点 `/roll`
+
+输入 `/roll`（别名 `/check`、`/鉴定`、`/掷点`）立即由主进程生成 1-100 点数，前端提示「本轮判定点数：N（下一条消息生效）」，同时把点数存入 `pendingManualRollRef`。下一条 `dialogue` 消息构建提示词时：
+
+- 若 `pendingManualRollRef` 非空，直接使用该值（覆盖本轮自动掷点），记 `[RandomCheck] 使用手动点数=N`，并立即置空，保证只生效一次；
+- 若为空，则按原逻辑调用 `checkService.roll()` 自动掷点，记 `[RandomCheck] 本回合判定点数=N`。
+
+流式回复期间 `/roll` 被 `guardStreaming` 拦截，提示「请等待当前回复完成」。命令入口链路：`builtinCommands.ts` 注册命令 → `ChatInputBar` 注入 `onRollDice` 回调 → `ChatActionBar` 传 `chat.rollDice` → `hooks.rollDice()`。
+
+### 判定规则
+
+提示词要求 AI 在处理本回合带概率的不确定事件时，直接用该点数判定：
+
+- **点数 > 100 - 概率** 视为事件发生，否则视为不发生（等价于发生概率即该百分比）。
+- 概率 50% → 点数 51-100 发生，1-50 不发生。
+- 概率 10% → 点数 91-100 发生。
+- 概率 90% → 点数 11-100 发生。
+
+同时要求：不得自行编造或改动概率、不得重新掷点；判定结果自然融入叙述，且不向用户透露点数、百分比或判定规则。
+
+### 续写不注入
+
+`promptType === 'continuation'`（续写）不掷点、不追加提示词。续写是对已有剧情的延续，若再次判定会打断连贯性，并形成「续写又判一次」的循环。
+
+### 降级行为
+
+- `checkService.roll()` 返回 `success: false` 或抛异常时，仅记 warn（`[RandomCheck] ... 本轮不做概率判定`）；该回合不追加提示词、不做概率判定，对话照常继续。
+- 成功时记 info 日志 `[RandomCheck] 本回合判定点数=N`，便于排查。
+- 点数只来自主进程，渲染层不得自行 `Math.random()`，保证公平与可复现。
+
+### 关键文件与测试
+
+- `src/main/services/checkService.ts`、`src/main/ipc/handlers/checkHandlers.ts`、`src/main/preload.ts`、`src/renderer/services/characterChatService.ts`。
+- `src/renderer/components/Character/CharacterDialogueChat/checkPrompts.ts`、`CharacterDialogueChat.hooks.ts`（L1719-1734）。
+- `src/main/services/__tests__/checkService.test.ts`：6 例——注入 rng 为 1 / 100 时点数正确、默认 rng 连续 200 次落在 1..100、rng 返回 0 / 101 / NaN 时返回 `success: false` 且不抛异常。
+
+### 已下线能力（勿再引用）
+
+`src/shared/checkSystem/`（区间分支、归一化、概率派生、预设、标签解析）、`CheckCard.tsx/.css` 判定卡、`CheckModal.tsx/.css` 鉴定面板、`builtinCheckRules.ts`、原独立的 `/check` 鉴定命令（现仅作为 `/roll` 的别名）与「随机鉴定」命令面板项、`checkSystem` 设置项、AI `<<<CHECK_REQUEST>>>` 标签协议、`ChatMessage.checkState` 均已删除。
+
+### 【重点标记】设计过度被用户否决（2026-11-01）
+
+- 现象：首版把「随机判定」实现成区间分支 + 概率派生 + 判定卡 + 规则库 + AI 标签协议的一整套子系统，被用户判定为「完全偏离」。
+- 用户的真实意图：**只要一个 1-100 的随机数交给 AI**，AI 依据角色卡/设定里写明的百分比直接判定（如「怀孕概率 50%」→ 51-100 为怀孕），不需要任何 UI 或规则配置。
+- 结论：涉及「让 AI 做判定」的需求，优先问清**谁来做判定、概率写在哪**；能由 AI 读设定直接判定时，系统侧只提供随机源，不实现阈值模型。
+- **【重点标记】首版遗漏了用户要求的手动触发入口（2026-11-02）**：用户明确要求「输入命令立即掷点、点数在下一条消息生效」，首版只实现了每轮自动掷点，导致需求反复沟通后才补齐。系统必须同时支持**自动每轮掷点**与 **`/roll` 手动掷点**（手动值覆盖当轮自动值且只生效一次）。
+
+---
+
+## 对话模式假「响应超时」与自维持故障链（v1.20.1，2026-11-02）
+
+### 【重点标记】用户两次反馈后才定位：请求其实全部成功
+
+- 现象：对话模式弹出「响应超时 / 重试 / 关闭」，AI 气泡为空白；用户反馈「仍旧响应超时」。
+- 反证：`logs/ai-service/ai-service_20261101.log` 中该时段每次请求均为
+  `status=200 | ttfb≈12s | total≈80-105s | finish=stop | attempts=1`；回复内容完整。
+- 结论：`响应超时` 文案**只由渲染层 300s 定时器产生**（`CharacterDialogueChat.hooks.ts` 中
+  `dispatch({type:'STREAM_ERROR', error:'响应超时'})`），与服务端/主进程超时无关；
+  `logs/ai-handler` 周期性出现「没有找到活跃的 AI 请求可取消」是该定时器误触发的佐证。
+
+### 故障链（三环，缺一不成立）
+
+1. **定时器泄漏**：旧实现只在 `engine.onComplete / onError` 清理；而 `ChatEngine.cancelRequest()`
+   会置 `isCancelled=true` 并清理监听，`handleComplete/handleError` 因此早返，hooks 的终态回调
+   根本不执行 → 停止、清空、超时等取消路径必然残留一个 300s 定时器。
+2. **过期定时器误杀新请求**：泄漏定时器 5 分钟后触发，执行 `engine.cancelRequest()`，取消当时
+   正在生成的新请求。智能体模式请求走 `agent:run`（不产生 `ai:request`），所以 `ai:cancel` 会记录
+   「没有找到活跃的 AI 请求可取消」，但同一次取消里的 `agent.cancel()` 确实掐断了在飞的智能体运行。
+3. **空白气泡 + 再次泄漏**：`runViaAgentCore` 在 `isCancelled` 时直接 `return`，不回调
+   `completeCallback` → 目标消息停在 `sending` 且内容为空；若 `targetMessageId` 与上一轮相同
+   （「继续」与重试都指向同一条 assistant 消息），过期定时器的 `STREAM_ERROR` 正好落在这条空白消息上，
+   用户看到的就是「空白气泡 + 响应超时」，随后新定时器再泄漏，形成自我维持循环。
+
+### 修复要点（`CharacterDialogueChat.hooks.ts`）
+
+- **空闲超时**：`armStreamTimeout()` 在请求开始时挂 300s，每收到一个 chunk 即重置；
+  预处理（RAG 检索 / 记忆表拉取 / 提示词拼装）不再计入计时。
+- **代次守卫**：`requestEpochRef` 每次 `requestAIResponse` 自增；过期定时器触发时代次不匹配则只记
+  `Ignored stale stream timeout (epoch N)` 后返回，绝不取消当前请求；同时校验目标消息仍为 `sending`。
+- **全路径清理**：定时器句柄提升为 hook 级 `streamTimeoutHandleRef`，覆盖
+  `onStream(isDone)`、`onComplete`、`onError`、`sendMessage` 异常、`cancelRequest`、`clearChat`
+  与外层 catch 兜底；`cancelRequest` / `clearChat` 额外 `requestEpochRef.current += 1` 作废代次。
+
+### 同类问题排查口径（先做，再改代码）
+
+1. 先看 `logs/ai-service` 是否有 `status=200`：若成功 → 问题在渲染层终态回调或定时器，
+   不要调大超时数值、也不要加重试次数。
+2. 再看 `logs/ai-handler` 是否出现「没有找到活跃的 AI 请求可取消」：出现即说明有渲染层代码
+   在无 `ai:request` 时调用 cancel，优先排查定时器与取消路径的清理逻辑。
+3. 智能体模式下对话请求走 `agent:run`，`ai:cancel` 的「无活跃请求」日志是**正常噪声**，
+   不要按字面判断为取消失败。
+
+### 遗留风险（未在本次处理）
+
+`ChatEngineFactory.getOrCreateDefaultEngine()` 以 `default_<engineId>` 为键共享同一 `ChatEngine`
+实例，对话、AI 代写用户回复、润色、上下文压缩都通过 `engine.onStream/onComplete/onError`
+注册**实例级回调**；任一流程后注册即覆盖前者。若后续仍出现「服务端成功但内容不落屏」，
+优先怀疑该共享回调被覆盖，需改为按请求绑定回调或为对话链路使用独立实例。
+
+---
+
+## §55 【重点标记·性能】页面进入加载慢：重复 IO / 主进程阻塞治理（v1.22.1，2026-11-04）
+
+### 现象与实测
+
+用户反馈「各个功能进入时加载慢，部分页面超过 3 秒」（打包后的应用）。实测本机数据：
+
+| 项目 | 实测值 | 说明 |
+| --- | --- | --- |
+| `appData` 总体积 | 3.87 GB / 9988 文件 | 其中 `Cache` 327MB/2280 文件、`Code Cache` 27MB/6283 文件（Chromium 缓存，非业务数据） |
+| `data/settings.json` | ~1.4 MB | 其中 `versions` 20 份历史快照约 558 KB |
+| `data/characters` | 31 张 PNG / 90.8 MB | 单张约 3 MB，原列表每次全量读取+解析 |
+| `dist` 分包 | `vendor-milkdown` 1.32 MB、`vendor-antd` 1.3 MB | 后续 P1 项 |
+
+### 【重点标记】四个根因
+
+1. **设置被重复加载**：`settingStore.fetchSetting()` 无 in-flight 去重、也不判断「已加载」，
+   App 启动一次后，Dashboard / Settings / Character / WorldBook / ChatManager /
+   CharacterCardGenerateModal / MarkdownEditor 进入时各再加载一次；PromptManagement 的
+   `PromptAssemblyView` / `PromptFlowChart` / `PromptPreview` 还各自直接调 `setting:load`。
+   每次都是主进程重新读盘 + `JSON.parse` 1.4 MB，再经 IPC 克隆，渲染层还要
+   `redactSecrets(JSON.stringify(result))` 同步处理整包。
+2. **`app:getUserDataSize` 同步递归扫描**：`getDirectorySize` 用 `readdirSync/statSync`
+   遍历 userData（3.87GB/9988 文件），**阻塞主进程事件循环**，期间所有 IPC 排队变慢；
+   且把 Chromium 缓存也算进去。
+3. **列表缩略图读全尺寸原图**：`characterThumbnailCache` 的 `ThumbnailImage` 走
+   `file:readAsBase64`，主进程用 `readFileSync` 同步读整张卡；一屏 10 张 ≈ 30 MB，
+   而项目已有 `thumbnail:get` 60px 管线（实测缩略图 54–108 KB/张）。
+4. **角色列表每次全量解析**：`characterService.listCharacters()` 对每张 PNG 完整
+   `readFile` + 解析 CharacterCard，无缓存；Dashboard / 角色管理 / 创作中心重复付出。
+
+### 本次改动（P0）
+
+- `src/renderer/stores/settingStore.ts`：新增模块级 `settingFetchPromise`——
+  `setting` 已存在直接复用；并发调用共享同一 Promise；失败时保持 null 以便重试；
+  删除整包 `JSON.stringify` 调试日志（改为仅记录 `success=`）。
+- 移除页面级重复加载：Dashboard / Settings / CharacterManager / WorldBookManager /
+  ChatManager / CharacterCardGenerateModal / MarkdownEditor（改为依赖 App 全局加载）。
+- PromptManagement 三视图：`loadEngineSystemPrompt()` 改为同步读
+  `useSettingStore.getState()` 的 `setting`，不再各自 `setting:load`。
+- Dashboard 的 `testAiEngine`：不再自行 `setting.load()`，等待 store 加载完成；
+  加载期间保持 loading，避免闪现「未配置」。
+- `src/main/ipc/handlers/fileHandlers.ts`：`getDirectorySize` 改异步 `fs/promises`，
+  顶层排除 `CHROMIUM_CACHE_DIRS`（Cache / Code Cache / GPUCache / Dawn* / ShaderCache /
+  blob_storage / Crashpad）；结果缓存 5 分钟。
+- `file:readAsBase64` 改异步 `fsp.readFile`（原 `readFileSync` 阻塞主进程）。
+- `characterThumbnailCache.tsx`：`ThumbnailImage` 改走 `thumbnail:get`（256px，
+  失败降级原图）；`AvatarImage` 保留原图（详情弹窗需要完整分辨率）。
+- `characterService.ts`：列表缓存以「文件名 + size + mtime」指纹失效；
+  写 / 导入 / 删除 / 切换目录时 `invalidateListCache()`；并发只解析一次。
+
+### 验证
+
+- `npx tsc --noEmit` 错误总数 **498**，与 v1.22.0 CHANGELOG 记录的基线一致，本次改动文件零新增错误。
+- 按 AGENTS 流程重启 dev（5174 + Electron 进程）；日志确认启动链路正常、
+  主进程未因异步改造出现异常；App 启动期间 `setting:load` 仅由全局加载触发一次。
+- 缩略图缓存目录 `appData/thumbnails` 中既有 158 张 54–108 KB 文件，验证管线可复用。
+- 页面「手感」为打包应用的主观指标，建议后续在 `page:enter` 处加 time mark 采集
+  真实 P50/P95（本次未做运行时插桩，仅做主进程/静态验证）。
+
+### 后续 backlog（P1/P2，未实施）
+
+- `PageTransition` 退场 300ms 后才挂载新页面 → 改为立即挂载、动画只做视觉。
+- Dashboard 每次进入都重打 AI/向量连接测试 → 结果缓存 5–10 分钟或手动触发。
+- `vendor-milkdown` 1.32 MB 在多数页面被加载 → 编辑器二次 `lazy import`。
+- `settings.json` 瘦身：versions 快照剔除 base64、背景图落盘，单次加载 1.4MB → 几十 KB。
+
+## §56 群聊跑团（TRPG）模式：法官主持 + 结构化信息隔离（v1.23.0，2026-11-05）
+
+> Spec: `refactor-group-chat-to-trpg-mode`。在既有群聊之上叠加跑团层，**不改自由模式行为**。
+>
+> ⚠️ **v1.24.0 起本节描述的 `GroupChatMode/trpg/` 与 `components/TrpgIsolationInspector.tsx` 已删除**，
+> 现役实现见 `ChatModeCore/`（见下文「模块分布」后的小节）。
+
+### 1. 席位与数据模型（schema v2）
+
+| 概念 | 字段 | 说明 |
+| --- | --- | --- |
+| 法官席位 | `GroupChatRole.kind='judge'` | 固定 id `TRPG_JUDGE_ROLE_ID`（`trpg-judge`），`order=-1`；不参与普通轮转 |
+| 消息可见性 | `visibility: public / directed / private / judge` | `directed` 依赖 `visibleTo: string[]`；缺省 = `public` |
+| 轮次与阶段 | `roundIndex`、`phase: declaration / adjudication / publication` | 消息级 + `runtime` 级各一份 |
+| 消息类型 | `actionKind: declare / speak / whisper / judge` | 申报、普通发言、隐藏行动、法官产物 |
+| 配置 | `config.trpg: GroupChatTrpgConfig` | 开关 / 法官席位与名称 / 主持人规则 / 申报可见性 / 用户介入可见性 / 每轮预算 / 私聊开关 / 分角色权限 |
+
+- `GROUP_CHAT_SCHEMA_VERSION` **1 → 2**；`normalizeGroupChatSession(raw)` 在 `GroupChatStorageService`
+  的 list/load/save 统一入口执行迁移：旧消息补 `visibility='public'`、旧角色补 `kind='player'`、
+  `config.trpg` 补默认（`enabled=false`）。**旧会话载入行为与升级前一致**，非法结构返回 null 而非崩溃。
+- 会话仍只写 `data/groupChats/<id>.json`；不触碰 `storage.types.CURRENT_VERSION` 与 `memories/chats`。
+
+### 2. 信息流（狼人杀式单向中转）
+
+```
+玩家角色 ──申报(actionKind=declare, visibility=defaultDeclarationVisibility)──▶ 法官
+隐藏行动 ──<<<TRPG_WHISPER:目标>>>...<<<TRPG_END_WHISPER>>>──▶ 仅法官可见消息(actionKind=whisper)
+法官 ──JSON 裁决──▶ publicNarration(公开) / directedMessages(定向) / hiddenNotes(仅法官)
+                  / actionResults(公开判定) / stateChanges(状态增量) / roundBrief(仅法官) / nextPhase
+系统 ──按路由写入消息 + 应用状态增量──▶ 下一轮申报
+```
+
+- **法官是唯一中转核心**：角色之间不存在直接通道；定向信息也只能由法官产物产生。
+- 法官输入 = `buildJudgeView(session)`：全量消息（含仅法官笔记）+ 全部角色状态快照 + 全员申报
+  （未申报者标注 `missingDeclaration`）。
+- 用户介入默认公开，可配置为「仅法官」（`userInterjectVisibility='judge'`）。
+
+### 3. 隔离不变量（硬约束，无配置可关闭）
+
+1. `buildRoleView(session, roleId)` 的可见消息集 **只可能** 来自：
+   - `visibility='public'`；
+   - `visibility='directed'` 且 `visibleTo` 含该角色；
+   - 该角色自己产生的消息（含自己的私密/隐藏行动）。
+2. 他人的 `private` / `judge` / 他人申报 / `sending` 中的内容 **永不出现在该角色视图**。
+3. 角色提示词、可见历史、知识检索输入全部由该切片的 `visibleMessages` 构造，
+   **不允许任何路径直接读取全量 `session.messages`**（`groupChatEngineWiring.collectMemory` 亦遵守）。
+4. 定向消息仅对 `visibleTo` 中角色与法官/用户可见；法官产物无合法目标时降级为公开旁白并加前缀。
+5. 角色 stop sequences 含法官名（含停用法官），防止角色冒充主持人。
+6. `TrpgIsolationInspector` 直接调用 `buildRoleView` 渲染，与真实提示词同源，不另写一套过滤逻辑
+   （该实现已于 v1.24.0 下线，现役为 `ChatModeCore/components/IsolationInspector.tsx`）。
+
+### 4. 模块分布
+
+| 文件 | 职责 |
+| --- | --- |
+| `engine/roleVisibility.ts` | 自由模式可见性隔离：`getVisibleMessages` / `buildRoleVisibleSession`（`GroupChatEngine` 的提示词与历史只取可见切片） |
+| `services/groupChatEngineWiring.ts` | 统一装配 `GroupChatEngine`（自由模式）；跑团/剧本走 `ChatModeCore/runtime/createChatModeRuntime` |
+| `services/castFactory.ts` | `ensureTrpgJudge`（幂等创建/复用法官席位） |
+| `components/TrpgJudgePanel.tsx` | 旧版法官日志面板（跑团主工作台已迁至 `ChatModeCore/components/`） |
+
+### ChatModeCore 四层架构与端口契约（v1.24.0）
+
+> 三模式（自由 / 剧本 / 跑团）统一由 `src/renderer/components/Creative/ChatModeCore/` 承载；
+> 旧 `GroupChatMode/trpg/` 与 `components/TrpgIsolationInspector.tsx` 已删除，自由模式仍走 `GroupChatEngine`。
+
+| 层 | 目录 | 职责 |
+| --- | --- | --- |
+| 领域层 | `domain/` | 纯函数：`roundStateMachine`（10 阶段状态机）/ `infoBroker`（RoleView·JudgeView·UserView 切片）/ `judgeProtocol`（提示词 / 解析 / 路由）/ `effectValidator`（有界校验）/ `leakAuditor`（发布前审计）/ `contextBudgeter`（预算裁剪）/ `modeProfile`（三模式差异收敛） |
+| 编排层 | `orchestrator/` | `sessionOrchestrator`（顺序 / 预算 / 超时 / 中断 / 重试 / 状态流转）、`inputQueue`（幂等入队）、`watchdog`（超时判定）、`checkpoint`（断点） |
+| 端口层 | `ports/` | 7 个零实现纯接口，领域层与编排层只依赖抽象 |
+| 适配层 | `adapters/` | 实现端口：`characterAdapter` / `loreAdapter` / `imageAdapter` / `memoryAdapter` / `storageAdapter` / `migrateV2ToV3` |
+
+装配入口：`runtime/createChatModeRuntime.ts`（装配适配器与编排器）、`runtime/trpgRoundExecutor.ts`（单回合执行）、
+`workspaceController.ts`（快照与命令）；UI 入口 `components/ChatModeWorkspaceHost.tsx`，由 `GroupChatWorkspace` 在非 free 模式渲染。
+
+| 端口 | 契约（输入 → 输出 / 失败降级） |
+| --- | --- |
+| `llmPort` | messages + 参数 → 一次性 / 流式结果；裁剪、预算、重试、降级全部留在领域层 / 编排层 |
+| `lorePort` | 可见文本 + 知识库 id + 预算 → `LoreEntry[]`；角色按可见文本命中，法官取全量 |
+| `statePort` | 效果列表 + chatId 解析 → 事务化写入结果；任一条非法则整批不写 |
+| `imagePort` | prompt + 尺寸 + 风格 → assetId / dataUrl；失败返回 `error`，不抛异常 |
+| `storagePort` | `ChatSessionV3` → 原子写 / 读取；无会话返回 `null` |
+| `memoryPort` | 可见文本 + topK → `MemoryHit[]`；检索源禁止直读全量会话 |
+| `characterPort` | 角色卡 ref → `CharacterCardRef` / `null`；只读，不复制解析逻辑 |
+
+### 5. 流程与稳定性（v1.23.0 旧引擎行为，v1.24.0 已由 `ChatModeCore` 替换；预算现位于轮次循环条件内）
+
+- 单轮 = 全员申报（按 `order` 串行）→ 法官裁决 → 发布 → 下一轮；`step()` 只推进**一个阶段**。
+- 同一会话同一时刻仅一个在途 AI 请求（申报与裁决共用串行锁）；停止/介入使 epoch 失效，
+  迟到回调不写消息。
+- `maxRoundsPerBurst` 在**新轮开始前**检查，已开始的半轮不中断；法官连续失败达阈值 → `error` 并暂停；
+  单个角色申报失败仅跳过该角色并在法官上下文标注。
+- 模式切换：`GroupChatWorkspace` 监听 `config.trpg.enabled`，dispose 旧引擎 → 重建；消息、席位、
+  状态全部保留；关闭跑团仅置 `enabled=false`，法官席位保留以便切回。
+
+### 6. 验证与偏差
+
+- 新增 4 个测试文件 27 项 + 既有群聊 50 项（含「切回自由后不泄漏」回归 1 项）= **77 项全绿**；
+  含两两泄漏扫描（任意角色组合的提示词不出现对方私密内容）与检查器同源一致性。
+- **自由模式同样受隔离约束**：`GroupChatEngine` 改用 `buildRoleVisibleSession` 组装提示词与历史，
+  `collectMemory` 与 AI 导演选人只取可见/公开消息——避免切回自由模式后旧私密消息泄漏。
+- `npx tsc --noEmit` 错误 **498**，与基线持平；跑团相关文件零错误。
+- dev 按 AGENTS 重启：5174 监听 + Electron 进程 + `[group-chat] handler 已注册` +
+  `[setting-handler] 设置加载成功`。
+- **偏差**：本项目约定不做 UI 截图测试，故「申报→裁决→发布」的链路证据来自引擎集成测试而非
+  界面操作日志；界面层仅验证启动无渲染/IPC 错误。
+
+
+## §57 【重点标记·性能】非 AI 功能性能治理：切页 300ms 阻塞 / 路由预取 / 窗口提前出现（v1.29.2，2026-11-10）
+
+### 现象
+用户反馈「启动、各页面切换、数据加载等非 AI 功能比较慢」。v1.22.1 只做了静态验证并留下
+P1/P2 backlog（"建议在 page:enter 处加 time mark 采集真实 P50/P95"），本轮把该待办落地。
+
+### 埋点（先测量，后优化）
+- [`src/renderer/utils/perfTrace.ts`](file:///g:/AI/creative-cafe/src/renderer/utils/perfTrace.ts)：
+  `boot:*`（启动阶段，带 `t=<epochMs>` 可与主进程 uptime 对齐）、
+  `route:swap|mount|paint`（切页三阶段，按 tab 独立计时）、`data:*`、`prefetch:chunk`、`longtask`。
+- 生效条件：dev 构建恒开；发布构建仅 `VITE_PERF_TRACE=1 npm run build` 的「测量构建」开启 → **正式包零开销**。
+- 主进程转发：`mainWindow.webContents.on('console-message')` 把渲染层 `[perf]` 行打到同一份终端日志。
+- 跑批脚本：[`scripts/perf/`](file:///g:/AI/creative-cafe/scripts/perf/)（`probe-page-switch.mjs` / `verify-ui.mjs` /
+  `measure-boot.mjs` / `cdp-eval.mjs`），配合 vite 的 `CAFE_CDP_PORT`（见 `vite.config.ts` onstart）。
+
+### 四个根因与改动（实测数字见 CHANGELOG v1.29.2）
+1. **切页被动画硬阻塞**：`PageTransition` 先等 300ms 退场动画再挂载新页 → `route:swap` 恒 305~310ms。
+   改为「点击即换页 + 仅入场动画」，`swap` 降到 3~5ms。
+2. **路由 chunk 点击时才下载**：新增 `utils/routePrefetch.ts`，首屏就绪后空闲期逐个预取；
+   `routeConfig.ts` 把 `import()` 抽成命名 loader 供懒加载与预取共用。
+3. **窗口出现晚于依赖图加载**：`whenReady` 改为「先建窗 → 加载模块 → 注册 IPC → 装入页面」，
+   窗口出现 591ms → 427ms，且 IPC 仍先于页面加载。
+4. **缩略图一屏全量并发**：`ThumbnailImage` 加 `IntersectionObserver`（300px 边距）可见才加载。
+
+### 边界（不要再踩）
+- **dev 首屏慢 ≠ 应用慢**：dev 下 73 模块 / 8.1MB、首屏 ~5.4s，`global.css` 链路（内联 4 个 @import 共 103KB）
+  单请求 3.8s —— 这是 Vite 按需 transform 成本，不能作为应用性能结论，也不能据此改业务代码。
+- 埋点若改成无条件生效，会让正式包每次切页多打日志；必须保留 `VITE_PERF_TRACE` 门控。
+- 列表缓存（characters/avatars/worldbooks）至今**没有 TTL 缓存**是有意为之：删除/导入后立即回读若命中缓存
+  会显示脏数据，加缓存必须同时把「写路径失效」补齐。
+
+### 列表缓存：Redis 风格 SWR（v1.29.2 追加）
+
+- [`src/renderer/utils/swrCache.ts`](file:///g:/AI/creative-cafe/src/renderer/utils/swrCache.ts)：`SwrCache`
+  提供 `peek()`（只读快照）/ `load({force})` / `revalidate()`（后台，带节流与去重）/ `invalidate()`。
+- 接入点：`dataStore` 的 characters、avatars；`worldBookStore` 的 worldBooks。
+  命中缓存的路径 **不设置 loading=true**，避免整页 spinner 闪烁。
+- 刷新策略三层：**读时后台回源**（节流 5s）→ **定时 1h 静默回源**（`App.tsx`，`document.hidden` 时跳过）
+  → **手动/写后强制**（`force:true` 或先 `invalidate()`）。
+- 一致性保证：`CharacterManager` / `WorldBookManager` 内所有 `fetchX()` 都发生在增删改之后，
+  已用组件级包装统一「先失效再取」；`worldBookStore.writeWorldBook/deleteWorldBook` 成功后也会 `invalidate()`。
+  即使漏掉失效，后台回源也会在一次 IPC 往返内把 UI 纠正（自愈），不一致窗口 ~10~40ms。
+- 未覆盖：AI 操作触发的刷新（`useWorldBookAIOperations`）走自愈路径，未逐个加 force。
+
+## §52 叙事记忆：事件时间线 + 事实档案 + 分层摘要（Spec: refactor-memory-table-to-narrative-timeline，2026-12-04）
+
+### 背景与问题（旧记忆表格）
+
+- **写入门槛**：`insertRow(表格索引, {"字段索引":"值"})` 要求模型同时维护页签/行/字段三层 1-based 数字，
+  字段没有名字只有列号；弱模型必然错位、重复插入、漏更新。
+- **写放大**：单行操作 = 读全表 → 改内存 → `saveToDb` 删全表重插；N 条命令 = N 轮全量读写。
+- **注入无上限**：每轮把全部 sheet 全部行转 markdown 表格塞进 system；异步模式还会重复拼一次。
+- **结构不承载因果**：属性快照表无法表达「谁在何时对谁做了什么」，只能靠全量上下文弥补。
+
+### 三层结构
+
+| 层 | 表 | 写入语义 | 用途 |
+| --- | --- | --- | --- |
+| 事件 | `memory_events` | append-only，`(chat_id, dedupe_key)` 幂等 | 剧情时间线（第三人称短句） |
+| 事实 | `memory_facts` | `(chat_id, entity_key, field_key)` upsert | 稳定信息：身份/关系/持有物/位置 |
+| 摘要 | `memory_arcs` | `(chat_id, level, from_seq)` 覆盖 | 远期压缩，控制注入长度 |
+
+- 存储：[`NarrativeMemoryStore.ts`](file:///g:/AI/creative-cafe/src/main/services/memory/NarrativeMemoryStore.ts)，
+  WAL + 事务；better-sqlite3 失败自动降级内存后端（只丢持久化，不阻断对话）。
+- 写入协议：[`memoryWriteParser.ts`](file:///g:/AI/creative-cafe/src/main/services/memory/memoryWriteParser.ts)，
+  `lite`（只 events）与 `structured`（events + facts），容错代码块/标签/对话夹杂/中文字段名；
+  协议文案真源在 [`narrativeMemoryProtocol.ts`](file:///g:/AI/creative-cafe/src/shared/utils/narrativeMemoryProtocol.ts)（主进程与渲染层共用）。
+- 注入：[`memoryContextBuilder.ts`](file:///g:/AI/creative-cafe/src/main/services/memory/memoryContextBuilder.ts)，
+  预算 `min(900, maxContextTokens*4%)`、硬上限 1200；先保事实（≤40% 预算），再填远期摘要与最近事件；
+  裁剪以整行为单位，绝不输出半句；`importance>=2` 的关键事件即使很旧也优先保留。
+- 迁移：[`narrativeMigration.ts`](file:///g:/AI/creative-cafe/src/main/services/memory/narrativeMigration.ts)，
+  角色/物品/时空 → facts，事件/自定义表 → events；以 `memory_meta.migrated_from_table` 保证幂等，旧表只读保留。
+- IPC：`memory:narrative:*`（[`narrativeMemoryHandlers.ts`](file:///g:/AI/creative-cafe/src/main/ipc/handlers/memory/narrativeMemoryHandlers.ts)）。
+
+### 接线与开关
+
+- 角色会话配置 `memoryMode: 'narrative' | 'table' | 'off'`（旧 `memoryTableEnabled` 自动回落），
+  `memoryWriteLevel: 'lite' | 'structured'`；设置面板「记忆」页签可切换。
+- narrative + `memoryTableAutoOrganize`：system 尾部注入无索引协议，模型在正文末输出
+  `<memoryEdit>{...}</memoryEdit>`，回复完成后内联写入并从显示内容剥离；sync/async 走同一路径，
+  **不再触发旧表格整理**。
+- 记录开关：narrative 模式在「记忆与知识库」直接提供「自动记录记忆（每轮）」Switch（复用旧 `memoryTableAutoOrganize`），
+  关闭时预览弹窗顶部给出明确警告（v1.36.0 曾因隐藏旧面板导致无入口、事件恒为 0）。
+- 开场事件：会话初始化（`first_mes` 或自动生成开场白）后本地写入一条 `turn=0`、`importance=1` 的初始事件，
+  截取前 120 字，不额外调用 AI；`dedupe_key` 保证重复进入不重复。
+- 摘要触发：`compactIfNeeded(chatId, everyTurns=10, minEvents=6)` 只压「最大轮次 − N」之前的未摘要事件，
+  最近 N 轮保持逐条；面板可选 5/10/20/50 轮。迁移场景走 `compactOldest(batch)`（`turn=0` 不适用轮次规则）。
+- 手动整理按钮在 narrative 模式执行旧表迁移（幂等）。
+- 预览：[`NarrativeMemoryPreviewModal.tsx`](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/NarrativeMemoryPreviewModal.tsx)
+  只读展示「时间线 / 档案 / 摘要 / 注入预览」四页签 + 事件/事实/摘要计数 + 注入 token 估算；
+  「注入预览」直接渲染本轮拼进 system prompt 的 `<memory>` 文本，便于确认记忆是否真的生效。
+
+### 验证与已知边界
+
+- 单测 20/20；记忆 + 对话子集 621 通过（2 个失败为既有 `e2e-performance` 基线）；`tsc` 496（基线 497）。
+- CDP 实测：写入/重复去重/代码块容错/畸形拒绝/注入 72→200 tokens/编辑生效/删除/清空全部通过。
+### 卷回 / 重新生成联动（v1.38.1）
+
+- 入口：`rollbackToMessage`（卷回到输入框）与 `retryMessage`（重新生成）在恢复表格/数值快照后，
+  同步调用 `memory:narrative:rollback`。
+- cutoff 规则：
+  - 卷回：剩余用户消息数 + 1（该用户消息及其后的轮次全部作废）；
+  - 重新生成：被重新生成消息之前的用户消息数（删掉该轮旧记忆后再写新记忆）；
+  - 非末条消息重新生成时跳过记忆回退，避免误删后续轮次。
+- 存储语义（`NarrativeMemoryStore.rollbackToTurn`）：
+  1. 删除 `turn >= cutoff` 的事件（释放 dedupe key）；
+  2. 事实按新增的 `memory_fact_history` 逆序恢复：当轮新建的删除、覆盖的还原旧值；
+  3. 删除 `to_seq > 剩余最大 seq` 的摘要，剩余事件重新变为未摘要；
+  4. `cutoff <= 0` 不动作，保护 `turn=0` 的开场事件。
+- 旧库兼容：没有历史记录但 `updated_turn >= cutoff` 的事实直接删除。
+- 验证：`NarrativeMemory.test.ts` 新增 5 例（事件/事实恢复/新建事实删除/摘要清理/开场保护），共 27/27。
+
+- **未完成**：记忆面板的时间线可视化编辑、安卓端适配。
+
+### 时间锚点（v1.39.1）
+
+- **根因**：默认 `lite` 协议只要求 summary，模型不输出 `when` → `story_time` 恒空；
+  注入文本只有「第 N 轮」，没有「现在是什么时间」的锚点；历史事件的时间只写在摘要里，
+  压缩成 arc 后彻底丢失。表现是「深夜却接清晨的话题」。
+- **写入**：`lite` 与 `structured` 均要求 `when` 必填；parser 与 store 在缺失时用
+  [`narrativeTime.ts`](file:///g:/AI/creative-cafe/src/shared/utils/narrativeTime.ts)
+  的 `inferStoryTimeFromText` 从摘要兜底推断并持久化。
+- **注入**：`<memory>` 顶部固定输出 `【当前剧情时间】X` + 延续规则；
+  最近时间点与最新事件相隔 >6 条时判定过期，改为提示「依据最近事件推断」，避免沿用旧时间；
+  事件行时间同样走摘要兜底，历史数据无需迁移即可显示。
+- **压缩**：arc summary 前缀时间跨度 `（时间：清晨→深夜）`，压缩后不丢时间。
+- **预览**：新增「当前剧情时间」标签，时间线逐条显示推断后的时间点。
+- **验证**：`NarrativeMemory.test.ts` 35 + `narrativeTime.test.ts` 5 = **40/40**。
+- **坑**：中文时间识别**不要用正则**（本项目有正则末字误写导致静默失配的历史）；
+  固定词表 + `indexOf` 可单测、可复核。
+
+## §53 对话总以「吗？」结尾：提问被当成每轮固定收尾（v1.36.2）
+
+### 现象与取证
+
+- 用户报障：角色回复连续多轮以「……吗？」结尾，语句不通顺。
+- 取证：`logs/ai-service/ai-service_20261204.log` 的 `req-mx7utnus-tk1d3e`（01:54:22）
+  system prompt 中同时存在：
+  1. `buildNarrativeAgencyPrompt` 的「主动引入话题、**主动提问**、主动做出行动或制造悬念」；
+  2. 角色状态 `羞耻心=70（阶段 18：谨小慎微）` 的阶段描述「她说话的语气非常小心，**经常使用询问句**」。
+- 结论：**"主动提问"被模型当成每轮必须执行的收尾动作**，状态描述进一步强化；两者叠加后模型把陈述句硬改成「……吗？」。
+
+### 修复
+
+| 文件 | 改动 |
+| --- | --- |
+| `dialogueRules.ts` | 重写 `buildNarrativeAgencyPrompt`：提问降级为可选手段；**连续两轮不得都以问句结束**；禁止把陈述句硬改成「……吗？」；一段最多一个问句；新增【状态描述边界】——状态里的说话习惯是倾向、不是台词模板。 |
+| `utils/styleFingerprint.ts` | 新增 `endsWithQuestion`（容忍引号/省略号/括号）与指纹字段 `questionEndings`；`buildStyleAvoidancePrompt` 在「最近 3 条 ≥2 条问句收尾」时注入一次收尾规避提醒；问题消失自动不触发。 |
+
+### 经验
+
+- 提示词里的「主动提问」这类正向列举，模型会理解成**每轮必须做**；涉及收尾方式时必须写清频率与排他条件。
+- 角色状态阶段描述属于**数据**（AI 生成的个性化文案），代码无法逐条修改；必须在提示词层加「状态描述 ≠ 台词模板」的边界条款。
+- 确定性检测（最近 N 条收尾统计）比全局硬规则更稳：只在问题出现时注入，不会把所有提问都压掉。
+
+### §53 补充：勾选自动记录后仍无内容（v1.36.3）
+
+- **现象**：`[NarrativeMemory] 注入上下文` 正常，但没有任何 `写入完成`；预览恒为 0。
+- **取证**：`ai-service_20261204.log` 的 `req-mx7v12ld-97lpkp` 显示协议已注入，但模型回复在
+  `<<<SUGGESTED_OPTIONS>>>` 中间被 max_tokens 截断，**`<memoryEdit>` 根本没输出**。
+- **根因**：协议把 `<memoryEdit>` 描述成「回复最后」，模型于是排在状态/选项/表情标签之后；
+  这些标签本身很长，先被截断。
+- **修复**：
+  1. 协议强制顺序：正文 → `<memoryEdit>` → `<<<STATE_UPDATE>>>` → `<<<SUGGESTED_OPTIONS>>>` → 表情；
+  2. system prompt 最末尾追加一行顺序提醒；
+  3. 本地兜底：无标签且正文 ≥10 字时，写入一条 `本轮：<前 80 字>`、`importance=0` 的事件。
+- **经验**：凡是要求模型输出「附加标签」，必须给出**相对其它标签的明确顺序**；
+  「最后输出」在存在其它尾部标签 + 长度截断时等于「不输出」。兜底路径应保证用户可见的确定性行为。
+
+### §53 补充 2：负向规则压不过正例（v1.38.2）
+
+- **现象**：v1.36.2 已注入「连续两轮不得都以问句结束」，用户仍反馈台词频繁出现不合时宜的「吗」。
+- **取证**：`ai-service_20261205.log` 51 次请求的 system prompt 同时包含：
+  1. 负向规则「连续两轮不得都以问句结束」「状态描述边界」；
+  2. **去 AI 味 #30 的 ✓ 正例**：`"多收一张门票？" → "多收一张门票吗？"`；
+  3. 状态描述「经常使用询问句」。
+- **根因**：模型优先模仿 few-shot 正例，#30 虽然讲的是「对话绑定动作」，却顺手示范了「加吗」。
+  抽象负向规则在具体正例面前失效。
+- **修复**：
+  1. #30 正例保持原问句不变，只演示动作绑定；
+  2. 新增 `DIALOGUE_ENDING_GUARD` 追加在 **system 最末尾**，声明「不为口语化加吗/呢/吧、
+     一段最多一个问句、不得把？改成吗？」，并明确优先级高于语气词示例与状态描述。
+- **经验**：修「模型总做 X」时，先搜提示词里有没有把 X 标成 ✓ 的示例；
+  正例的权重高于负向规则。约束性规则要放在末尾，并写明与示例冲突时谁优先。
+
+## §54 群聊「AI 生成设定」支持角色卡 / 世界书（v1.37.0）
+
+### 背景
+
+- 原实现只能由用户手写一大段描述，AI 再生成跑团/剧本；选好角色卡与世界书后仍要重写一遍设定，成本高。
+- 目标：选择角色卡（最多 6）与世界书（最多 3），描述可留空，由 AI 生成场景、规则、法官、角色与大纲。
+
+### 数据流
+
+```
+GroupChatNewSessionWizard（AI 页签）
+  → referenceCharacterPaths / referenceWorldBookPaths / modePreference
+  → IPC groupChat:generateSetup
+  → GroupChatSetupGeneratorService.collectSetupReferenceContext
+       characterService.readCharacter(path) → spec.data
+       worldBookService.readWorldBook(path) → entries（过滤 disable）
+  → buildSetupPrompt（参考材料 + 使用约束 + 目标模式）
+  → 模型 JSON → normalizeSetup（角色卡名称强制补位）→ 会话
+```
+
+### 关键约束
+
+- **角色卡**：提示词要求 roles 必须沿用卡片姓名与核心设定；归一化层再做一次补位，
+  模型漏掉/改名时把所选卡片名称插到 `roles` 最前面。
+- **世界书**：作为世界观/地点/组织/NPC/规则依据；不得编造冲突设定。
+- **预算**：卡片描述 1200 / 性格 400 / 场景 600 / 开场白 300 字；单本世界书 30 条、2500 字；
+  总量 9000 字，超出截断并标注。
+- **模式**：`modePreference !== 'auto'` 时强制模式，忽略关键词判定；auto 仍按「跑团 → 剧本 → 自由」关键词。
+- **失败兜底**：模型两次 JSON 解析失败时，`buildFallbackSetup` 用所选卡片名称占位，
+  并把参考材料并入 `globalRules` 与 `sourceRules`，不让用户白选。
+
+### 验证
+
+- `setupGenerator.prompt.test.ts` 5/5：参考材料/约束进入提示词、空描述占位、模式强制与自动、
+  无材料时不出现参考段。
+- `tsc --noEmit` 496（基线 497）。
+
+## §55 跑团状态属性：继承角色卡 + AI 扩展 + 人工审核（v1.38.0）
+
+### 背景
+
+- 「选择角色卡」路径本就会通过 `character.getCharacterState` 继承完整状态与 20 阶段；
+  但「AI 生成设定」路径只把卡片文本喂给模型，生成的角色 `stateDefs` 是 AI 现编的通用状态，
+  卡片原有好感度/信任度等全部丢失。
+- 用户要求：跑团模式下沿用卡片状态与阶段，AI 按跑团特点扩展，创建前人工审核。
+
+### 实现
+
+| 环节 | 位置 | 行为 |
+| --- | --- | --- |
+| 继承 | `collectSetupReferenceContext` | 读 `characterService.getCharacterState(path)`，保留完整 `CharacterStateDef[]`；参考材料写入「已有状态：label(key, min~max, 初始n)」 |
+| 提示词 | `buildSetupPrompt` | 卡片状态必须原样出现在 `stateDefs`；可追加 1-3 个跑团状态；不需要输出 stages |
+| 合并 | `mergeStateDefs` | 卡片状态优先且带 stages（`source=card`）；AI 状态去重、最多 3 个（`source=ai`）；默认 `enabled=true` |
+| 兜底 | 补位 / `buildFallbackSetup` | 模型漏角色或失败时，同样带上卡片状态 |
+| 落地 | `buildGeneratedStateDefs` | 有 20 阶段原样使用，否则生成通用阶段；`enabled=false` 创建时剔除 |
+| 审核 | 新建向导 | 跑团预览新增「状态属性审核」：按角色折叠、来源标签、勾选剔除、改初始值/上下限 |
+
+### 验证与边界
+
+- `setupGenerator.prompt.test.ts` **8/8**（含 mergeStateDefs 的继承/去重/上限/默认启用）。
+- `tsc` 496（基线 497）。
+- 人工审核目前只覆盖「启用/初始值/上下限」；阶段名称与行为文本需在创建后的「角色状态」面板细化（未做向导内阶段编辑）。
+
+## §58 移动端对话：叙事记忆与 PC 单一真源（v1.39.0，2026-12-06）
+
+### 背景
+
+- 移动端（`android-client/`）是瘦客户端：历史、配置、角色卡、图片都走 LAN API 读写 PC。
+- 但 PC 端 v1.36~v1.38 的叙事记忆在 LAN API 完全没有端点：移动端只有旧记忆表格查看，
+  LAN 对话管线也只认 `memoryTableEnabled`，不注入叙事记忆、不写 `<memoryEdit>`、卷回不回退记忆。
+- 用户要求：移动端补齐对话功能，数据必须存在 PC，不能手机另存一份。
+
+### 数据边界（已核实）
+
+- `android-client/src/store.ts` 本地只持久化服务器地址与主题；`recentChatsStore` 仅存最近列表摘要。
+- 消息、会话配置、记忆、人设全部在 PC 文件 / SQLite；本次未新增任何消息本地缓存。
+
+### 服务端改动
+
+| 位置 | 行为 |
+| --- | --- |
+| `lanApiServer/characterMemorySettings.ts`（新） | 读写角色卡同目录 `.json` 的 4 个记忆字段；保留其余字段；写 `memoryMode` 时同步旧 `memoryTableEnabled` |
+| `lanApiServer/sessionConfigStore.ts` | `load` 以 PC 角色配置为记忆真源、LAN 配置回退；`save` 写回 PC；新增字段校验 |
+| `lanApiServer/dialogue.ts` | narrative：注入 `buildMemoryContext` + `buildMemoryWriteInstruction`；完成后剥离 `<memoryEdit>`、按轮次写入、无标签写兜底事件 |
+| `memory/narrativeIngest.ts`（新） | 「解析 → 事件 → 事实 → 摘要」共用服务，IPC handler 与 LAN 管线同源 |
+| `lanApiServer/server.ts` | 新增 `GET /api/chats/:id/memory-narrative`；rollback 在 narrative 模式回退记忆并返回 `memoryRollback` |
+
+**关键语义**：记忆 `chatId` = 角色卡名（回退角色卡 id），与桌面端一致；
+卷回 `cutoffTurn = 剩余 user 消息数 + 1`（保留开场事件），与桌面端 `rollbackToMessage` 完全对齐。
+
+### 移动端改动
+
+- `api/client.ts`：`fetchNarrativeMemory`；`rollbackChat` 返回 `memoryRollback`。
+- `components/NarrativeMemorySheet.tsx`（新）：只读分层摘要 / 事件时间线 / 事实档案 + 统计 + 模式提示。
+- `screens/ChatScreen.tsx`：按 PC 记忆模式切换「⋯」菜单入口；卷回提示记忆回退条数。
+- `components/SessionConfigSheet.tsx`：记忆模式三选、自动记录、写入档位、摘要间隔，保存写回 PC。
+
+### 验证与边界
+
+- `lanApiServer/__tests__/mobileMemoryParity.test.ts` **12/12**：
+  校验、角色配置读写与保留字段、LAN/PC 合并与写回、cutoff 推导、写入服务。
+- `NarrativeMemory.test.ts` **34/34**；`android-client` `tsc --noEmit` **0 错误**。
+- 按 §七：RN 视觉布局与真机交互未验证；LAN 端到端 SSE 写入未在单测中覆盖（需真实引擎），
+  通过共用 `ingestNarrativeMemory` 与切断逻辑保持与桌面端同源来降低风险。
+
+## §59 【重点标记·性能】冷启动慢：角色卡重解析 / dev 路由预取 / 主进程产物堆积（v1.39.2，2026-12-06）
+
+### 现象
+
+- 用户报障：每次启动都很慢；启动后点任何功能都要等很久才能加载出来。
+
+### 取证（不启动应用，自构造数据测量）
+
+| 慢点 | 证据 |
+| --- | --- |
+| 角色列表冷解析 | 自构造 6MB 卡数据 `PNGtext.decode + base64 + JSON.parse` 约 **356ms/张**；31 张 `11598ms`；原缓存只在内存，重启即重来 |
+| dev 路由预取 | 首屏后 1.2s 起预取全部 11 个路由，Vite 按需 transform 每页 1.4~4s，用户点击排队 |
+| 主进程产物堆积 | `dist/main` 有 **169 个 `index-<hash>.js`、1438 文件、300MB**（`emptyOutDir:false` 只增不减） |
+
+### 修复
+
+- `characterListCache.ts`（新）：列表元数据按**单张卡**的 `size|mtime` 指纹落盘到
+  `userData/data/character-list-cache.json`；冷启动只 stat，未变化的卡复用，
+  新增/修改的卡只解析它自己；目录/版本/损坏时回退。
+- `characterService.listCharacters`：接磁盘缓存；首次解析改「4 并发 + 每张后 `setImmediate`」，
+  让启动期 IPC 能插队，避免主进程假死数秒。
+- `routePrefetch.ts`：**dev 关闭预取**（生产保留），由 `shouldStartRoutePrefetch(isDev)` 控制。
+- `scripts/clean-dist-main.js` + `predev/prebuild/preelectron:dev`：启动前清空旧主进程产物；
+  文件被占用只告警。
+
+### 验证
+
+- `characterListCache.test.ts` 8 + `routePrefetch.test.ts` 2 = **10/10**。
+- `dist/main` 清理实测移除 **1490 条目 / 300MB**。
+- `tsc --noEmit` 本次改动文件零新增错误。
+
+### 边界
+
+- 升级后**第一次启动仍需完整解析一遍**以生成磁盘缓存；之后冷启动应显著变快。
+- 按 §七：未启动应用做界面/交互验证；实际手感需用户重启后确认。
+
+### ⚠️ 清理脚本事故（2026-12-06）
+
+- `clean-dist-main.js` 在 dev 运行中执行会删掉正在使用的 `preload.js`；watcher 不会重建
+  未变更源文件的条目 → `window.electronAPI` undefined（前端报 `reading 'characterInfoAudit'`）。
+- 已加「检测到 Electron 运行中则跳过清理」保护；**不要在 dev 运行中手动执行清理脚本**。
+- 恢复方式：重启 dev，或重建 `preload.js` 后重载窗口。
+
+## §60 角色状态只升不降：瞬时状态自动回落 + 更新规则重做（v1.40.0，2026-12-07）
+
+### 现象
+
+- 用户报障：角色卡「角色状态」只升不降，几轮对话就触顶；例如情欲值在不聊相关话题时也不下降。
+
+### 根因
+
+1. **提示词**：对本轮无关的键只要求 `none`/省略（= 保持不变），且唯一示例是正向增量
+   `affinity:5;trust:none`，模型只学会“加”。
+2. **回落默认关闭**：`dialogueNaturalness.stateDecay` 默认 `{ enabled:false, step:2 }`；
+   即使开启，旧实现对 AI 已调整的键也衰减，且对好感度等关系类一视同仁。
+3. **没有按状态类型的回落配置**：瞬时状态与关系类共用一套规则。
+
+### 修复
+
+| 位置 | 行为 |
+| --- | --- |
+| `shared/characterState/stateDecay.ts` | 本轮 AI 调整过的键跳过；未提及的键按类型回落：瞬时类默认 3、关系类默认 0；显式 `decayStep`（0=关闭）/`decayTarget` 优先；全局开关仍可强制全部回落 |
+| `shared/characterState/types.ts` | `CharacterStateDef` 新增可选 `decayStep` / `decayTarget`（旧卡无需迁移） |
+| `main/services/characterStateService.ts` | `update` 收集本轮已调整键（含中文 label 反查后的真实 key）并传给回落逻辑 |
+| `dialogueRules.buildStateUpdateInstruction` | 微调 ±0~1 / 中等 ±2~4 / 重大 ±5~上限；无关键省略、禁止凑数；瞬时状态点名并要求 `-1~-3`；关系类仅实质互动变化；连续上升增幅递减；示例含 `lust:-3` |
+| `CharacterStateConfigPanel` | 每个状态新增「回落」输入（0=不回落，留空=自动） |
+| 设置页说明 | 明确“瞬时状态默认回落，全局开关=覆盖所有状态” |
+
+### 关键语义
+
+- “回落”只作用于**本轮 AI 未提及**的键；AI 明确输出 `+5` 的键不会被扣回。
+- 关系类（affinity/trust/好感/信任/亲密等）默认不回落，避免慢热关系被拉回。
+- 全局开关开启后，所有状态按设置步长回落（显式 `decayStep` 仍优先）。
+
+### 验证
+
+- `stateTrigger.stateDecay.test.ts` **27/27**：瞬时类默认回落、已调整键跳过、关系类不回落、
+  显式步长/目标、全局开关。
+- `dialogueRules.statePrompt.test.ts` **24/24**：新档位、瞬时状态点名、负向示例、
+  service 落库后 `lust` 回落而 `affinity` 保持。
+- `tsc --noEmit` 本次改动无新增错误；UI 视觉与真机交互按 §七 未验证。
+
+### 边界
+
+- 瞬时/关系类型通过 key/label 关键词识别（中英文词表）；特殊命名可在状态配置里手动设置回落步长。
+- 回落只解决“无刺激时不降”，不保证模型一定按档位输出；提示词与运行时回落是双防线。
+
+## §61 清空对话未清空记忆：表格 / 叙事记忆独立存储（v1.40.1，2026-12-07）
+
+### 现象
+
+- 用户报障：清空对话之后，记忆表格没有跟随清空，旧数据仍存在且下一轮继续注入。
+
+### 根因
+
+- PC `clearChat` 只清消息 + `saveChatToStore([])` + 重置角色数值，从未调用记忆清理。
+- 移动端 LAN `/api/chats/:id/clear` 只 `deleteTestChat`。
+- 记忆表格（MemoryTableStore / SQLite）与叙事记忆（`memory_*` 表）是独立存储，
+  删聊天记录不会连带删除。
+
+### 修复
+
+| 位置 | 行为 |
+| --- | --- |
+| `memory/conversationMemoryCleaner.ts`（新） | 一次清理两套：`chatLogService.clearTableData`（行 + 进度 + 处理状态）与 `narrativeMemoryStore.clear`（事件/事实/摘要）；单套失败不阻断另一套，返回 `{ tableCleared, narrativeCleared, errors }` |
+| `memoryTableHandlers.ts` | 新增 IPC `memory:clearConversation` |
+| `preload.ts` / `electron.d.ts` / `types/memory.ts` / `characterChatService.ts` | 接线 `memory.clearConversation` |
+| `CharacterDialogueChat.hooks.ts::clearChat` | 清消息后调用，日志记录两套清理结果 |
+| `lanApiServer/server.ts::handleClearChat` | 删聊天文件**前**读取 `characterCardName`（chatId 同源），再清理两套记忆；响应含 `memoryCleared` |
+
+### 关键语义
+
+- 记忆 chatId = 角色卡名（回退角色卡 id），PC 与移动端一致。
+- 清空对话只清记忆，不删除表格模板定义；表格行与整理进度会被清空，下轮按空表重新开始。
+- 即使当前是叙事模式，也同时清旧表格；反之亦然，避免切换模式后旧记忆复活。
+
+### 验证
+
+- `conversationMemoryCleaner.test.ts` **3/3**（双清理、单套失败不阻断）。
+- `tsc --noEmit` 本次改动无新增错误；UI 点击链路按 §七 未验证。
+
+## §62 辅助模式选项变成角色口吻：用户第一人称约束（v1.40.2，2026-12-07）
+
+### 现象
+
+- 用户报障：辅助模式返回的 3 个选项以角色（如莱西）为主语/说话人，点击后作为用户消息发送，
+  读起来像角色在自问自答，完全没有“用户可能怎么回应”的作用。
+
+### 根因
+
+- 旧 `buildAssistModePrompt` 只写了“每个选项为一句用户可能说出的话”，
+  但格式段用“**人物**的动作/语言”描述，示例 `(微微一笑)"今天天气真好呢"` 未标说话人。
+- 整段 system prompt 处于角色扮演语境，模型把“人物”默认理解成 {{char}}；
+  且没有“禁止替角色行动”的硬约束，于是选项变成角色的下一句台词。
+
+### 修复
+
+| 位置 | 行为 |
+| --- | --- |
+| `dialogueRules.buildAssistModePrompt(charName, userName)` | 新增「视角硬约束 - 优先级最高」：选项必须由用户（人设名）说出/做出，第一人称「我」；禁止替角色说话/行动/做决定；给出 ✗/✓ 对照示例；格式段主语改为“用户（我）” |
+| `CharacterDialogueChat.hooks.ts` | 注入时传 `selectedPersona?.name`；末尾【系统提醒】与标签补发提示加“必须以用户第一人称写，不能替角色说话” |
+| `lanApiServer/dialogue.ts` | 传 `personaName`，移动端末尾提醒同步加同一约束 |
+
+### 关键语义
+
+- 选项是“用户下一条消息的候选”，不是角色台词；判断标准：
+  把选项直接作为用户消息发送，必须是自然的用户发言。
+- 选项块仍由 AI 在正文后输出，解析/展示/填入输入框的链路不变。
+
+### 验证
+
+- `dialogueRules.statePrompt.test.ts` **26/26**（新增视角硬约束、✗/✓ 示例、用户名兜底）。
+- `tsc --noEmit` 本次改动无新增错误；实际文案需用户在对话中确认（§七 不做视觉验证）。
+
+## §63 生成占位显示知识库命中条数（v1.41.0，2026-12-07）
+
+### 需求
+
+- 对话触发知识库检索时，把原来的 `Generating...` 换成
+  `查询到 X 条知识库，Generating...`，让用户知道本轮检索到了内容。
+
+### 实现
+
+| 位置 | 行为 |
+| --- | --- |
+| `ChatMessage`（types） | 新增 `knowledgeHits?: number`，仅用于生成占位文案，不参与上下文 |
+| `chatReducer` | 新增 `SET_KNOWLEDGE_HITS`：按 `targetMessageId` 写入命中数；`null` 清空 |
+| `CharacterDialogueChat.hooks::requestAIResponse` | 开始时清空上一轮计数（重试复用消息）；步骤 A 检索完成后若命中则写入 `vectorContextItems.length` |
+| `CharacterDialogueChat.utils.buildGeneratingLabel` | 纯函数：`>0` 返回 `查询到 X 条知识库，Generating...`，否则 `Generating...` |
+| `ChatMessageBubble` | 「Generating...」改为调用该纯函数 |
+
+### 语义
+
+- 只有真正命中（`vectorContextItems.length > 0`）才显示条数；未绑定/未命中保持原文案。
+- 计数包含本次检索的全部来源（知识库 / 世界书 / 记忆），与注入内容条数一致。
+- 流式正文出现后，「Generating...」占位本就隐藏，无需额外清理。
+
+### 验证
+
+- `generatingLabel.test.ts` **5/5**：文案边界（0/负数/NaN/undefined）+ reducer 写入/清空/非目标消息。
+- `tsc --noEmit` 本次改动无新增错误；实际视觉效果按 §七 未验证。
+
+## §64 流式回复期间滚动被锁死：用户上滑即暂停跟随（v1.41.1，2026-12-07）
+
+### 现象
+
+- 用户报障：AI 回复尚未完成时，滚动条被强制锁在回复处；想上滑看之前的消息会被立刻拉回底部。
+
+### 根因
+
+- `ChatMessageArea` 的自动滚动 effect 依赖 `messages` / `isStreaming` 且**无条件** `scrollIntoView`。
+  流式每个 chunk 都产生新 `messages` 引用 → 每小段文字都把视图拉回底部。
+- 旧代码只用滚动位置控制「滚动到底部」按钮显隐，没有用它暂停自动滚动。
+
+### 修复
+
+| 位置 | 行为 |
+| --- | --- |
+| `ChatMessageArea` | 新增 `isFollowingBottomRef`：滚动时按距底距离更新（≤200 跟随，>200 暂停）；自动滚动 effect 不在跟随时直接跳过；点「滚动到底部」或自行发送消息恢复跟随；切换角色复位 |
+| `CharacterDialogueChat.utils` | 新增 `distanceFromBottom` / `shouldFollowBottom` / `shouldForceFollowOnNewMessages` 纯函数 |
+
+### 语义
+
+- 只有「本次新增里包含 user 消息」才强制恢复跟随（用户刚发送）；
+  流式 chunk、重试替换、历史补齐都不强制。
+- 阈值 `AUTO_FOLLOW_BOTTOM_THRESHOLD = 200` 与「滚动到底部」按钮显隐阈值一致，
+  避免按钮已出现却仍在跟随的矛盾状态。
+
+### 验证
+
+- `generatingLabel.test.ts` **8/8**（新增距底计算边界、阈值判定、强制恢复条件）。
+- `tsc --noEmit` 本次改动无新增错误；实际滚动手感按 §七 未验证。
+
+## §65 LAN 日志 0.0.0.0 连不上 + 手机端自动扫描（v1.42.0，2026-12-07）
+
+### 现象
+
+- 用户报障：电脑端显示 `http://0.0.0.0:8787`，手机照着输入连不上。
+
+### 根因
+
+- `0.0.0.0` 是「监听所有网卡」的占位地址，不是可连接地址；日志没给出真实 IP。
+- 手机端地址校验不拦 `0.0.0.0` / `localhost` / `127.0.0.1`，只报「不可达」。
+
+### 修复
+
+| 位置 | 行为 |
+| --- | --- |
+| `main/services/lanApiServer/lanAddress.ts`（新） | 从 `os.networkInterfaces()` 筛局域网 IPv4（排除回环/169.254/0.x/组播），按 192.168 > 10 > 172.16-31 排序 |
+| `lanApiServer/server.ts` | 启动日志改为「监听所有网卡，端口 X」+「手机端请填写：<真实IP>:X 或 …」 |
+| `android-client/src/api/client.ts` | 拦截 `0.0.0.0`（电脑端监听地址）、`localhost`/`127.0.0.1`（指向手机自身），给出具体指引 |
+| `android-client/src/api/scan.ts`（新） | 并发探测常见网段 `/api/health`，校验 `service === 'creative-cafe-lan-api'`；网关优先、上次网段优先、600ms 超时、并发 24、可取消 |
+| `ConnectScreen.tsx` | 「自动扫描局域网」按钮（可停止）+ 进度 + 命中 Chip 点选连接 + 失败四步排查 |
+
+### 为什么不用原生模块读 WiFi IP
+
+React Native 没有内置读取本机 WiFi 地址的 API；引入 `@react-native-community/netinfo` 之类
+需要重新打包原生依赖。扫描方案纯 JS、零新依赖，且能顺带发现同网段的其他实例。
+
+### 边界
+
+- 扫描范围是常见 /24 网段（约 2500 个地址），冷门网段（如 192.168.88.x）需手动输入；
+  上次成功连接的网段会被优先探测。
+- 访客 WiFi / AP 隔离 / Windows 防火墙拦截时扫描会失败，提示里给了排查顺序。
+
+### 验证
+
+- `lanAddress.test.ts` 6/6；`serverAddress.test.ts` 5/5；`lanScan.test.ts` 10/10。
+- `android-client` tsc 0 错误；真实扫描需同 WiFi 真机，按 §七 未验证。
+
+## §66 角色自驱：按时间轴让 AI 自主叙述（v1.43.0，2026-12-08）
+
+### 需求
+
+- 对话一直由用户消息触发；用户希望角色能基于当前情况自驱，
+  例如「打印莱西在早上 6 点到 12 点的行动」，让 AI 自由发挥，按时间轴推进。
+
+### 交互（用户已确认的设计）
+
+| 决策点 | 选择 |
+| --- | --- |
+| 时间粒度 | **相对时长**（接下来 N 小时），由 AI 从当前剧情时间往后推 |
+| 分段 | **用户自选**：单段，或分 2/3/4 段 |
+| 是否插入用户消息 | **纯 AI 自驱**：不插入，直接产出 assistant 叙述 |
+
+- 入口：输入区时钟按钮 + `⚡` 菜单「角色自驱」。
+- 弹层：时长（1/3/6/12/24 或自定义 0.5~72）、分段、当前剧情时间提示、多段耗时提示。
+- 消息带琥珀色「自驱 · 6 小时」徽章（多段带「（1/3）」）。
+
+### 实现
+
+| 位置 | 行为 |
+| --- | --- |
+| `selfDrivePrompts.ts`（新） | `normalizeSelfDriveHours` / `normalizeSegmentCount` / `splitSegments`（求和守恒）/ `buildSelfDrivePrompt` / `formatSelfDriveBadge` |
+| `promptAssembly.buildSystemPrompt` | 新增 `selfDriveInstruction`，**追加在 system 最末尾**（优先级最高） |
+| `usePromptBuilder.buildCompleteSystemPrompt` | 透传 `selfDriveInstruction` |
+| `hooks.requestAIResponse` | 新增第 6 可选参数，其余链路（RAG/记忆/状态/去重/SSE）完全复用 |
+| `hooks.selfDrive` | 纯 AI 自驱：不插 user 消息，创建带 `selfDrive` 标记的 assistant 占位；多段串行；与流式/压缩互斥 |
+| `ChatMessage.selfDrive` | 随消息持久化（ChatStorageService / characterChatStore / 保存链路），刷新后徽章还原 |
+
+### 提示词要点
+
+- 本轮不是回复用户，而是角色自主叙述接下来 N 小时；
+- 不替用户说话/行动/做决定，也不等待用户回应；
+- 时间要真实流动（可写多个时刻），有实质推进；
+- 保持角色性格与当前状态阶段行为；结尾自然收束，不制造悬念、不提问；
+- 保留系统要求的末尾标签。
+
+### 关键实现细节
+
+- 自驱消息作为普通 assistant 消息进入历史，因此下一轮普通对话会自然读到它；
+- 多段推进时，后一段的上下文包含前一段已生成内容，保证时间连续；
+- 与 `continuation` 的区别：续写是「接着上一条 AI 文本继续写」，自驱是「推进时间、换任务」，
+  因此必须用独立指令覆盖默认的「回复用户」任务。
+
+### 验证
+
+- `selfDrivePrompts.test.ts` **16/16**；新文件 tsc 零错误；实际生成效果按 §七 未验证。
+
+## §67 移动端极简躺读重构：零配置自动发现 + 配置全部回 PC（v1.44.0，2026-12-08）
+
+> Spec: `.trae/specs/redesign-mobile-minimal-chat-client/`
+
+### 需求与边界（用户已确认）
+
+- 移动端**只保留对话交互**：角色卡编写、人设、采样参数、知识库、记忆模式等
+  全部迁回 PC，手机端不提供任何入口。
+- 默认手机与 PC 同一局域网，**手机自动扫描发现服务并自动连接**，用户不输 IP、不做网络配置。
+- 极简 + 单手操作，目标场景是「躺床上玩」。
+
+| 决策点 | 选择 |
+| --- | --- |
+| 自动发现失败 | **保留折叠兜底**：手动地址入口默认收起在「高级」里 |
+| 列表页保留 | 仅搜索 + 收藏 + 最近对话（移除编辑/新建/删除） |
+| 会话配置弹层 | **完全移除**（含其保存回调） |
+
+### 连接层：发现优先，地址兜底
+
+| 位置 | 行为 |
+| --- | --- |
+| `src/api/discovery.ts`（新） | `DiscoveryProbe`（`health`/`scan` 可注入）+ `discoverServer()`：上次地址 health 通过即返回（`scanned:0`）；否则 `phase:'cache'` → `phase:'scan'` 扫描；多命中按 `192.168 > 10 > 172.16-31` 排序 |
+| `src/store.ts` | 新增 `ConnectionState = idle|discovering|connected|disconnected|failed`、`discoveryProgress`、`setConnectionState`、`setDiscoveryProgress`；`setConnected` 写 `connected` 并清进度；`disconnect` 写 `disconnected` 并回 connect 屏 |
+| `screens/ConnectScreen.tsx` | 四态：**boot 启动占位**（仅品牌 + 转圈）/ 发现中（可取消）/ 失败（`buildScanFailureHint(8787)` + 重新扫描）/ 多命中 Chip 点选；单命中直接进列表 |
+
+- **健康检查必须校验 `service === 'creative-cafe-lan-api'`**，否则同网段其它 8787 服务（路由器管理页等）会被误判为可用。
+- `DiscoveryProbe` 注入是纯逻辑可测的前提：`discovery.test.ts` 不触网即可覆盖「缓存命中不扫描 /
+  阶段顺序 / 无历史跳过 health / 排序 / 去重 / 取消 / 预中止 signal / 空结果不回退」8 例。
+
+### 能力收口
+
+- 删除 `screens/CharacterEditScreen.tsx`、`components/SessionConfigSheet.tsx`；
+  `Screen` 收敛为 `connect | list | chat`；`App.tsx` 去掉 `edit` 分支。
+- 列表页去掉编辑/删除图标与「新建角色」FAB，空态文案改为「请在电脑端创建角色卡后下拉刷新」。
+- 对话页 `⋯` 菜单：阅读外观 / 叙事记忆 / 记忆表格 / 清空上下文 / 断开连接。
+- `api/client.ts` 删掉移动端不再调用的写接口（角色卡增删改、头像、世界书绑定、会话配置写），
+  **只保留 `getSessionConfig` 只读**驱动 `imageGenEnabled` / `thinkTagMode` / `memoryMode` / 人设名与头像。
+
+### 断线可见与恢复
+
+- 列表页/对话页顶部轻量状态条：`connected` 不渲染；`discovering` 显示「正在重新连接…」；
+  `disconnected | failed` 显示「已断开连接」+ 重试。
+- **对话页的条是「覆盖式」**：放在绝对定位的 `headerWrap` 内部、紧接 headerBar/胶囊之后，
+  **不改列表 `paddingTop`**。曾试过让断线条占位（`paddingTop + 40`），但那会在断开瞬间把已读内容整体下移，
+  与规格「阅读位置保持不变」冲突，故回退为覆盖式。
+- 流式 SSE 侧自动同步状态：`onDone` → `setConnectionState('connected')`；
+  `onError` 且 `err.code === 'NETWORK'` → `'failed'`（断线条自动出现）。停止生成（`stopRequestedRef`）不触发。
+- 重试走 `checkHealth`：列表页成功 → `setConnectionState('connected')` + `load('refresh')`；
+  对话页成功 → `setConnectionState('connected')`（不重载历史，保住阅读位置）；
+  失败保持断开态并 Snackbar 提示，**不静默假装连上**。
+- 「断开连接」二次确认，先 `streamRef.current?.cancel()` 再 `disconnect()`，避免残留 SSE 把结果写回旧会话。
+- 尺寸折中：条高锁 40dp，重试按钮本体 40dp + `hitSlop` 上下各 8（可点区 56dp），
+  既满足 ≥48dp 触控下限，又不撑破条高。
+- **丢弃的死导出**：`api/client.ts` 的 `apiDelete` 已无调用方（`apiPut` 保留给 `saveFavorites`）。
+
+### 单手操作与流畅度
+
+- 触控区 ≥48dp：发送/停止、完整顶栏按钮、收起胶囊（高度 40→48、圆角 20→24）、回到最新浮条、操作表项 52dp。
+- 气泡右下 `⋯` 保持 44×44 视觉尺寸，用 `hitSlop={8}` 扩到 60×60 可点区。
+- `ImageBubble` 新增 `PLACEHOLDER_ASPECT_RATIO = 0.75`：骨架与图片共用同一 `width` + `aspectRatio`
+  （3:4 对齐服务端默认出图 768×1024），加载前后高度基本一致；长图改为收窄宽度（下限 120）；
+  启用 `progressiveRenderingEnabled`。
+- `FlatList`：`windowSize={5}` / `maxToRenderPerBatch={6}` / `initialNumToRender={8}` /
+  `removeClippedSubviews={Platform.OS === 'android'}`，离屏图片不挂载、不发起解码。
+- 流式滚动三条防护沿用 §64 / 躺读实现，未改动判定逻辑（静态上滑不拉回、流式中上滑不跟底、发送强制回底）。
+
+### 踩坑与注意
+
+- **删除页面必须同步收敛 `Screen` 联合类型**，否则 `App.tsx` 的 `screen === 'edit'` 分支会留下
+  指向已删模块的 import，`tsc` 直接报错（本轮两个子代理并行改时曾短暂出现级联编译错误，收尾后消失）。
+- **「不展示连接页」不等于「不挂载 ConnectScreen」**：路由上 connect 屏仍是唯一入口，
+  是靠在屏内加 `'boot'` 占位阶段（只画品牌 + 转圈）实现的。命中历史地址时全程不进 `'discovering'`，
+  需扫描时才切 UI；无历史地址要**立即**切（不能让首次使用的用户盯着空占位干等）。
+- 不要以为「删了 UI 就等于删了能力」：`client.ts` 里对应的写函数若留着，后续极易被重新接回；
+  本轮一并清理并确认零引用。
+- **`docs/android-client.md` 的自测清单曾是追加式更新**，导致新旧编号并存（本轮清理了 20 行重复条目）；
+  以后改清单应整段替换而非在尾部追加。
+- 真机手感、拇指可达性、骨架到图片的视觉过渡、滚动帧率属纯视觉，按 AGENTS.md §七 **未验证**。
+
+### 验证
+
+- `android-client`：`npx jest` **6 suites / 43 tests 全绿**
+  （`discovery` 8 例、`connectionState` 5 例、`serverAddress` / `lanScan` / `bedsideReading` / `App` 回归通过）。
+- `npx tsc --noEmit -p android-client/tsconfig.json` **0 错误**。
+- 版本：`package.json` 1.44.0；Android `versionCode 4 / versionName "1.3.0"`。

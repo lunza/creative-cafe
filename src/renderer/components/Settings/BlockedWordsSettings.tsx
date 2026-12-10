@@ -9,31 +9,18 @@
  *  2. 禁词类别管理（添加/编辑/删除/导入/导出）→ forbiddenWords.categories
  *  3. 输出合规执行模式（prompt-only / retry / retry-and-replace）→ forbiddenWords.enforcement 等
  *  4. 对话自然度分组（去AI味开关 + 采样预设开关）→ dialogueNaturalness
+ *  5. 人类表达基线子块（采集开关 + 样本预算 + 校准弹窗）→ humanStyle
+ *     [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
  *
  * 配置读写方式（与 TagAutocompleteSettings / WebSearchSettings 一致）：
  *  - 读取：useSettingStore 的 setting.forbiddenWords（Zustand store）
  *  - 保存：通过 forwardRef + useImperativeHandle 暴露 getFormValues() / getDialogueNaturalnessValues()，
  *          由 Settings.tsx 的 handleSave 合并到 updatedSetting 中保存
  */
-import { forwardRef, useImperativeHandle, useState, useCallback, useRef } from 'react';
-import {
-  Card,
-  Form,
-  Input,
-  InputNumber,
-  Radio,
-  Button,
-  Select,
-  Switch,
-  Space,
-  Typography,
-  Tooltip,
-  message,
-  Popconfirm,
-  Modal,
-  Collapse,
-  Empty,
-} from 'antd';
+import { forwardRef, useImperativeHandle, useState, useCallback, useRef, useEffect } from 'react';
+import { Card, Form, Input, InputNumber, Radio, Button, Select, Switch, Space, Typography, Tooltip, message, Popconfirm, Collapse, Empty, Tag } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   PlusOutlined,
   DeleteOutlined,
@@ -51,6 +38,15 @@ import type { DialogueNaturalnessConfig } from '../../types/setting';
 import { areFormValuesEqual } from './settingMapper';
 // Spec: settings-feature-optimization-report / M-2, CR-2（面板骨架收敛到共享 hook）
 import { useSettingsPanel } from './hooks/useSettingsPanel';
+// [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+// 人类表达基线：设置子块（采集开关 + 样本预算 + 状态）/ 校准弹窗
+import type { HumanStyleConfig, HumanStyleStatus } from '@shared/types/humanStyle';
+import {
+  HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
+  HUMAN_STYLE_MAX_SAMPLE_BUDGET_CHARS,
+  HUMAN_STYLE_MIN_SAMPLE_BUDGET_CHARS,
+} from '@shared/types/humanStyle';
+import HumanStyleCalibrationModal from './HumanStyleCalibrationModal';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -63,6 +59,8 @@ export interface BlockedWordsSettingsRef {
   getFormValues: () => ForbiddenWordsConfig | undefined;
   /** 对话自然度配置（Spec: enforce-forbidden-words-and-dialogue-naturalness / Task 2） */
   getDialogueNaturalnessValues: () => DialogueNaturalnessConfig | undefined;
+  /** [2026-10-29] Spec: build-human-style-sample-calibration / Task 8（人类表达基线配置） */
+  getHumanStyleValues: () => HumanStyleConfig;
   /** Spec: settings-feature-optimization-report / M-1, UI-1（保存按钮脏检测：表单 + 本地 state 与快照比较） */
   isDirty: () => boolean;
   /** Spec: settings-feature-optimization-report / UI-3（统一重置契约：复位为默认配置） */
@@ -83,6 +81,9 @@ type ExtendedForbiddenWordsConfig = ForbiddenWordsConfig & {
   dn_stateMaxDelta: number;
   dn_stateDecayEnabled: boolean;
   dn_stateDecayStep: number;
+  // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8（humanStyle 域跨域字段）
+  dn_humanStyleCollectEnabled: boolean;
+  dn_humanStyleSampleBudget: number;
 };
 
 /** JSON 文件选择对话框过滤器 */
@@ -122,7 +123,17 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
 
   const { form, refHandle } = useSettingsPanel<ExtendedForbiddenWordsConfig>({
     configKey: 'forbiddenWords',
-    defaults: { ...DEFAULT_FORBIDDEN_WORDS_CONFIG, dn_deAiEnabled: true, dn_samplingPresetEnabled: false, dn_stateMaxDelta: 10, dn_stateDecayEnabled: false, dn_stateDecayStep: 2 } as ExtendedForbiddenWordsConfig,
+    defaults: {
+      ...DEFAULT_FORBIDDEN_WORDS_CONFIG,
+      dn_deAiEnabled: true,
+      dn_samplingPresetEnabled: false,
+      dn_stateMaxDelta: 10,
+      dn_stateDecayEnabled: false,
+      dn_stateDecayStep: 2,
+      // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+      dn_humanStyleCollectEnabled: true,
+      dn_humanStyleSampleBudget: HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
+    } as ExtendedForbiddenWordsConfig,
     onDirtyChange,
     // 兼容旧配置：已保存的配置中 categories 为空时，从默认配置继承
     // （解决已持久化的 categories:[] 覆盖代码默认值的问题）
@@ -139,6 +150,11 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
       // 状态衰减：默认关闭，步长默认 2
       dn_stateDecayEnabled: useSettingStore.getState().setting?.dialogueNaturalness?.stateDecay?.enabled === true,
       dn_stateDecayStep: useSettingStore.getState().setting?.dialogueNaturalness?.stateDecay?.step ?? 2,
+      // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+      // 人类表达基线：存量配置缺字段取默认语义（采集默认开 / 预算默认 6000）
+      dn_humanStyleCollectEnabled: useSettingStore.getState().setting?.humanStyle?.collectEnabled !== false,
+      dn_humanStyleSampleBudget:
+        useSettingStore.getState().setting?.humanStyle?.sampleBudgetChars ?? HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
     }),
     // 重置值：表单字段（含 dn_*）一并复位默认语义
     buildResetValues: () => ({
@@ -148,11 +164,23 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
       dn_stateMaxDelta: 10,
       dn_stateDecayEnabled: false,
       dn_stateDecayStep: 2,
+      // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+      dn_humanStyleCollectEnabled: true,
+      dn_humanStyleSampleBudget: HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
     }),
     // 保存值用本地列表状态（表单内 categories 字段仅承载展示值）
     getExtraSaveValues: () => ({ categories }),
-    // dn_* 属 dialogueNaturalness 域，剔除出 forbiddenWords 域输出
-    excludeSaveFields: ['dn_deAiEnabled', 'dn_samplingPresetEnabled', 'dn_stateMaxDelta', 'dn_stateDecayEnabled', 'dn_stateDecayStep'],
+    // dn_* 属 dialogueNaturalness / humanStyle 域，剔除出 forbiddenWords 域输出
+    excludeSaveFields: [
+      'dn_deAiEnabled',
+      'dn_samplingPresetEnabled',
+      'dn_stateMaxDelta',
+      'dn_stateDecayEnabled',
+      'dn_stateDecayStep',
+      // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+      'dn_humanStyleCollectEnabled',
+      'dn_humanStyleSampleBudget',
+    ],
     // 本地 state 脏检测（表单值比较之外的补充，仅余 categories）
     isExtraDirty: () => {
       if (initialCategoriesRef.current && !areFormValuesEqual(categories, initialCategoriesRef.current)) return true;
@@ -183,7 +211,79 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
         step: form.getFieldValue('dn_stateDecayStep') ?? 2,
       },
     }),
+    // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+    // dn_* 表单值 → HumanStyleConfig 映射（缺字段取默认语义：采集开 / 预算 6000）
+    getHumanStyleValues: (): HumanStyleConfig => ({
+      collectEnabled: form.getFieldValue('dn_humanStyleCollectEnabled') !== false,
+      sampleBudgetChars:
+        form.getFieldValue('dn_humanStyleSampleBudget') ?? HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
+    }),
   }), [refHandle, form]);
+
+  // ===== [2026-10-29] Spec: build-human-style-sample-calibration / Task 8 =====
+  // 人类表达基线：采集状态展示 + 校准弹窗开关
+  const [humanStyleStatus, setHumanStyleStatus] = useState<HumanStyleStatus | null>(null);
+  const [humanStyleStatusError, setHumanStyleStatusError] = useState(false);
+  const [calibrationOpen, setCalibrationOpen] = useState(false);
+  const [calibrationTab, setCalibrationTab] = useState<'analysis' | 'samples'>('analysis');
+
+  /** 刷新采集状态（读取失败只降级展示，不影响面板其他部分） */
+  const refreshHumanStyleStatus = useCallback(async () => {
+    try {
+      const latest = await window.electronAPI.humanStyle.getStatus();
+      setHumanStyleStatus(latest);
+      setHumanStyleStatusError(false);
+    } catch {
+      setHumanStyleStatus(null);
+      setHumanStyleStatusError(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshHumanStyleStatus();
+  }, [refreshHumanStyleStatus]);
+
+  /** 打开校准弹窗（指定初始页签） */
+  const openCalibration = useCallback((tab: 'analysis' | 'samples') => {
+    setCalibrationTab(tab);
+    setCalibrationOpen(true);
+  }, []);
+
+  /** 关闭弹窗后刷新状态（采集/验收结果可能在弹窗内变化） */
+  const closeCalibration = useCallback(() => {
+    setCalibrationOpen(false);
+    void refreshHumanStyleStatus();
+  }, [refreshHumanStyleStatus]);
+
+  /** 清除全部样本 */
+  const handleClearHumanStyleSamples = useCallback(async () => {
+    try {
+      await window.electronAPI.humanStyle.clear();
+      message.success('已清除样本');
+      await refreshHumanStyleStatus();
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : '未知错误';
+      message.error(`清除样本失败：${errorMsg}`);
+    }
+  }, [refreshHumanStyleStatus]);
+
+  /** 基线状态徽标（collecting 灰 / reviewing 橙 / approved 绿） */
+  const renderHumanStyleBadge = () => {
+    const profile = humanStyleStatus?.profile;
+    if (!profile || profile.status === 'collecting') {
+      return <Tag>未开始验收</Tag>;
+    }
+    if (profile.status === 'reviewing') {
+      return <Tag color="orange">待验收</Tag>;
+    }
+    return (
+      <Tag color="green">
+        已通过
+        {profile.approvedAt ? ` · ${new Date(profile.approvedAt).toLocaleString()}` : ''}
+        （本期尚未接入对话）
+      </Tag>
+    );
+  };
 
   // ===== 类别编辑 Modal 操作 =====
 
@@ -511,18 +611,18 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
           />
         </Form.Item>
         {/* Spec: optimize-dialogue-state-system-and-coordination / Task 12.4
-            可选状态衰减：开启后每轮无相关事件时数值向默认值回归固定步长，
-            避免数值长期停留在极端阶段、角色态度失去自然回落 */}
+            [2026-12-07] 语义重做：瞬时状态默认自动回落；本开关是“全局强制回落” */}
         <Form.Item
           name="dn_stateDecayEnabled"
           valuePropName="checked"
           style={{ marginBottom: 0 }}
           label={
             <span>
-              <Text strong>状态数值自动衰减（向默认值回归）</Text>
+              <Text strong>全局状态数值自动衰减（覆盖所有状态）</Text>
               <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
-                开启后，每轮 AI 回复未调整某数值时，该数值将向角色卡默认值回归固定步长
-                （如好感度默认 0，偏离 30 的数值每轮回落 2 点），使角色态度随时间自然回落，避免长期极端化。默认关闭
+                瞬时状态（情欲/愤怒/恐惧/疲惫/压力等）默认每轮自动回落 3 点，无需开启本开关；
+                开启后所有状态（含好感度、信任等关系类）都按下方步长向初始值回归。
+                单个状态的回落步长可在角色卡「状态配置」中单独设置（0=不回落，留空=按类型自动）。默认关闭
               </Paragraph>
             </span>
           }
@@ -534,15 +634,90 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
           style={{ marginBottom: 0 }}
           label={
             <span>
-              <Text strong>状态数值衰减速率</Text>
+              <Text strong>全局衰减速率</Text>
               <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
-                每轮回归的点数（1-20），值越大数值回落越快
+                每轮回归的点数（1-20），值越大数值回落越快；仅在上方全局开关开启时对所有状态生效
               </Paragraph>
             </span>
           }
         >
           <InputNumber min={1} max={20} precision={0} style={{ width: 120 }} />
         </Form.Item>
+        {/* [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+            人类表达基线子块：采集开关 + 样本预算 + 采集状态 + 校准入口。
+            本期只做收集、总结、试说验收与持久化，基线不注入任何对话请求 */}
+        <div style={{ margin: '20px 0 12px', paddingBottom: 8, fontWeight: 600, fontSize: 14, borderBottom: '1px solid rgba(128, 128, 128, 0.2)' }}>
+          人类表达基线
+        </div>
+        <Paragraph style={{ margin: 0, fontSize: 12, color: '#9ca3af' }}>
+          收集你在对话中真实发出的消息，手动触发 AI 总结后用试说验收；本期只收集与验收，不改变对话回复。
+        </Paragraph>
+        <Form.Item
+          name="dn_humanStyleCollectEnabled"
+          valuePropName="checked"
+          style={{ marginBottom: 0 }}
+          label={
+            <span>
+              <Text strong>自动采集人类表达样本</Text>
+              <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
+                日常保存对话时自动沉淀你真实发出的消息（去重，单条过短视为操作指令不入库）
+              </Paragraph>
+            </span>
+          }
+        >
+          <Switch />
+        </Form.Item>
+        <Form.Item
+          name="dn_humanStyleSampleBudget"
+          style={{ marginBottom: 0 }}
+          label={
+            <span>
+              <Text strong>样本字数预算</Text>
+              <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
+                每次总结拼入提示词的样本字数预算
+              </Paragraph>
+            </span>
+          }
+        >
+          <InputNumber
+            min={HUMAN_STYLE_MIN_SAMPLE_BUDGET_CHARS}
+            max={HUMAN_STYLE_MAX_SAMPLE_BUDGET_CHARS}
+            step={500}
+            precision={0}
+            style={{ width: 140 }}
+          />
+        </Form.Item>
+        <div>
+          {humanStyleStatusError ? (
+            <Text type="danger" style={{ fontSize: 12 }}>状态读取失败</Text>
+          ) : humanStyleStatus ? (
+            <Space size={8} wrap>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                已采集 {humanStyleStatus.sampleCount} 条 / 共 {humanStyleStatus.totalChars} 字 / 最近采集：
+                {humanStyleStatus.lastCollectedAt
+                  ? new Date(humanStyleStatus.lastCollectedAt).toLocaleString()
+                  : '暂无'}
+              </Text>
+              {renderHumanStyleBadge()}
+            </Space>
+          ) : (
+            <Text type="secondary" style={{ fontSize: 12 }}>状态读取中…</Text>
+          )}
+        </div>
+        <Space wrap>
+          <Button type="primary" onClick={() => openCalibration('analysis')}>
+            开始总结
+          </Button>
+          <Button onClick={() => openCalibration('samples')}>查看样本</Button>
+          <Popconfirm
+            title="确认清除全部人类表达样本？"
+            onConfirm={handleClearHumanStyleSamples}
+            okText="确认"
+            cancelText="取消"
+          >
+            <Button danger>清除样本</Button>
+          </Popconfirm>
+        </Space>
       </Space>
       </Form>
 
@@ -705,6 +880,15 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
           </div>
         </Space>
       </Modal>
+
+      {/* [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+          人类表达基线校准弹窗（提示词预览 / AI 总结 / 试说验收 / 样本预览） */}
+      <HumanStyleCalibrationModal
+        open={calibrationOpen}
+        initialTab={calibrationTab}
+        onClose={closeCalibration}
+        onChanged={refreshHumanStyleStatus}
+      />
     </Card>
   );
 });

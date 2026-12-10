@@ -10,6 +10,15 @@ import { pathService } from './pathService';
 import { getStorageService } from './storageService';
 import { resolveStateDefs } from '../../shared/characterState/presets';
 import type { CharacterStateDef } from '../../shared/characterState/types';
+// [2026-12-06] 角色列表元数据落盘缓存：消除每次冷启动重复解析全部角色卡
+import {
+  buildCharacterListFingerprint,
+  buildCharacterFileFingerprint,
+  readCharacterListCache,
+  writeCharacterListCache,
+  deleteCharacterListCache,
+} from './characterListCache';
+import { getUserDataPath } from '../utils/appPath';
 
 /**
  * Encodes PNG chunks into a PNG file format buffer.
@@ -82,6 +91,16 @@ export { encode };
 
 class CharacterService {
   private characterDir: string;
+  /**
+   * 【重点标记 - 页面进入性能】角色列表元数据缓存。
+   * 原 listCharacters 每次进页面都对全部角色卡（本机 31 张 PNG / 90.8MB）完整读盘
+   * 并解析 CharacterCard，Dashboard/角色管理/创作中心重复付出这份开销。
+   * 缓存以「文件名 + size + mtime」指纹失效，写/删/导入/切换目录时主动清空，
+   * 既保留正确性又避免每次进页面重复读 90MB。
+   */
+  private listCache: { fingerprint: string; items: any[] } | null = null;
+  private listInflight: Promise<any[]> | null = null;
+  private listGeneration = 0;
 
   constructor() {
     // 从 pathService 获取解析后的角色卡路径
@@ -91,51 +110,146 @@ class CharacterService {
 
   async listCharacters() {
     try {
-      const files = await fs.readdir(this.characterDir);
-      const characters = await Promise.all(
-        files
-          .filter(f => f.endsWith('.png') || f.endsWith('.jpg') || f.endsWith('.jpeg') || f.endsWith('.webp'))
-          .map(async file => {
-            const filePath = path.join(this.characterDir, file);
-            const stats = await fs.stat(filePath);
-            
-            let characterName = '';
-            let version = '';
-            let creator = '';
-            let tags: string[] = [];
-            let cardVersion: 'v1' | 'v2' | 'v3' = 'v1';
-            
-            try {
-              const characterData = await this.readCharacter(filePath);
-              if (characterData && characterData.data) {
-                characterName = characterData.data.name || '';
-                version = characterData.data.character_version || '';
-                creator = characterData.data.creator || '';
-                tags = characterData.data.tags || [];
-                cardVersion = this.detectCharacterVersion(characterData);
-              }
-            } catch (error) {
-              console.error('Failed to read character info for', file, error);
-            }
-            
-            return {
-              name: file,
-              path: filePath,
-              size: stats.size,
-              modified: stats.mtime,
-              characterName,
-              version,
-              creator,
-              tags,
-              cardVersion
-            };
-          })
+      const files = (await fs.readdir(this.characterDir))
+        .filter(f => f.endsWith('.png') || f.endsWith('.jpg') || f.endsWith('.jpeg') || f.endsWith('.webp'))
+        .sort();
+
+      // 先 stat 建指纹：命中缓存时只做轻量 stat，不再读整张卡
+      const entries = await Promise.all(
+        files.map(async file => {
+          const filePath = path.join(this.characterDir, file);
+          const stats = await fs.stat(filePath);
+          return { file, filePath, stats };
+        })
       );
-      return characters;
+      const fingerprint = buildCharacterListFingerprint(
+        entries.map((e) => ({ file: e.file, size: e.stats.size, mtimeMs: e.stats.mtimeMs }))
+      );
+
+      if (this.listCache && this.listCache.fingerprint === fingerprint) {
+        console.log(`[CharacterService] listCharacters 命中缓存（${entries.length} 张卡，跳过读盘解析）`);
+        return this.listCache.items;
+      }
+      // 并发进入多个页面时只解析一次
+      if (this.listInflight) {
+        return this.listInflight;
+      }
+
+      const generation = this.listGeneration;
+      const cachePath = this.getListCachePath();
+      this.listInflight = (async () => {
+        // [2026-12-06] 按单张卡复用磁盘缓存：重启后未变化的卡跳过读盘与解析，
+        // 新增/修改的卡只解析它自己，不会因为一张卡变化重解析整份列表。
+        const diskCache = await readCharacterListCache(cachePath, this.characterDir);
+        let reused = 0;
+        let parsedCount = 0;
+
+        // [2026-12-06] 首次冷启动仍需真实解析：使用小并发 + 每张卡后让出事件循环。
+        // 解析总耗时不变，但不会让 31 张卡的连续 CPU 解析把主进程 IPC 全部堵死
+        // （此前 Promise.all 会让启动期其他请求一起「假死」数秒）。
+        const results: any[] = new Array(entries.length);
+        let cursor = 0;
+        const parseEntry = async ({ file, filePath, stats }: (typeof entries)[number]) => {
+          let characterName = '';
+          let version = '';
+          let creator = '';
+          let tags: string[] = [];
+          let cardVersion: 'v1' | 'v2' | 'v3' = 'v1';
+
+          try {
+            const characterData = await this.readCharacter(filePath);
+            if (characterData && characterData.data) {
+              characterName = characterData.data.name || '';
+              version = characterData.data.character_version || '';
+              creator = characterData.data.creator || '';
+              tags = characterData.data.tags || [];
+              cardVersion = this.detectCharacterVersion(characterData);
+            }
+          } catch (error) {
+            console.error('Failed to read character info for', file, error);
+          }
+
+          return {
+            name: file,
+            path: filePath,
+            size: stats.size,
+            modified: stats.mtime,
+            characterName,
+            version,
+            creator,
+            tags,
+            cardVersion
+          };
+        };
+        const workerCount = Math.min(4, entries.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (true) {
+              const index = cursor++;
+              if (index >= entries.length) return;
+              const entry = entries[index];
+              const fileFingerprint = buildCharacterFileFingerprint({
+                size: entry.stats.size,
+                mtimeMs: entry.stats.mtimeMs,
+              });
+              const cached = diskCache?.get(entry.file);
+              if (cached && cached.fingerprint === fileFingerprint) {
+                results[index] = cached.item;
+                reused++;
+                continue;
+              }
+              results[index] = await parseEntry(entry);
+              parsedCount++;
+              // 让出宏任务队列：启动期 setting:load 等 IPC 能插队响应
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+          })
+        );
+        const characters = results;
+        // 写入期间目录若发生变化（generation 递增），不缓存这份可能过期的结果
+        if (generation === this.listGeneration) {
+          this.listCache = { fingerprint, items: characters };
+          // [2026-12-06] 落盘缓存：按单卡指纹保存，下次只需解析变化的卡
+          const cacheEntries = entries.map((entry, index) => ({
+            file: entry.file,
+            fingerprint: buildCharacterFileFingerprint({
+              size: entry.stats.size,
+              mtimeMs: entry.stats.mtimeMs,
+            }),
+            item: characters[index],
+          }));
+          void writeCharacterListCache(cachePath, this.characterDir, cacheEntries).catch((err) => {
+            console.warn('[CharacterService] 写入角色列表磁盘缓存失败（忽略）:', err instanceof Error ? err.message : err);
+          });
+          if (reused > 0) {
+            console.log(`[CharacterService] listCharacters 缓存复用 ${reused} 张，新解析 ${parsedCount} 张`);
+          }
+        }
+        return characters;
+      })();
+
+      try {
+        return await this.listInflight;
+      } finally {
+        this.listInflight = null;
+      }
     } catch (error) {
       console.error('Failed to list characters:', error);
       return [];
     }
+  }
+
+  /** 角色列表磁盘缓存路径（与内存缓存同一份数据） */
+  private getListCachePath(): string {
+    return path.join(getUserDataPath(), 'data', 'character-list-cache.json');
+  }
+
+  /** 角色卡目录内容变化后清空列表缓存（写/删/导入/切换目录时调用）。 */
+  private invalidateListCache() {
+    this.listCache = null;
+    this.listGeneration++;
+    // 指纹不匹配本身会失效，这里主动删除是为了同尺寸/同 mtime 的极端覆盖场景
+    void deleteCharacterListCache(this.getListCachePath());
   }
 
   detectCharacterVersion(data: any): 'v1' | 'v2' | 'v3' {
@@ -194,6 +308,7 @@ class CharacterService {
       const newBuffer = Buffer.from(encode(chunks));
       await fs.writeFile(filePath, newBuffer);
       console.log(`Character card saved as PNG: ${filePath}`);
+      this.invalidateListCache();
       
       return { success: true };
     } catch (error) {
@@ -334,6 +449,7 @@ class CharacterService {
         const writtenStats = await fs.stat(filePath);
         console.log(`[CharacterService] 写入文件大小: ${writtenStats.size} bytes`);
         console.log(`[CharacterService] Character card created from image: ${filePath}`);
+        this.invalidateListCache();
         
         return { success: true };
       } catch (writeError) {
@@ -359,6 +475,7 @@ class CharacterService {
       await fs.copyFile(sourcePath, targetPath);
       
       console.log(`Character card imported successfully: ${fileName} -> ${targetPath}`);
+      this.invalidateListCache();
       return { success: true, targetPath };
     } catch (error) {
       console.error('Failed to import character:', error);
@@ -372,6 +489,7 @@ class CharacterService {
   async deleteCharacter(filePath: string) {
     try {
       await fs.unlink(filePath);
+      this.invalidateListCache();
       return { success: true };
     } catch (error) {
       console.error('Failed to delete character:', error);
@@ -396,6 +514,7 @@ class CharacterService {
 
   setCharacterDir(dir: string) {
     this.characterDir = dir;
+    this.invalidateListCache();
     console.log('Character directory set to:', dir);
   }
 

@@ -29,6 +29,13 @@ import {
   buildReadingTextVars,
 } from '../../../stores/readingSettingsStore';
 import { deriveThinkTagMode } from './CharacterDialogueChat.types';
+// [2026-12-07] 流式跟随判定纯函数（用户上滑回看历史时不再被强制拉回底部）
+import {
+  AUTO_FOLLOW_BOTTOM_THRESHOLD,
+  distanceFromBottom,
+  shouldFollowBottom,
+  shouldForceFollowOnNewMessages,
+} from './CharacterDialogueChat.utils';
 import { EXPORT_MENU_ITEMS } from './useChatExport';
 import type { ChatHook } from './CharacterDialogueChat.hooks';
 import type { ChatInputActions } from './useChatInputActions';
@@ -47,7 +54,8 @@ interface ChatMessageAreaProps {
   /** 【Phase 2 / M4】布局档位（调用方派生后传入） */
   activeLayoutMode: 'wide' | 'medium' | 'narrow';
   /** 【Phase 2 / M1】图片生成 hook 返回值（tsx 调用 useImageGeneration 后透传） */
-  imageGen: { isGeneratingImage: boolean; handleGenerateImage: (messageId: string) => Promise<void>; handleRegenerateImage: (messageId: string) => Promise<void> };
+  // [2026-11-13] imageEngine 扩为四值（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）
+  imageGen: { isGeneratingImage: boolean; imageEngine?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3'; handleGenerateImage: (messageId: string) => Promise<void>; handleRegenerateImage: (messageId: string) => Promise<void> };
   inputActions: ChatInputActions;
   exportActions: ChatExportActions;
 }
@@ -60,6 +68,8 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
 
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // [2026-12-07] 是否跟随流式输出：用户上滑离开底部时置 false，回到底部/点按钮恢复
+  const isFollowingBottomRef = useRef(true);
   const showScrollButton = useChatUIStore(s => s.showScrollButton);
   const setShowScrollButton = useChatUIStore(s => s.setShowScrollButton);
   const toggleFullscreen = useChatUIStore(s => s.toggleFullscreen);
@@ -92,11 +102,28 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
     }
   }, [characterInfo.characterCardId, loadExpressions]);
 
-  // 新消息/流式更新时自动滚动到底部
+  // [2026-12-07] 新消息/流式更新时自动滚动：改为「仅在用户仍在底部时跟随」。
+  // 根因：旧实现每个流式 chunk 都 scrollIntoView，用户想上滑回看历史会被强行拉回底部。
+  // 恢复条件：用户主动回到底部（距底 ≤ 阈值）、点“滚动到底部”、或自己刚发送消息。
+  const messagesLenRef = useRef(0);
+
+  // 切换角色/会话时复位跟随状态，避免上一个会话“上滑暂停”影响新会话的首次定位
   useEffect(() => {
-    if (stateWithVersionInfo.messages.length > 0 || stateWithVersionInfo.isStreaming) {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    isFollowingBottomRef.current = true;
+    messagesLenRef.current = 0;
+  }, [characterInfo.characterCardId]);
+
+  useEffect(() => {
+    const messages = stateWithVersionInfo.messages;
+    const prevLen = messagesLenRef.current;
+    messagesLenRef.current = messages.length;
+
+    const forceFollow = shouldForceFollowOnNewMessages(prevLen, messages);
+    if (forceFollow) {
+      isFollowingBottomRef.current = true;
     }
+    if (!isFollowingBottomRef.current) return;
+    messagesEndRef.current?.scrollIntoView({ behavior: forceFollow ? 'auto' : 'smooth' });
   }, [stateWithVersionInfo.messages, stateWithVersionInfo.isStreaming]);
 
   // 订阅 imageCache 引用变化以触发消息列表重渲染（Spec: Task 10.3）
@@ -107,16 +134,20 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
   }, [imageCache]);
 
   const handleScroll = useCallback(() => {
-    if (chatContainerRef.current) {
-      const { scrollTop, scrollHeight, clientHeight } = chatContainerRef.current;
-      const isNearBottom = scrollHeight - scrollTop - clientHeight > 200;
-      setShowScrollButton(isNearBottom);
-    }
+    if (!chatContainerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = chatContainerRef.current;
+    const distance = distanceFromBottom({ scrollTop, scrollHeight, clientHeight });
+    // [2026-12-07] 距离底部超过阈值 → 暂停自动跟随（用户可以安心回看历史）
+    isFollowingBottomRef.current = shouldFollowBottom(distance);
+    setShowScrollButton(distance > AUTO_FOLLOW_BOTTOM_THRESHOLD);
   }, [setShowScrollButton]);
 
   const scrollToBottom = useCallback(() => {
+    // 手动回到底部 → 恢复跟随
+    isFollowingBottomRef.current = true;
+    setShowScrollButton(false);
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, []);
+  }, [setShowScrollButton]);
 
   const handleToggleFavorite = useCallback(() => {
     toggleFavorite(characterInfo.characterCardId);
@@ -175,6 +206,9 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
         showThinking={deriveThinkTagMode(characterConfig?.customParameters) === 'fold'}
         imageGenEnabled={imageGenEnabled}
         isGeneratingImage={imageGen.isGeneratingImage}
+        // [2026-10-23] 当前引擎：驱动图片占位进度条与快照面板的形态切换
+        // （Spec: qwen-image-2-1-… / AC-6；缺省 sdxl 时行为不变，AC-8）
+        imageEngine={imageGen.imageEngine}
         onGenerateImage={imageGen.handleGenerateImage}
         characterCardId={characterInfo.characterCardId}
         // 图片附件管理回调（Spec: enhance-conversation-image-bubble / Task 11.2 接线）

@@ -82,44 +82,60 @@ export function getProjectRoot(): string {
 }
 
 /**
+ * 是否开发运行时（[2026-10-24] 新增，修复「重启后资源加载不出来」）
+ *
+ * ⚠️ 不要再用 `app.isPackaged` 判断开发/生产：在本项目实测中，用
+ * `electron .`（默认应用模式）启动时 Electron 33 的 `app.isPackaged` 返回 **true**
+ * （`process.defaultApp === true` 却 `isPackaged === true`），导致：
+ *  - `index.ts` 的 dev userData 重定向整段被跳过 → 数据根落到 `%APPDATA%\creative-cafe`
+ *    （空的旧目录），而真实数据在 `项目根/appData` → 角色/素材/设置全部「加载不出来」；
+ *  - `getDatabaseDir()` 同样把向量库写到 `%APPDATA%` 而不是项目根 `database/`。
+ * 因此统一以「开发服务器环境变量 / defaultApp / packaged 兜底」联合判定。
+ */
+export function isDevRuntime(): boolean {
+  if (process.env.VITE_DEV_SERVER_URL) return true;
+  if (process.env.NODE_ENV === 'development') return true;
+  if (process.defaultApp === true) return true;
+  try {
+    if (app && typeof app.isPackaged === 'boolean') return !app.isPackaged;
+  } catch {
+    // 忽略
+  }
+  return true;
+}
+
+/**
  * 获取数据库文件存储目录。
  *
- * 开发环境（!app.isPackaged）：项目根目录/database（用户可直观查看向量文件、meta 文件等）
- * 生产环境（app.isPackaged）：userData/database（app.asar 只读，无法写入项目根）
+ * 开发环境（isDevRuntime）：项目根目录/database（用户可直观查看向量文件、meta 文件等）
+ * 生产环境：userData/database（app.asar 只读，无法写入项目根）
  *
  * 用于 SqliteVecBackend 的向量 DB 文件路径 + tagRagService 的 meta 文件路径。
  */
 export function getDatabaseDir(): string {
-  try {
-    if (app && typeof app.isPackaged === 'boolean' && !app.isPackaged) {
-      // 开发环境：项目根目录/database
-      return path.join(getProjectRoot(), 'database');
-    }
-  } catch {
-    // 静默失败，使用兜底方案
+  if (isDevRuntime()) {
+    return path.join(getProjectRoot(), 'database');
   }
-  // 生产环境或兜底：userData/database
   return path.join(getUserDataPath(), 'database');
 }
 
 /**
  * 获取统一数据根目录（Spec: migrate-user-data-to-project-root）。
  *
- * 开发环境（!app.isPackaged）：项目根目录/appData——与 logs/、database/、models/ 落项目根
+ * 开发环境（isDevRuntime）：项目根目录/appData——与 logs/、database/、models/ 落项目根
  * 的既有模式一致，避免 2.9GB 用户数据挤占 C 盘 %APPDATA%。
- * 生产环境（app.isPackaged）或兜底：默认 userData（%APPDATA%\creative-cafe，app.asar 只读）。
+ * 生产环境或兜底：默认 userData（%APPDATA%\creative-cafe，app.asar 只读）。
  *
  * 本函数是「重定向目标」的单一事实来源；index.ts 在 dev 模式下据此调用
  * app.setPath('userData', getDataRoot())，全部既有路径引用（getUserDataPath /
  * app.getPath('userData')）自动跟随，无需逐处修改。
+ *
+ * [2026-10-24] 判定由 `!app.isPackaged` 改为 `isDevRuntime()`：见该函数注释，
+ * isPackaged 在 `electron .` 下不可信，曾导致 dev 重定向静默跳过。
  */
 export function getDataRoot(): string {
-  try {
-    if (app && typeof app.isPackaged === 'boolean' && !app.isPackaged) {
-      return path.join(getProjectRoot(), 'appData');
-    }
-  } catch {
-    // 静默失败，使用兜底方案
+  if (isDevRuntime()) {
+    return path.join(getProjectRoot(), 'appData');
   }
   return getAppPath('userData');
 }

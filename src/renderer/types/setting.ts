@@ -4,6 +4,8 @@
  */
 import type { ForbiddenWordsConfig } from '@shared/types/forbiddenWords';
 import type { CharacterStateDef } from '@shared/characterState/types';
+// [2026-10-29] Spec: build-human-style-sample-calibration / Task 1
+import type { HumanStyleConfig } from '@shared/types/humanStyle';
 
 export interface AIEngineCapabilities {
   supportsStopArray?: boolean;
@@ -138,10 +140,59 @@ export interface SDWebuiConfig {
   adNoiseMultiplier: number;
 
   // NL 模型相关
-  modelType: 'sdxl' | 'qwen-image' | 'qwen-image-edit' | 'flux2';
+  /**
+   * [2026-10-23] 模型类型已收敛为两项（用户明确要求：
+   * “选项只留 SDXL 和 qwen image 2.1，其他的都不要了”）。
+   *
+   *  - 'sdxl'           : Stable Diffusion XL，img2img + ADetailer，tag 风格提示词
+   *  - 'qwen-image-2.1' : Qwen-Image-2.1，txt2img，自然语言提示词，
+   *                       **必须额外挂载文本编码器与 VAE**（否则报
+   *                       "You do not have Qwen3 state dict!"），详见 sdGenerationService.resolveAdditionalModules
+   *
+   * [2026-11-13] 扩展为四值（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.1），
+   * 字面量与主进程 SDModelType（sdGenerationService.ts）及渲染层 ImageEngineType（imageEngine.ts）保持一致：
+   *  - 'anima'      : Anima，txt2img，标签范式提示词（复用 SDXL 标签模板），依托 Forge sdapi，
+   *                   生成前经 override_settings 切换 Anima 底模（见 animaCheckpoint）
+   *  - 'minimax-h3' : MiniMax-H3-Image，自然语言范式提示词，ComfyUI REST 后端（见 minimaxComfyUrl），
+   *                   不支持负面提示词，采样固定 6 步 / CFG 1
+   *
+   * 已移除：'qwen-image'(2512) / 'qwen-image-edit' / 'flux2'。
+   * 旧配置若仍存在这些值，主进程 normalizeModelType() 会将 Qwen 系归位 2.1、其余归位 sdxl。
+   */
+  modelType: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
   nlPromptTemplate: string;
   txt2imgWidth: number;
   txt2imgHeight: number;
+
+  /**
+   * [2026-10-23] qwen-image-2.1 专用的 additional modules 挂载配置。
+   *
+   * forge 的 "additional modules"（文本编码器 / VAE）是启动时构建的常驻白名单，
+   * 切换 checkpoint 时**不会自动带出**，必须显式设置 forge_additional_modules。
+   * 两者留空时，服务端会按 modelType 自动推断（见 QWEN21_DEFAULT_MODULES）。
+   */
+  qwen21TextEncoder?: string;
+  qwen21Vae?: string;
+
+  /**
+   * [2026-11-13] Anima 底模文件名（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.1）。
+   * 缺省（undefined / 空）表示使用内置默认 molKeunMix_anima38B_denoiser-only-bf16.safetensors，
+   * 由主进程生成路径经 override_settings.sd_model_checkpoint 切换。
+   */
+  animaCheckpoint?: string;
+  /**
+   * [2026-11-13] Anima 附加模块（forge_additional_modules），逗号分隔文件名串
+   * （Spec: integrate-minimax-h3-and-anima-image-models / Task 7.2）。
+   * Anima 默认底模是 denoiser-only ckpt，无内嵌 VAE/文本编码器，必须挂载
+   * `qwen_image_vae.safetensors,qwen_3_8b.safetensors` 才能出图；
+   * 留空（undefined / 空串）表示使用主进程 ANIMA_DEFAULT_ADDITIONAL_MODULES 默认值。
+   */
+  animaAdditionalModules?: string;
+  /**
+   * [2026-11-13] MiniMax-H3-Image 的 ComfyUI 后端地址，默认 http://127.0.0.1:8188。
+   * minimax-h3 引擎经该地址走 ComfyUI REST API（/prompt、/history、/view）出图。
+   */
+  minimaxComfyUrl?: string;
 
   /** 选中的 LoRA 模型列表（含名称和权重），生成时注入 <lora:name:weight> 到 prompt */
   selectedLoras?: Array<{ name: string; weight: number }>;
@@ -192,6 +243,16 @@ export interface SDWebuiConfig {
   // - 'direct'：直接在目标分辨率（1024）下一步 img2img 生成，速度快
   // - 'two-step'：先 768 生成 → 再 1024 低降噪放大修复，细节保留更好，接近 Hires.fix 效果
   img2imgHiresMode: 'direct' | 'two-step';
+
+  // ===== 角色一致性默认值（2026-10-30 新增，Spec: implement-sdxl-character-consistency-pipeline / Task 5）=====
+  // [2026-10-31] `consistencyEnabled` 已移除：实测开启后画风 / 颜色 / 人物相似度反而下降，
+  // 一致性改为「默认关闭、生成弹窗内手动开启」（AssetGenerateModal 内部状态，不持久化）。
+  /** [2026-10-30] IP-Adapter 权重默认值（0.3-1.0），仅在弹窗内手动开启一致性时生效 */
+  consistencyWeight?: number;
+  // [2026-10-31] 原 consistencyPreset（默认场景预设）已移除：
+  // 场景预设与具体生成功能强绑定，由 AssetGenerateModal 按 mode 内置
+  // （getConsistencyPresetDefaultForMode），不再属于全局设置。
+  // 磁盘上的旧键会被忽略（无消费方），无需迁移。
 }
 
 /**
@@ -284,6 +345,13 @@ export interface AIEngineSetting {
   agentModeOverride?: 'auto' | 'force-on' | 'force-off';
 
   // 请求超时设置（毫秒）
+  /**
+   * [2026-11-10] 模型真实上下文窗口（token）。`0` / 缺省 = 未知。
+   *
+   * 跑团上下文预算 = `context_window − max_tokens`（输出预留）；未知时**不裁剪**。
+   * 必须与本地 / 云端模型的实际窗口一致：填小了会白白触发裁剪，填大了会被服务端截断。
+   */
+  context_window?: number;
   /**
    * 连接超时：等待响应头到达的最大时间（TTFB）。
    * 流式请求在响应头到达后立即清除；非流式请求在响应头到达后清除。
@@ -471,6 +539,16 @@ export interface AppSetting {
    * 可选字段：缺失时 deAiEnabled=true / samplingPresetEnabled=false。
    */
   dialogueNaturalness?: DialogueNaturalnessConfig;
+
+  /**
+   * 人类表达基线配置（[2026-10-29] Spec: build-human-style-sample-calibration / Task 1）。
+   *
+   * 持久化策略：与 dialogueNaturalness 一致，随整体 setting 持久化到 settings.json，
+   * 不新增独立 store / IPC。
+   * 可选字段：缺失时按 DEFAULT_HUMAN_STYLE_CONFIG（采集开、预算 6000）运行。
+   * 本期语义：只控制「日常采集」与「分析样本预算」；基线不注入对话提示词。
+   */
+  humanStyle?: HumanStyleConfig;
 
   /**
    * 全局状态模板——适用于所有角色卡的共享自定义数值状态（信任度/恐惧度等）。

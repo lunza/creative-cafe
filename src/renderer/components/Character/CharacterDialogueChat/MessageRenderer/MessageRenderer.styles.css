@@ -391,3 +391,27 @@
   font-weight: 450;
   color: var(--chat-reading-action-color, var(--mr-action-color, #6d28d9));
 }
+
+/* =========================================================================
+   [2026-10-25] 用户气泡内的对白/动作高亮改为气泡前景色派生
+   -------------------------------------------------------------------------
+   问题：`--chat-reading-dialogue-color` / `--chat-reading-action-color` 是针对
+   助手气泡底色（--pal-surface）设计的语义色。暗色主题下它们是浅橙/浅紫/浅蓝，
+   落在用户气泡的实心主题色上只有 1.7-2.2:1，台词与动作几乎看不见（实测截图）。
+   方案：在用户气泡内改用白色系（--chat-bubble-user-color = #fff 已校准 ≥4.5:1），
+   高亮不靠色相区分，改靠底色、左侧色条与字重区分，保证任何配色下都可读。
+   ========================================================================= */
+.chat-msg-bubble.is-user .message-renderer-quote-highlight {
+  color: var(--chat-bubble-user-color, #ffffff);
+  background: color-mix(in srgb, var(--chat-bubble-user-color, #ffffff) 20%, transparent);
+  box-shadow: inset 3px 0 0 0 color-mix(in srgb, var(--chat-bubble-user-color, #ffffff) 85%, transparent);
+}
+
+.chat-msg-bubble.is-user .message-renderer-quote-highlight mark {
+  color: inherit;
+}
+
+.chat-msg-bubble.is-user .message-renderer-action {
+  color: color-mix(in srgb, var(--chat-bubble-user-color, #ffffff) 88%, transparent);
+  background: color-mix(in srgb, var(--chat-bubble-user-color, #ffffff) 14%, transparent);
+}

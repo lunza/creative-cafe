@@ -5,27 +5,10 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { LRUCache } from 'lru-cache';
-import { useSettingStore } from '../../stores/settingStore';
 import { useAiConfig } from '../../hooks/useAiConfig';
-import {
-  Button,
-  Input,
-  Space,
-  message,
-  Select,
-  Modal,
-  List,
-  Tag,
-  Typography,
-  Divider,
-  Spin,
-  Empty,
-  Form,
-  Popconfirm,
-  Table,
-  Dropdown,
-  Menu
-} from 'antd';
+import { Button, Input, Space, message, Select, List, Tag, Typography, Divider, Spin, Empty, Form, Popconfirm, Table, Dropdown, Menu } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   ThunderboltOutlined,
   EyeOutlined,
@@ -248,14 +231,11 @@ const ChatManager: React.FC = () => {
   const [consistencyChecking, setConsistencyChecking] = useState(false);
 
   const addLog = useLogStore(s => s.addLog);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   // 统一 AI 引擎配置读取（替代原 handleOpenTableOrganize 中的 legacy setting?.api_*
   // 与 startProgressiveProcessing 中的手动 aiEngines 查找）
   const { activeEngine, getAiConfig } = useAiConfig();
 
-  useEffect(() => {
-    fetchSetting();
-  }, [fetchSetting]);
+  // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
 
   /**
    * 向 processingDetails 追加一条日志，并限制总条数 ≤ 100。

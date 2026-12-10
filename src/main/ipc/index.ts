@@ -11,18 +11,33 @@ import { updateHandlers } from './handlers/updateHandlers';
 import { registerMemoryHandlers } from './handlers/memoryHandlers';
 import { registerCreativeHandlers } from './handlers/creativeHandlers';
 import { registerCharacterChatHandlers } from './handlers/characterChatHandlers';
+// 随机点数鉴定 IPC（Spec: implement-random-check-system / Task 2）
+// 暴露 check:roll 通道，主进程使用 crypto.randomInt(1, 101) 产生公平 1-100 点数
+import { registerCheckHandlers } from './handlers/checkHandlers';
+// 人类表达基线 IPC（Spec: build-human-style-sample-calibration / Task 6）
+// 暴露 humanStyle:getStatus / listSamples / buildPrompt / analyze / approve / reject / clear
+import { registerHumanStyleHandlers } from './handlers/humanStyleHandlers';
 import { registerCharacterQualityCheckHandlers } from './handlers/characterQualityCheckHandlers';
 import { registerCharacterStyleHandlers } from './handlers/characterStyleHandlers';
 import { registerWritingHandlers } from './handlers/writingHandlers';
 import { registerWritingV2Handlers } from './handlers/writingV2Handlers';
 import { registerWritingPipelineHandlers } from './handlers/writingPipelineHandlers';
 import { registerMangaHandlers } from './handlers/mangaHandlers';
+// 群聊模式 IPC（Spec: add-group-chat-mode / Task 1.3）
+// 暴露 groupChat:listSessions / loadSession / saveSession / deleteSession
+import { registerGroupChatHandlers } from './handlers/groupChatHandlers';
 
 import { registerPromptHandlers } from './handlers/promptHandlers';
 import { registerTokenHandlers } from './handlers/tokenHandlers';
 import { registerExpressionHandlers } from './handlers/expressionHandlers';
 import { registerCharacterTraitHandlers } from './handlers/characterTraitHandlers';
 import { registerAssetHandlers } from './handlers/assetHandlers';
+// 角色信息审计 IPC（Spec: audit-character-info-from-images / Task 3）
+// 暴露 character-info-audit:run / :cancel / :logApply，进度事件 character-info-audit:progress
+import { registerCharacterInfoAuditHandlers } from './handlers/characterInfoAuditHandlers';
+// 角色形态锚点 IPC（[2026-10-24] 修复「非人类角色生成出人类面孔」）
+// 暴露 character-form:analyze，运行时动态分析角色物种 / 结构，供 Qwen 提示词注入
+import { registerCharacterFormHandlers } from './handlers/characterFormHandlers';
 import { registerSdGenerationHandlers } from './handlers/sdGenerationHandlers';
 import { registerCharacterTraitAIHandlers } from './handlers/characterTraitAIHandlers';
 import { registerCategoryDictionaryHandlers } from './handlers/categoryDictionaryHandlers';
@@ -73,6 +88,11 @@ export function setupIpcHandlers() {
   registerMemoryHandlers();
   registerCreativeHandlers();
   registerCharacterChatHandlers();
+  // 随机点数鉴定 IPC（Spec: implement-random-check-system / Task 2）
+  // 无状态投掷：规则与修正随入参传入，主进程只返回随机数与命中结果
+  registerCheckHandlers();
+  // 人类表达基线 IPC（Spec: build-human-style-sample-calibration / Task 6）
+  registerHumanStyleHandlers();
   // 【Phase 4 / L4】对话质量检查与人设一致性检查（N2：参考 V2PlotCheckPanel）
   // 暴露 characterQuality:check / fixIssue / getHistory / clearHistory 四个通道
   registerCharacterQualityCheckHandlers();
@@ -86,6 +106,8 @@ export function setupIpcHandlers() {
   // 漫画解析 IPC（Spec: integrate-comic-parsing-mode）
   // 暴露 manga:scanFolder / analyzePage / buildContextTable / generateOutline / exportAnalysis 共 5 个通道
   registerMangaHandlers();
+  // 群聊模式会话 CRUD（独立目录 data/groupChats，不影响既有 chats）
+  registerGroupChatHandlers();
 
   registerPromptHandlers();
   registerTokenHandlers();
@@ -98,6 +120,12 @@ export function setupIpcHandlers() {
   // 暴露 asset:list / save / delete / getImagePath 四个通道，参数含 assetType
   // 表情类型继续由 expressionHandlers 管理，不纳入本服务
   registerAssetHandlers();
+  // 角色信息审计 IPC（Spec: audit-character-info-from-images / Task 3）
+  // 收集角色卡关联全部图片 → 逐图多模态特征提取 → 聚合共性 → 生成字段修正建议
+  registerCharacterInfoAuditHandlers();
+  // [2026-10-24] 角色形态锚点：动态分析角色卡内容（视觉可用时含角色卡图），
+  // 输出「非人类形态 + 结构锚点」，供 Qwen 出图前注入提示词
+  registerCharacterFormHandlers();
   // SD 表情生成 IPC（Spec: add-ai-expression-generation / Task 2）
   // 统一注册全部 5 个通道（checkStatus / getModels / generateExpression /
   // generateAllExpressions / cancelGeneration），取代 Task 6 的 sdHandlers.ts

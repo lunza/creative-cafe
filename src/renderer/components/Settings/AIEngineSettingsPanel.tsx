@@ -1,5 +1,7 @@
 import React from 'react';
-import { Card, Form, Input, Select, Button, Space, Alert, AutoComplete, Modal, Table, Tag, Tooltip, Segmented, message } from 'antd';
+import { Card, Form, Input, Select, Button, Space, Alert, AutoComplete, Table, Tag, Tooltip, Segmented, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { SettingOutlined, SaveOutlined, PlusOutlined, EditOutlined, CopyOutlined, SearchOutlined, SyncOutlined, EyeOutlined, BulbOutlined, ToolOutlined } from '@ant-design/icons';
 import { useSettingStore } from '../../stores/settingStore';
 import { useAIEngineSettings } from './hooks/useAIEngineSettings';
@@ -10,6 +12,8 @@ import EngineSamplingSection from './EngineSamplingSection';
 import { MODEL_SERIES_PRESETS, getModelSeriesPreset } from '../../../shared/modelParameterPresets';
 // Spec: settings-feature-optimization-report / H-5（placeholder 引用默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
+// [2026-11-30] 测试连通性探测到的模型元数据（上下文窗口 / 最大输出 token）展示
+import type { AIModelMetadata } from '../../../shared/types/aiModelMetadata';
 
 /** 模型系列下拉选项（tooltip 承载官方来源说明） */
 const MODEL_SERIES_SELECT_OPTIONS = MODEL_SERIES_PRESETS.map(p => ({
@@ -47,6 +51,10 @@ const applySeriesPreset = (
     dry_base: preset.params.dry_base,
     dry_allowed_length: preset.params.dry_allowed_length,
     no_repeat_ngram_size: preset.params.no_repeat_ngram_size,
+    // 预设声明了思考联动时，把「思考模式」复位为「跟随系列」，
+    // 否则引擎既有的显式 on/off 会压过预设推导（如 Hemmingway-1 需要关闭思考）。
+    // 未声明 thinking 的预设不动用户选择。
+    ...(preset.thinking ? { thinking_mode: 'auto' } : {}),
   });
   message.success(`已应用「${preset.label}」官方推荐参数`);
 };
@@ -84,6 +92,39 @@ const renderCapabilityBadges = (capabilities?: AIEngineCapabilities) => {
 interface AIEngineSettingsPanelProps {
   form: ReturnType<typeof Form.useForm>[0];
 }
+
+/**
+ * [2026-11-30] 渲染测试连通性探测到的模型元数据。
+ * 只展示接口真实返回的值并标注来源；都没探测到时明确提示「未回填」，避免用户以为已生效。
+ */
+const renderModelMetadata = (metadata?: AIModelMetadata) => {
+  if (!metadata) return null;
+  const rows: React.ReactNode[] = [];
+  if (metadata.contextWindow) {
+    rows.push(
+      <p key="context-window">
+        <strong>上下文窗口:</strong> {metadata.contextWindow}
+        {metadata.contextWindowSource ? `（来源: ${metadata.contextWindowSource}）` : ''}
+      </p>
+    );
+  }
+  if (metadata.maxOutputTokens) {
+    rows.push(
+      <p key="max-output">
+        <strong>最大输出 Token:</strong> {metadata.maxOutputTokens}
+        {metadata.maxOutputTokensSource ? `（来源: ${metadata.maxOutputTokensSource}）` : ''}
+      </p>
+    );
+  }
+  if (rows.length === 0) {
+    rows.push(
+      <p key="none" style={{ color: '#999' }}>
+        <strong>模型元数据:</strong> 该接口未暴露上下文窗口/输出上限，未回填（保留原值）
+      </p>
+    );
+  }
+  return <>{rows}</>;
+};
 
 /**
  * AI 引擎设置面板
@@ -255,6 +296,16 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
             <Input type="number" min={1} max={1000000} placeholder={`范围: 1-1000000，例如: ${DEFAULT_ENGINE_PARAMS.maxTokens}`} />
           </Form.Item>
 
+          {/* [2026-11-30] 上下文窗口：类型早已存在（跑团上下文预算消费），本次补 UI 入口；
+              「测试连通性」探测到真实值会自动覆盖回填，接口未暴露时留空不猜 */}
+          <Form.Item
+            label="上下文窗口 (context_window)"
+            name="context_window"
+            tooltip="模型实际上下文窗口（token）。0 或留空 = 未知（跑团上下文预算不裁剪）。点「测试连通性」会自动探测并回填；接口未暴露时不会猜值。"
+          >
+            <Input type="number" min={0} max={10000000} step={1024} placeholder="未知；例如: 32768" />
+          </Form.Item>
+
           {/* Spec: N8/L-5 — 采样参数交互区（滑块 + 防重复三档预设 + DRY 能力门控），
               替换原 6 个纯数字输入框；字段名与保存链路一致 */}
           <EngineSamplingSection form={form} capabilities={activeEngine?.capabilities} />
@@ -282,7 +333,8 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
                 onClick={async () => {
                   try {
                     const values = await form.validateFields();
-                    handleTestConnection(values);
+                    // [2026-11-30] 传入主表单实例：测试成功后把探测到的模型元数据强制覆盖回填
+                    handleTestConnection(values, form);
                   } catch {
                     // 表单校验失败，忽略
                   }
@@ -311,6 +363,7 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
                     {testResult.capabilities && (
                       <p><strong>模型能力:</strong> {renderCapabilityBadges(testResult.capabilities)}</p>
                     )}
+                    {renderModelMetadata(testResult.metadata)}
                     {testResult.error && <p style={{ color: 'red', marginTop: 8 }}><strong>错误:</strong> {testResult.error}</p>}
                   </div>
                 }
@@ -525,6 +578,14 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
             <Form.Item label="最大令牌数 (max_tokens)" name="max_tokens">
               <Input type="number" min={1} max={1000000} placeholder={`范围: 1-1000000，例如: ${DEFAULT_ENGINE_PARAMS.maxTokens}`} />
             </Form.Item>
+            {/* [2026-11-30] 上下文窗口（弹窗内同样可编辑）；测试连通性探测到真实值自动覆盖回填 */}
+            <Form.Item
+              label="上下文窗口 (context_window)"
+              name="context_window"
+              tooltip="模型实际上下文窗口（token）。0 或留空 = 未知（跑团上下文预算不裁剪）。点「测试连通性」会自动探测并回填；接口未暴露时不会猜值。"
+            >
+              <Input type="number" min={0} max={10000000} step={1024} placeholder="未知；例如: 32768" />
+            </Form.Item>
             {/* Spec: N8/L-5 — 与主表单同一采样参数交互区；能力取「引擎既有能力
                 ∪ Modal 内测试连通性探测到的能力」，测试后 DRY/重复惩罚滑块即时显现 */}
             <EngineSamplingSection
@@ -549,7 +610,7 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
 
             <Form.Item>
               <Space>
-                <Button type="primary" onClick={handleTestEngineConnection} icon={<SyncOutlined />}>
+                <Button type="primary" onClick={() => handleTestEngineConnection(engineForm)} icon={<SyncOutlined />}>
                   测试连通性
                 </Button>
                 {engineForm.getFieldValue('api_url') && (
@@ -573,6 +634,7 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
                       {engineTestResult.capabilities && (
                         <p><strong>模型能力:</strong> {renderCapabilityBadges(engineTestResult.capabilities)}</p>
                       )}
+                      {renderModelMetadata(engineTestResult.metadata)}
                       {engineTestResult.error && <p style={{ color: 'red', marginTop: 8 }}><strong>错误:</strong> {engineTestResult.error}</p>}
                     </div>
                   }

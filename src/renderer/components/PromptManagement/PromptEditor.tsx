@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Input, Tag, Tooltip, Typography, Divider, Button, Modal, message, Card, Row, Col, Space, Switch } from 'antd';
+import { Input, Tag, Tooltip, Typography, Divider, Button, message, Card, Row, Col, Space, Switch } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { LockOutlined, EditOutlined, ThunderboltOutlined, PlusOutlined } from '@ant-design/icons';
 import type {
   PromptTemplate,

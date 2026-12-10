@@ -1,8 +1,11 @@
 import { useState, useCallback, useMemo } from 'react';
 import { Form, message } from 'antd';
+import type { FormInstance } from 'antd';
 import { useSettingStore } from '../../../stores/settingStore';
 import { useLogStore } from '../../../stores/logStore';
 import { AIEngineSetting, AIEngineCapabilities } from '../../../types/setting';
+// [2026-11-30] 测试连通性探测到的模型元数据（上下文窗口 / 最大输出 token）
+import type { AIModelMetadata } from '../../../../shared/types/aiModelMetadata';
 import { AppSetting } from '../../../settings';
 // Spec: settings-feature-optimization-report / H-1（日志脱敏：api_key 不落日志）
 import { redactSecrets } from '../../../../shared/utils/redactSecrets';
@@ -24,6 +27,11 @@ export interface TestResult {
    * Task 5.4 在测试结果展示区渲染对应徽章；缺省时不显示。
    */
   capabilities?: AIEngineCapabilities;
+  /**
+   * [2026-11-30] 探测到的模型元数据（上下文窗口 / 最大输出 token）。
+   * 只含接口真实暴露的值；未暴露的字段为 undefined，并带 notes 说明。
+   */
+  metadata?: AIModelMetadata;
 }
 
 export interface UseAIEngineSettingsResult {
@@ -64,8 +72,14 @@ export interface UseAIEngineSettingsResult {
   handleEngineNameChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
 
   // 测试连通性
-  handleTestConnection: (formValues: any) => Promise<void>;
-  handleTestEngineConnection: () => Promise<void>;
+  /**
+   * 主面板「测试连通性」。
+   * [2026-11-30] 新增 targetForm：测试成功后把探测到的模型元数据（强制覆盖）回填到表单，
+   * 并对激活引擎落盘（与既有的 capabilities 自动保存同一路径）。
+   */
+  handleTestConnection: (formValues: any, targetForm?: FormInstance) => Promise<void>;
+  /** 引擎编辑弹窗内的「测试连通性」；测试成功后回填 engineForm（不落盘，由「保存修改」提交） */
+  handleTestEngineConnection: (targetForm?: FormInstance) => Promise<void>;
 
   // 获取模型列表
   handleFetchEngineModels: (formInstance: { getFieldsValue: () => any }) => Promise<void>;
@@ -413,7 +427,52 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
 
   // ========== 测试连通性 ==========
 
-  const handleTestConnection = useCallback(async (formValues: any) => {
+  /**
+   * [2026-11-30] 把探测到的模型元数据**强制覆盖**到表单（用户明确选择「强制覆盖」）。
+   *
+   * 只写接口真实暴露的字段：
+   * - `contextWindow` → `context_window`
+   * - `maxOutputTokens` → `max_tokens`
+   * 未探测到的字段**不写**（用户明确要求「不猜，留空并提示」，禁止用上下文估算输出上限）。
+   */
+  const applyModelMetadata = useCallback((
+    metadata: AIModelMetadata | undefined,
+    targetForm?: FormInstance
+  ): Partial<Pick<AIEngineSetting, 'context_window' | 'max_tokens'>> => {
+    if (!metadata) return {};
+    const patch: Partial<Pick<AIEngineSetting, 'context_window' | 'max_tokens'>> = {};
+    if (typeof metadata.contextWindow === 'number' && metadata.contextWindow > 0) {
+      patch.context_window = metadata.contextWindow;
+    }
+    if (typeof metadata.maxOutputTokens === 'number' && metadata.maxOutputTokens > 0) {
+      patch.max_tokens = metadata.maxOutputTokens;
+    }
+    if (targetForm && Object.keys(patch).length > 0) {
+      targetForm.setFieldsValue(patch);
+    }
+    return patch;
+  }, []);
+
+  /** 回填结果提示文案（成功/未暴露两种口径，避免"静默无反馈"） */
+  const notifyMetadataApplied = useCallback((
+    metadata: AIModelMetadata | undefined,
+    patch: Partial<Pick<AIEngineSetting, 'context_window' | 'max_tokens'>>,
+    saved: boolean
+  ) => {
+    const parts: string[] = [];
+    if (patch.context_window) parts.push(`上下文窗口 ${patch.context_window}`);
+    if (patch.max_tokens) parts.push(`最大输出 token ${patch.max_tokens}`);
+    if (parts.length > 0) {
+      message.success(`已自动${saved ? '回填并保存' : '回填'}：${parts.join('、')}`);
+      return;
+    }
+    const reason = metadata?.notes?.find(n => n.includes('未从该接口探测到上下文窗口'))
+      ?? metadata?.notes?.[0]
+      ?? '该接口未暴露模型元数据';
+    message.info(`未自动回填：${reason}`);
+  }, []);
+
+  const handleTestConnection = useCallback(async (formValues: any, targetForm?: FormInstance) => {
     try {
       setTestResult(null);
       addLog('开始测试 AI 引擎连通性', 'info');
@@ -449,7 +508,9 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
 
       // After text test succeeds, probe capabilities (Spec: Task 4)
       // Capability probing is additive — failure does not affect the overall test result
+      // [2026-11-30] 同一次探测同时返回模型元数据（上下文窗口 / 最大输出 token）
       let capabilities: AIEngineCapabilities | undefined;
+      let metadata: AIModelMetadata | undefined;
       if (result.success) {
         try {
           const probeResult = await window.electronAPI.ai.probeCapabilities({
@@ -458,15 +519,16 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
             apiKeyTransmission: formValues.api_key_transmission,
             modelName: formValues.model_name,
           });
-          if (probeResult?.success && probeResult.capabilities) {
+          if (probeResult?.success) {
             capabilities = probeResult.capabilities;
+            metadata = probeResult.metadata;
           }
         } catch (e) {
           console.warn('[useAIEngineSettings] Capability probing failed:', e);
         }
       }
 
-      setTestResult({ ...result, capabilities });
+      setTestResult({ ...result, capabilities, metadata });
       addLog('testConnection 函数调用完成', 'debug', {
         context: { success: result.success, details: result.details },
       });
@@ -476,22 +538,26 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
         addLog('AI 引擎连通性测试成功', 'info');
         message.success(`连接测试成功：${result.details || '成功'}`);
 
+        // [2026-11-30] 元数据强制覆盖回填（用户选择「强制覆盖」）
+        const metadataPatch = applyModelMetadata(metadata, targetForm);
+
         // 【重点标记 - 模型能力自动持久化】测试连通性并探测到模型能力后，
         // 立即将能力写入当前活跃引擎的配置中并持久化到本地配置文件。
         // 这样用户无需手动保存即可在 Header 等位置看到能力标识更新，
         // 后续如果用户不修改引擎则默认此引擎拥有这些能力。
         // Spec: settings-feature-optimization-report / M-8, IX-4（副作用显式化）：
         // 此前探测成功即静默落盘，用户无感知。现成功/失败均给出明确提示。
-        if (capabilities && setting?.activeEngineId && setting?.aiEngines) {
+        const hasMetadataPatch = Object.keys(metadataPatch).length > 0;
+        if ((capabilities || hasMetadataPatch) && setting?.activeEngineId && setting?.aiEngines) {
           try {
             const updatedEngines = setting.aiEngines.map(engine => {
               if (engine.id === setting.activeEngineId) {
                 return {
                   ...engine,
-                  capabilities: {
-                    ...engine.capabilities,
-                    ...capabilities,
-                  },
+                  ...metadataPatch,
+                  ...(capabilities
+                    ? { capabilities: { ...engine.capabilities, ...capabilities } }
+                    : {}),
                 };
               }
               return engine;
@@ -500,15 +566,24 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
               ...setting,
               aiEngines: updatedEngines,
             });
-            addLog('模型能力已自动持久化到引擎配置', 'info', {
-              context: { engineId: setting.activeEngineId, capabilities },
+            addLog('模型能力/元数据已自动持久化到引擎配置', 'info', {
+              context: { engineId: setting.activeEngineId, capabilities, metadataPatch },
             });
-            message.success('模型能力（capabilities）已自动更新并保存');
+            if (metadata) {
+              notifyMetadataApplied(metadata, metadataPatch, true);
+            }
+            if (capabilities) {
+              message.success('模型能力（capabilities）已自动更新并保存');
+            }
           } catch (saveError) {
             // 持久化失败不影响测试结果展示，但明确告知用户能力未落盘
             console.warn('[useAIEngineSettings] 自动持久化模型能力失败:', saveError);
             addLog('模型能力自动持久化失败（不影响测试结果）', 'warn');
-            message.warning('已探测到模型能力，但自动保存失败，请手动保存设置');
+            message.warning('已探测到模型能力/元数据，但自动保存失败，请手动保存设置');
+          }
+        } else {
+          if (metadata) {
+            notifyMetadataApplied(metadata, metadataPatch, false);
           }
         }
       } else {
@@ -530,9 +605,9 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
       });
       message.error('测试连通性失败');
     }
-  }, [setting, testConnection, addLog]);
+  }, [setting, testConnection, addLog, applyModelMetadata, notifyMetadataApplied]);
 
-  const handleTestEngineConnection = useCallback(async () => {
+  const handleTestEngineConnection = useCallback(async (targetForm?: FormInstance) => {
     try {
       const values = await engineForm.validateFields();
       setEngineTestResult(null);
@@ -558,7 +633,9 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
 
       // After text test succeeds, probe capabilities (Spec: Task 4)
       // Capability probing is additive — failure does not affect the overall test result
+      // [2026-11-30] 同一次探测同时返回模型元数据（上下文窗口 / 最大输出 token）
       let capabilities: AIEngineCapabilities | undefined;
+      let metadata: AIModelMetadata | undefined;
       if (result.success) {
         try {
           const probeResult = await window.electronAPI.ai.probeCapabilities({
@@ -567,20 +644,26 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
             apiKeyTransmission: values.api_key_transmission,
             modelName: values.model_name,
           });
-          if (probeResult?.success && probeResult.capabilities) {
+          if (probeResult?.success) {
             capabilities = probeResult.capabilities;
+            metadata = probeResult.metadata;
           }
         } catch (e) {
           console.warn('[useAIEngineSettings] Capability probing failed:', e);
         }
       }
 
-      setEngineTestResult({ ...result, capabilities });
+      setEngineTestResult({ ...result, capabilities, metadata });
       loadingMessage();
 
       if (result.success) {
         addLog('引擎连通性测试成功', 'info');
         message.success(`连接测试成功：${result.details || '成功'}`);
+        // [2026-11-30] 元数据强制覆盖回填到编辑表单（不落盘，由「保存修改」提交）
+        const metadataPatch = applyModelMetadata(metadata, targetForm ?? engineForm);
+        if (metadata) {
+          notifyMetadataApplied(metadata, metadataPatch, false);
+        }
         // 注意：测试连通性仅用于验证配置是否可用，不应修改已存储的引擎列表。
         // 用户可通过"保存修改"按钮将编辑中的引擎配置持久化。
       } else {
@@ -602,7 +685,7 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
       });
       message.error('测试连通性失败');
     }
-  }, [engineForm, setting, testConnection, addLog]);
+  }, [engineForm, setting, testConnection, addLog, applyModelMetadata, notifyMetadataApplied]);
 
   // ========== 获取模型列表 ==========
 

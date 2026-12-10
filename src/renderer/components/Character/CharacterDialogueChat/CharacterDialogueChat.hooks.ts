@@ -1,6 +1,6 @@
 // 角色对话业务逻辑Hooks
 
-import { useCallback, useRef, useEffect, useMemo } from 'react';
+import { useCallback, useRef, useEffect, useMemo, useState } from 'react';
 import { message } from 'antd';
 import { useSettingStore } from '../../../stores/settingStore';
 import { useCharacterChatStore } from '../../../stores/characterChatStore';
@@ -12,7 +12,7 @@ import { useChatGenerationStore } from './stores/useChatGenerationStore';
 import { useChatUIStore } from './stores/useChatUIStore';
 import { useChatSessionStore } from './stores/useChatSessionStore';
 // 【Phase 1 / H1】IPC 统一服务封装，组件/hook 禁止直接裸调 window.electronAPI
-import { avatar as avatarService, characterConfig as characterConfigService, characterChat as characterChatService, ai as aiService, character as characterService, context as contextService, chatHistory as chatHistoryService, memory as memoryService, chatVersion as chatVersionService, asset as assetService, characterState as characterStateService, worldBook as worldBookService } from '../../../services/characterChatService';
+import { avatar as avatarService, characterConfig as characterConfigService, characterChat as characterChatService, ai as aiService, character as characterService, context as contextService, chatHistory as chatHistoryService, memory as memoryService, chatVersion as chatVersionService, asset as assetService, characterState as characterStateService, worldBook as worldBookService, check as checkService } from '../../../services/characterChatService';
 // 表情显示系统状态（Spec: add-character-expression-system / Task 9）
 // 使用 useExpressionStore.getState() 在非 React 上下文（requestAIResponse 回调内）命令式读取可用情绪键
 import { useExpressionStore } from '../../../stores/expressionStore';
@@ -23,13 +23,28 @@ import { ChatEngineFactory } from '../../Common/ChatEngine/ChatEngine.factory';
 import { ChatEngine } from '../../Common/ChatEngine/ChatEngine';
 import { AIEngineConfig, AIResponse, getDefaultEngineCapabilities } from '../../Common/ChatEngine/ChatEngine.types';
 import { usePromptBuilder } from './usePromptBuilder';
-import { buildAssistModePrompt, buildAsyncTableOrganizeInstructions, buildStopSequences, buildRoleAnchorMessage, buildContinueNudgePrompt, buildLengthGuidancePrompt, buildLanguagePrompt, buildUserReplySystemPrompt, buildStopSequencesForUserReply, buildPolishInputSystemPrompt, buildExpressionPrompt, buildNarrativeAgencyPrompt, buildStateBehaviorPrompt, buildStateUpdateInstruction } from './PromptBuilder';
+import { buildAssistModePrompt, buildStopSequences, buildRoleAnchorMessage, buildContinueNudgePrompt, buildLengthGuidancePrompt, buildLanguagePrompt, buildUserReplySystemPrompt, buildStopSequencesForUserReply, buildPolishInputSystemPrompt, buildExpressionPrompt, buildNarrativeAgencyPrompt, buildStateBehaviorPrompt, buildStateUpdateInstruction, DEFAULT_USER_NAME, DIALOGUE_ENDING_GUARD } from './PromptBuilder';
+// [2026-12-08] 角色自驱（时间轴推进）纯函数
+import {
+  buildSelfDrivePrompt,
+  normalizeSelfDriveHours,
+  normalizeSegmentCount,
+  splitSegments,
+} from './selfDrivePrompts';
+// Spec: refactor-memory-table-to-narrative-timeline / Task 4 —— 叙事记忆写入协议（与主进程解析器共用同一份文案）
+import { buildMemoryWriteInstruction } from '../../../../shared/utils/narrativeMemoryProtocol';
 // Spec: optimize-dialogue-state-system-and-coordination / Task 9（数值状态系统注入层）
 // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 6（标签效果统一抽象：选项/表情/状态收敛为 TagEffect + runTagEffects）
 import { runTagEffects, optionsEffect, expressionEffect, stateEffect, TagEffect } from './tagEffects';
 import { AFFINITY_STATE_DEF } from '../../../../shared/characterState/presets';
 import { isFirstRound, validateMatchedInitialValues, defaultValuesFrom, buildPersonaMatchPrompt, parsePersonaMatchResult } from '../../../../shared/characterState/initialValueMatcher';
 import type { PersonaMatchKind } from '../../../../shared/characterState/initialValueMatcher';
+// [2026-10-24] 首轮前若角色卡初始值仍为出厂默认 → 先执行一次「AI 定义角色初始值」（与状态配置面板同一实现）
+import { hasUnsetInitialValues } from '../../../../shared/characterState/aiInitialValues';
+import { aiDefineInitialValues } from '../characterInitialValuesAI';
+// [2026-10-25] 角色卡初始消息为空时，依据「角色卡 + 所选人设」自动生成开场白
+import { aiGenerateFirstMessage } from '../characterFirstMessageAI';
+import { shouldGenerateFirstMessage } from './firstMessagePrompts';
 import type { CharacterStateDef, RuntimeState } from '../../../../shared/characterState/types';
 // Spec: optimize-dialogue-state-system-and-coordination / Task 12（跨阶段世界书触发 + 可选衰减）
 import { triggeredWorldBookPaths, buildTriggeredWorldBookPrompt } from '../../../../shared/characterState/stateTrigger';
@@ -41,6 +56,8 @@ import { GENERIC_MODEL_PARAMS, getModelSeriesPreset } from '../../../../shared/m
 import { withHumanizerDialogueRules } from '../../../../shared/prompts/humanizerPolish';
 // Spec: enforce-forbidden-words-and-dialogue-naturalness（禁词线上接线 + 输出合规硬执行）
 import { buildForbiddenWordsPrompt } from './forbiddenWordsPrompt';
+// 随机点数鉴定提示词（主进程产出 1-100 点数，注入系统提示供 AI 判定概率事件）
+import { buildRandomCheckPrompt } from './checkPrompts';
 import {
   checkCompliance,
   replaceForbiddenWords,
@@ -83,6 +100,14 @@ import {
 } from './utils/styleFingerprint';
 // Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 1（多样性诊断指标）
 import { computeDiversityReport, formatDiversityReport } from './utils/diversityMetrics';
+// [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 2.4 + Task 3.3
+// 示例对话画像：请求级一次解析 → 历史后语音提醒（最后一条 user 消息副本）+ 生成后一致性校验。
+import {
+  buildExampleVoiceProfile,
+  renderVoiceAnchorCompact,
+  appendVoiceAnchorToLastUserMessage,
+} from './utils/exampleDialogueProfile';
+import { checkVoiceConsistency, buildVoiceFeedback } from './utils/voiceConsistency';
 // 【重点标记 - FL-3 死代码修复】Agent 模式状态（H-7）
 import { useAgentMode } from '../../../hooks/useAgentMode';
 
@@ -110,6 +135,11 @@ import { useAgentMode } from '../../../hooks/useAgentMode';
  *   （"上一条回复包含禁词 X，请重写并避开"——不能用 system 消息，
  *   ChatEngine.sanitizeChatHistory 会剔除 system 角色）
  * - complianceRetryCount：合规重试已进行次数（与去重重试计数独立）
+ *
+ * [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 3.2
+ * - voiceFeedback：角色一致性重试时拼到最后一条 user 消息末尾的纠正反馈
+ *   （与 complianceFeedback 同款载体，二者可叠加，语音反馈在后）
+ * - voiceRetryCount：角色一致性重试已进行次数（上限 1，独立于去重/合规计数）
  */
 interface DedupConfig {
   previousResponse?: string;
@@ -118,6 +148,8 @@ interface DedupConfig {
   injectContinueNudge?: boolean;
   complianceFeedback?: string;
   complianceRetryCount?: number;
+  voiceFeedback?: string;
+  voiceRetryCount?: number;
 }
 
 /**
@@ -127,6 +159,12 @@ interface DedupConfig {
  * "自动重新生成（最多 2 次）" → 总生成次数上限 = 1（首次）+ 2（重试）= 3 次。
  */
 const DEFAULT_MAX_DEDUP_RETRIES = 2;
+
+/**
+ * [2026-10-25] 角色一致性纠正重试上限（Spec: optimize-example-dialogue-character-consistency / Task 3.3）。
+ * 只允许 1 次：重写是"重新生成"成本，且与禁词合规 / 去重重试各自独立计数，避免重试风暴。
+ */
+const VOICE_MAX_RETRIES = 1;
 
 // ==================== 对话采样预设（Spec: enforce-forbidden-words-and-dialogue-naturalness / Task 6） ====================
 
@@ -153,6 +191,8 @@ function applySamplingPreset(
     else if (name.includes('gemma')) seriesId = 'gemma';
     else if (name.includes('glm')) seriesId = 'glm';
     else if (name.includes('muse') || name.includes('glimmer')) seriesId = 'muse-glimmer';
+    // Hemmingway-1（Qwen3.8-27B 写作微调）名字不含 qwen，须单独匹配
+    else if (name.includes('hemmingway')) seriesId = 'hemmingway';
   }
   const preset = getModelSeriesPreset(seriesId);
   if (!preset) return { applied: false };
@@ -484,16 +524,24 @@ export function useCharacterConfig(characterCardId: string) {
 
 // ==================== 人设加载 Hook ====================
 
-export function usePersonas() {
+export function usePersonas(sessionKey?: string) {
   // 【Phase 1 / H2】人设列表迁入 useChatSessionStore（会话级单一真相源）
   const personas = useChatSessionStore(s => s.personas);
   const loading = useChatSessionStore(s => s.personasLoading);
 
+  // [2026-10-27 修复] 首轮人设弹窗只剩「通用人设」的根因：
+  // 下方 `[characterCardId]` 重置 effect 的 cleanup 会执行 endSession()，
+  // 把 personas 清成 [] 且 personasLoading 置 true；而本 effect 原来依赖 []，
+  // 仅在组件挂载时加载一次 → 会话卡 ID 变化（同窗口切换角色卡 / 卡信息分阶段到达）
+  // 后人设列表永久为空，而弹窗的「通用人设」是硬编码项、用户人设依赖本列表渲染，
+  // 表现为「只有通用 user 可选」。现改为随 sessionKey 重新加载。
   useEffect(() => {
     let mounted = true;
     const setPersonas = (list: UserPersona[]) => useChatSessionStore.getState().setPersonas(list);
     const setLoading = (value: boolean) => useChatSessionStore.getState().setPersonasLoading(value);
     const loadPersonas = async () => {
+      // 重新加载期间先回到 loading 态，弹窗据此展示占位而不是「只有通用人设」
+      setLoading(true);
       try {
         console.log('[CharacterDialogueChat] Loading personas from file system...');
         const avatarList = await avatarService.list();
@@ -538,7 +586,7 @@ export function usePersonas() {
     };
     loadPersonas();
     return () => { mounted = false; };
-  }, []);
+  }, [sessionKey]);
 
   return { personas, loading };
 }
@@ -573,6 +621,14 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  // 【2026-11-02 修复 - 对话模式假「响应超时」】
+  // requestEpochRef：每次 requestAIResponse 调用自增，用于识别「过期定时器/过期回调」。
+  // streamTimeoutHandleRef：跨函数共享的超时句柄，使 cancelRequest/clearChat/rollback 等
+  // 非完成路径也能清理定时器（此前超时只在 onComplete/onError 清理，取消路径必泄漏，
+  // 泄漏的定时器 300 秒后还会调用 engine.cancelRequest() 误杀新请求 → 反复假超时）。
+  const requestEpochRef = useRef(0);
+  const streamTimeoutHandleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // 【Phase 1 / H2+H3】对话框打开时重置全局 store（store 为全局单例，须清除上一会话残留）。
   // 声明在 loadChatHistory effect 之前，确保先 reset 再加载历史消息。
   useEffect(() => {
@@ -585,7 +641,9 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   }, [characterInfo.characterCardId]);
 
   const { config: characterConfig, updateConfig, resetParameters, getEffectiveParams } = useCharacterConfig(characterInfo.characterCardId);
-  const { personas, loading: personasLoading } = usePersonas();
+  // [2026-10-27 修复] 传入角色卡 ID 作为重载键：会话卡切换后重新拉取人设，
+  // 避免 endSession() 清空 personas 后无人回填（首轮人设弹窗只剩通用人设）。
+  const { personas, loading: personasLoading } = usePersonas(characterInfo.characterCardId);
   // 【重点标记 - FL-3 死代码修复（H-7）】此前全仓无代码向 ChatEngine config 注入 agentModeActive，
   // 导致 ChatEngine.ts:86-100 的 AgentCore 智能体路径（需 agentModeActive===true）永远走不到，
   // 角色对话的智能体模式实际未接通。现由 useAgentMode().isActive（agentModeService 综合
@@ -609,6 +667,10 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   const memoryTableEnabledRef = useRef(false);
   const memoryTableAutoOrganizeRef = useRef(false);
   const memoryTableOrganizeModeRef = useRef<'sync' | 'async'>('sync');
+  // Spec: refactor-memory-table-to-narrative-timeline —— 记忆模式与写入档位
+  const memoryModeRef = useRef<'narrative' | 'table' | 'off'>('off');
+  const memoryWriteLevelRef = useRef<'lite' | 'structured'>('lite');
+  const memoryCompactEveryTurnsRef = useRef<number>(10);
   const memoryTableDataRef = useRef<string>('');
   const isOrganizingRef = useRef(false);
   // 【Phase 1 / H2】UI 瞬态迁入 useChatUIStore（对齐 V2 useV2UIStore 范式），
@@ -638,6 +700,9 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   const polishedAccumulatedRef = useRef<string>('');
   const isPolishingInputRef = useRef<boolean>(false);
   const isPolishingInputAbortRef = useRef<boolean>(false);
+
+  // [2026-12-08] 当前剧情时间（叙事记忆注入时回填）：供「角色自驱」弹层展示与提示词使用
+  const [currentStoryTime, setCurrentStoryTime] = useState<string | undefined>(undefined);
   const versionListRef = useRef<Array<{ fileName: string; filePath: string; sequenceNumber: number; timestamp: number; messageCount: number; versionLinkId?: string }>>([]);
   const versionIndexRef = useRef<any>(null);
   // 回复长度诊断与强化约束（Spec: fix-ai-response-length-degradation / Task 1 & 4）
@@ -645,6 +710,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   // responseLengthHistoryRef：维护最近 20 轮回复字符数，供 shouldStrengthenLength 检测连续短回复
   const requestStartTimeRef = useRef<number>(0);
   const responseLengthHistoryRef = useRef<number[]>([]);
+  // 手动掷点（/roll 命令）：用户主动掷出的点数暂存于此，在下一条 dialogue 消息注入时优先消费（用后清除）
+  const pendingManualRollRef = useRef<number | null>(null);
 
   const selectedPersonaId = characterConfig?.selectedPersonaId;
   const selectedPersona = useMemo(() => {
@@ -829,7 +896,19 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     memoryTableEnabledRef.current = characterConfig?.memoryTableEnabled ?? false;
     memoryTableAutoOrganizeRef.current = characterConfig?.memoryTableAutoOrganize ?? false;
     memoryTableOrganizeModeRef.current = characterConfig?.memoryTableOrganizeMode ?? 'sync';
-  }, [characterConfig?.memoryTableEnabled, characterConfig?.memoryTableAutoOrganize, characterConfig?.memoryTableOrganizeMode]);
+    // Spec: refactor-memory-table-to-narrative-timeline —— 新模式优先，未设置时按旧开关回落
+    memoryModeRef.current = characterConfig?.memoryMode
+      ?? (characterConfig?.memoryTableEnabled ? 'table' : 'off');
+    memoryWriteLevelRef.current = characterConfig?.memoryWriteLevel ?? 'lite';
+    memoryCompactEveryTurnsRef.current = characterConfig?.memoryCompactEveryTurns ?? 10;
+  }, [
+    characterConfig?.memoryTableEnabled,
+    characterConfig?.memoryTableAutoOrganize,
+    characterConfig?.memoryTableOrganizeMode,
+    characterConfig?.memoryMode,
+    characterConfig?.memoryWriteLevel,
+    characterConfig?.memoryCompactEveryTurns,
+  ]);
 
   const getActiveEngineConfig = useCallback((): AIEngineConfig | null => {
     if (!setting || !setting.aiEngines || setting.aiEngines.length === 0) {
@@ -854,6 +933,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
 
   /**
    * 首轮人设选择完成回调：
+   * 0. [2026-10-24] 若角色卡初始值仍是出厂默认（用户忘记配置）→ 先 AI 定义一次角色初始值
    * 1. 记录所选人设（非通用 → 更新 selectedPersonaId）
    * 2. 通用人设 → neutral（角色卡默认值）；非通用 → AI 判定 conflict/compatible 并输出各键初始值
    * 3. AI 调用失败/输出越界 → 回退角色卡默认值（不阻断对话）
@@ -874,6 +954,41 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         const cardDefs = await characterService.getCharacterState(characterInfo.characterCardId);
         if (Array.isArray(cardDefs) && cardDefs.length > 0) defs = cardDefs;
       } catch { /* 回退内置好感度态 */ }
+
+      // [2026-10-24 新增] 首轮变更数值之前，若角色卡初始值仍是出厂默认（用户忘记配置），
+      // 先执行一次「AI 定义角色初始值」（与角色卡状态配置面板同一方法，仅多一次调用），
+      // 用其结果替换 defs 的 defaultValue 作为本次对话基准，再叠加人设匹配偏移。
+      // 不写回角色卡：结果仅用于本次首轮。
+      if (hasUnsetInitialValues(defs)) {
+        const initEngine = getActiveEngineConfig();
+        if (initEngine) {
+          const cardContext = [
+            characterInfo.characterCardName && `角色名称：${characterInfo.characterCardName}`,
+            characterInfo.characterCardContent && `描述：${characterInfo.characterCardContent}`,
+            characterInfo.personality && `个性：${characterInfo.personality}`,
+            characterInfo.scenario && `场景：${characterInfo.scenario}`,
+            characterInfo.first_mes && `开场白：${characterInfo.first_mes}`,
+            characterInfo.mes_example && `示例对话：${characterInfo.mes_example}`,
+            characterInfo.tags?.length ? `标签：${characterInfo.tags.join('、')}` : '',
+          ].filter(Boolean).join('\n\n');
+          addLog('[CharacterDialogueChat] 角色卡初始值仍为出厂默认 → 首轮前先执行 AI 定义角色初始值', 'info');
+          const aiDefaults = await aiDefineInitialValues({
+            defs,
+            characterCardContext: cardContext,
+            engine: initEngine,
+            addLog,
+            logTag: '[CharacterDialogueChat]',
+          });
+          if (aiDefaults) {
+            defs = defs.map(d => (aiDefaults.values[d.key] !== undefined
+              ? { ...d, defaultValue: aiDefaults.values[d.key], initialValueReason: aiDefaults.reasons[d.key] }
+              : d));
+            addLog(`[CharacterDialogueChat] AI 已定义角色初始值：${JSON.stringify(aiDefaults.values)}`, 'info');
+          } else {
+            message.warning('AI 定义角色初始值失败，本次沿用角色卡默认初始值');
+          }
+        }
+      }
 
       let values = defaultValuesFrom(defs);
       let kind: PersonaMatchKind = 'neutral';
@@ -909,11 +1024,20 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
             } else {
               addLog('[CharacterDialogueChat] AI 人设匹配输出不可解析，回退角色卡默认初始值', 'warn');
               setFirstRoundInitError('AI 人设匹配输出不可解析，已使用角色卡默认初始值');
+              // [2026-10-24 修复] 错误 Alert 渲染在弹窗内部，但 finally 立即关闭弹窗 → 用户看不到，
+              // 表现为「选了人设但数值没变化且无任何提示」，故补一条全局可见的 warning。
+              message.warning('AI 人设匹配输出不可解析，已使用角色卡默认初始值');
             }
           } catch (matchErr) {
             addLog(`[CharacterDialogueChat] AI 人设匹配失败，回退角色卡默认初始值: ${matchErr instanceof Error ? matchErr.message : String(matchErr)}`, 'warn');
             setFirstRoundInitError('AI 人设匹配失败，已使用角色卡默认初始值');
+            message.warning('AI 人设匹配失败（引擎不可用或报错），已使用角色卡默认初始值');
           }
+        } else {
+          // [2026-10-24 修复] 未配置可用引擎时原实现完全静默，用户只会看到「数值没变化」。
+          addLog('[CharacterDialogueChat] 未配置可用 AI 引擎，无法做人设匹配，使用角色卡默认初始值', 'warn');
+          setFirstRoundInitError('未配置可用 AI 引擎，已使用角色卡默认初始值');
+          message.warning('未配置可用 AI 引擎，已使用角色卡默认初始值');
         }
       }
 
@@ -926,11 +1050,46 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       }
 
       // first_mes 延迟到此处加载（状态先于对话就绪）
-      if (characterInfo.first_mes && characterInfo.first_mes.trim()) {
+      // [2026-10-25] 新增：角色卡初始消息为空时，依据「角色卡 + 用户所选人设」自动生成开场白。
+      // 触发时机 = 用户首次进入角色卡并完成人设选择（与 first_mes 加载同一位置，
+      // 保证状态数值先落库、开场白后写入）。清空对话重选人设时同样会重新生成，
+      // 因为清空后的新对话也需要一条开场白，否则聊天区会一直空白。
+      // Spec: refactor-memory-table-to-narrative-timeline —— 开场白写入叙事记忆首条事件
+      // 说明：first_mes 通常由角色卡作者手写、不经过模型生成，因此单独在本地截取一段写为 turn=0 的初始事件，
+      // 保证时间线有起点；不额外发起 AI 请求，且由 dedupe_key 保证重复进入会话不会重复记录。
+      const persistOpeningMemory = async (content: string) => {
+        const mode = characterConfig?.memoryMode ?? (characterConfig?.memoryTableEnabled ? 'table' : 'off');
+        if (mode !== 'narrative' || !characterConfig?.memoryTableAutoOrganize) return;
+        const text = (content || '').replace(/\s+/g, ' ').trim();
+        if (!text) return;
+        const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+        const summary = `开场：${text.slice(0, 120)}`;
+        try {
+          const res = await memoryService.narrative.ingest(
+            chatId,
+            0,
+            JSON.stringify({ events: [{ summary, importance: 1 }] }),
+            'lite',
+            { compactEveryTurns: characterConfig?.memoryCompactEveryTurns ?? 10 }
+          );
+          addLog(
+            `[NarrativeMemory] 开场事件写入: success=${res.success}, inserted=${res.insertedEvents}, skipped=${res.skipped}`,
+            res.success ? 'info' : 'warn'
+          );
+        } catch (error) {
+          addLog(
+            `[NarrativeMemory] 开场事件写入失败: ${error instanceof Error ? error.message : String(error)}`,
+            'warn'
+          );
+        }
+      };
+
+      const firstMes = (characterInfo.first_mes || '').trim();
+      if (!shouldGenerateFirstMessage(firstMes)) {
         const firstMessage: ChatMessage = {
           id: 'first-' + Date.now(),
           role: 'assistant',
-          content: characterInfo.first_mes,
+          content: firstMes,
           timestamp: Date.now(),
           status: 'sent',
           speakerName: characterInfo.characterCardName,
@@ -938,7 +1097,53 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         dispatch({ type: 'UPDATE_MESSAGES', messages: [firstMessage] });
         messagesRef.current = [firstMessage];
         await saveChatToStore([firstMessage]);
-        addLog(`[CharacterDialogueChat] First message loaded from character card (${characterInfo.first_mes.length} chars)`, 'info');
+        await persistOpeningMemory(firstMes);
+        addLog(`[CharacterDialogueChat] First message loaded from character card (${firstMes.length} chars)`, 'info');
+      } else {
+        const engine = getActiveEngineConfig();
+        if (!engine) {
+          addLog('[CharacterDialogueChat] 角色卡初始消息为空，且未配置可用 AI 引擎，跳过自动生成开场白', 'warn');
+          message.warning('角色卡没有初始消息，且未配置可用 AI 引擎，无法自动生成开场白');
+        } else {
+          addLog('[CharacterDialogueChat] 角色卡初始消息为空 → 开始基于角色卡与所选人设自动生成开场白', 'info');
+          const generated = await aiGenerateFirstMessage({
+            character: {
+              name: characterInfo.characterCardName,
+              description: characterInfo.characterCardContent,
+              personality: characterInfo.personality,
+              scenario: characterInfo.scenario,
+              mesExample: characterInfo.mes_example,
+              systemPrompt: characterInfo.system_prompt,
+              creatorNotes: characterInfo.creator_notes,
+              tags: characterInfo.tags,
+            },
+            persona: persona && !persona.isGeneric
+              ? { name: persona.name, description: persona.description }
+              : null,
+            personaMatchKind: kind,
+            engine,
+            addLog,
+            logTag: '[CharacterDialogueChat]',
+          });
+          if (generated) {
+            const firstMessage: ChatMessage = {
+              id: 'first-auto-' + Date.now(),
+              role: 'assistant',
+              content: generated,
+              timestamp: Date.now(),
+              status: 'sent',
+              speakerName: characterInfo.characterCardName,
+            };
+            dispatch({ type: 'UPDATE_MESSAGES', messages: [firstMessage] });
+            messagesRef.current = [firstMessage];
+            await saveChatToStore([firstMessage]);
+            await persistOpeningMemory(generated);
+            addLog(`[CharacterDialogueChat] 自动生成开场白完成（${generated.length} 字）`, 'info');
+          } else {
+            // 失败不阻断对话：用户仍可直接输入消息开始聊天
+            message.warning('开场白自动生成失败，你可以直接开始对话，或清空对话后重试');
+          }
+        }
       }
       addLog(`[CharacterDialogueChat] 首轮初始化完成（匹配类型: ${kind}，初始值: ${JSON.stringify(values)}）`, 'info');
     } finally {
@@ -955,6 +1160,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     initialContent: string = '',
     promptType: 'dialogue' | 'continuation' = 'dialogue',
     dedupConfig?: DedupConfig,
+    /** [2026-12-08] 角色自驱指令（Spec: add-character-self-drive）：追加在 system prompt 最末尾 */
+    selfDriveInstruction?: string,
   ) => {
     console.log('========================================');
     console.log('[DEBUG] requestAIResponse CALLED');
@@ -994,15 +1201,6 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       }
     }
 
-    let streamTimeout: NodeJS.Timeout | null = null;
-
-    const clearStreamTimeout = () => {
-      if (streamTimeout) {
-        clearTimeout(streamTimeout);
-        streamTimeout = null;
-      }
-    };
-
     // 【Phase 2 / M8 - conversation-mode-optimization-report】流式渲染节流（P2）：
     // STREAM_CHUNK 以 50ms 间隔批量 dispatch，避免每次 token 到达都触发 React 重渲染。
     // 流结束路径（onComplete / onError / 超时 / catch）必须调用 flushStreamNow() 立即冲刷，
@@ -1023,18 +1221,46 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       dispatch({ type: 'STREAM_CHUNK', targetMessageId, content: streamContentRef.current });
     };
 
-    const streamTimeoutMs = 300000; // 统一 300 秒超时（AI 生成通常较长）
+    // 【2026-11-02 修复 - 对话模式假「响应超时」】超时语义改为「空闲超时」：
+    // 请求开始时启动，每收到一次流式增量就重置；只有连续 streamTimeoutMs 无任何输出才判超时。
+    // 旧实现为从 requestAIResponse 起跑的总时长（含 RAG 检索/记忆表拉取/提示词拼装等预处理），
+    // 且只在下游 onComplete/onError 清理，取消/中止路径必然残留定时器。
+    const myEpoch = ++requestEpochRef.current;
+    const streamTimeoutMs = 300000;
 
-    streamTimeout = setTimeout(() => {
-      addLog(`[CharacterDialogueChat] Stream timeout reached (${streamTimeoutMs / 1000}s)`, 'warn');
-      engine.cancelRequest();
-      flushStreamNow(); // 【Phase 2 / M8】超时前冲刷未落屏的流式内容
-      const timeoutState = stateRef.current;
-      const timeoutMsg = timeoutState.messages.find(m => m.id === targetMessageId);
-      dispatch({ type: 'STREAM_ERROR', targetMessageId, content: timeoutMsg?.content || '响应超时，请重试', error: '响应超时' });
-      message.error('响应超时，请重试');
-      initialContentRef.current = '';
-    }, streamTimeoutMs);
+    const clearStreamTimeout = () => {
+      if (streamTimeoutHandleRef.current) {
+        clearTimeout(streamTimeoutHandleRef.current);
+        streamTimeoutHandleRef.current = null;
+      }
+    };
+
+    const armStreamTimeout = () => {
+      clearStreamTimeout();
+      streamTimeoutHandleRef.current = setTimeout(() => {
+        streamTimeoutHandleRef.current = null;
+        // 过期请求的定时器不得影响当前请求：否则会 cancel 掉正在生成的新请求，
+        // 造成「正常回复被掐断 → 空气泡 → 又报响应超时」的自我维持循环。
+        if (myEpoch !== requestEpochRef.current) {
+          addLog(`[CharacterDialogueChat] Ignored stale stream timeout (epoch ${myEpoch})`, 'info');
+          return;
+        }
+        addLog(`[CharacterDialogueChat] Stream idle timeout reached (${streamTimeoutMs / 1000}s)`, 'warn');
+        const timeoutState = stateRef.current;
+        const timeoutMsg = timeoutState.messages.find(m => m.id === targetMessageId);
+        // 目标消息已完成/已失败时，定时器只能清理自身，不得再判超时或取消当前请求
+        if (!timeoutMsg || timeoutMsg.status !== 'sending') {
+          return;
+        }
+        engine.cancelRequest();
+        flushStreamNow(); // 【Phase 2 / M8】超时前冲刷未落屏的流式内容
+        dispatch({ type: 'STREAM_ERROR', targetMessageId, content: timeoutMsg.content || '响应超时，请重试', error: '响应超时' });
+        message.error('响应超时，请重试');
+        initialContentRef.current = '';
+      }, streamTimeoutMs);
+    };
+
+    armStreamTimeout();
     
     console.log(`[CharacterDialogueChat] === Request Assembly ===`);
     console.log(`[CharacterDialogueChat] activeEngine.max_tokens:`, activeEngine.max_tokens);
@@ -1128,6 +1354,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     // 重置思考累积缓冲（Spec: reasoning-content-display-for-llamacpp / Task 2）
     streamReasoningRef.current = '';
     targetMessageIdRef.current = targetMessageId;
+    // [2026-12-07] 新一轮生成先清空上一轮的知识库命中提示（重试会复用同一条消息）
+    dispatch({ type: 'SET_KNOWLEDGE_HITS', targetMessageId, count: null });
 
     // 步骤A：向量知识库检索 + 关键词匹配（限定在已绑定的知识库范围内）
     let vectorContextItems: Array<{ source: string; score: number; content: string }> = [];
@@ -1207,6 +1435,12 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
 
     console.log('[DEBUG-FLOW] Step A: Context retrieval done, items:', vectorContextItems.length);
 
+    // [2026-12-07] 检索命中时把条数写回生成占位消息，显示「查询到 X 条知识库，Generating...」
+    if (vectorContextItems.length > 0) {
+      dispatch({ type: 'SET_KNOWLEDGE_HITS', targetMessageId, count: vectorContextItems.length });
+      addLog(`[CharacterDialogueChat] 知识库检索命中 ${vectorContextItems.length} 条，生成占位提示已更新`, 'info');
+    }
+
     // ========== 步骤 A2：对话历史 RAG 检索（Spec: optimize-chat-ai-intelligence / Task 7.5） ==========
     // 长对话跨轮记忆增强：当对话历史 > 20 轮（即 contextMessages.length > 40，含 user+assistant 配对）时，
     // 调用 ChatVectorizationService.retrieveChatHistory 检索本会话历史向量相似片段（topK=3, minScore=0.6），
@@ -1272,7 +1506,33 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     
     let memoryTableData = '';
     let tableStructure: { sheets: string[]; headers: Record<string, string[]>; descriptions: Record<string, string> } | undefined;
-    if (memoryTableEnabledRef.current) {
+    const memoryMode = memoryModeRef.current;
+    // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— narrative 模式走预算化叙事注入
+    if (memoryMode === 'narrative') {
+      try {
+        const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+        addLog(`[NarrativeMemory] narrative 模式，请求注入上下文: chatId=${chatId}`, 'info');
+        const narrative = await memoryService.narrative.getContext(chatId, {
+          maxContextTokens: characterConfig?.maxContextTokens ?? 256000,
+        });
+        if (narrative.success && narrative.text && narrative.text.trim()) {
+          memoryTableData = narrative.text;
+          // [2026-12-08] 回填当前剧情时间，供自驱弹层显示起点
+          setCurrentStoryTime(narrative.currentStoryTime);
+          addLog(
+            `[NarrativeMemory] 注入上下文: tokens=${narrative.tokens}/${narrative.budget}, events=${narrative.includedEvents}, arcs=${narrative.includedArcs}, facts=${narrative.includedFacts}, currentTime=${narrative.currentStoryTime ?? '未记录'}, truncated=${narrative.truncated}`,
+            'info'
+          );
+        } else {
+          addLog(
+            `[NarrativeMemory] 无可用记忆（尚未整理或为空）: ${narrative.error ?? 'empty'}`,
+            'info'
+          );
+        }
+      } catch (error) {
+        addLog(`[NarrativeMemory] 获取叙事记忆失败（本轮无记忆注入）: ${error}`, 'warn');
+      }
+    } else if (memoryTableEnabledRef.current) {
       console.log('[DEBUG-MEMORY-TABLE] Step 2: Memory table is ENABLED, fetching data...');
       try {
         addLog('[CharacterDialogueChat] Memory table enabled, fetching data...', 'info');
@@ -1361,10 +1621,14 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       promptType,
       vectorContextItems,
       memoryTableData,
-      memoryTableOrganizeModeRef.current,
+      // Spec: refactor-memory-table-to-narrative-timeline —— narrative 模式不再追加旧表格异步指令
+      // （写入协议已在上方按叙事格式单独注入）
+      memoryModeRef.current === 'narrative' ? undefined : memoryTableOrganizeModeRef.current,
       tableStructure,
       // Task 7.5: 本会话相关历史片段（仅在长对话时由 Step A2 检索得到，短对话为空数组）
-      chatHistoryItems
+      chatHistoryItems,
+      // [2026-12-08] 角色自驱：追加在 system prompt 最末尾，覆盖「回复用户」的默认任务
+      selfDriveInstruction
     );
 
     // 拼接全局system_prompt到角色提示词
@@ -1372,6 +1636,39 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     let effectiveSystemPrompt = globalSystemPrompt
       ? globalSystemPrompt + '\n\n' + finalSystemPrompt
       : finalSystemPrompt;
+
+    // Spec: refactor-memory-table-to-narrative-timeline / Task 4
+    // narrative + 自动整理：注入无索引写入协议（替代表格 tableEdit 协议），由模型在正文末输出 <memoryEdit>
+    // sync / async 都走「随本轮回复内联写入」，不再另起一次表格整理调用
+    if (
+      memoryModeRef.current === 'narrative'
+      && memoryTableAutoOrganizeRef.current
+    ) {
+      effectiveSystemPrompt += '\n\n' + buildMemoryWriteInstruction(memoryWriteLevelRef.current);
+      addLog('[NarrativeMemory] 已注入叙事记忆写入协议', 'info');
+    }
+
+    // [2026-10-25] Spec: optimize-example-dialogue-character-consistency / Task 2.4 + Task 3.3
+    // 示例对话画像：请求级解析一次，供两处复用——
+    // 1. 历史后语音提醒（追加到最后一条 user 消息副本，system 消息会被 sanitizeChatHistory 剔除）
+    // 2. 生成后角色一致性校验（onComplete 内，最多 1 次纠正重试）
+    // 仅 dialogue 模式：续写需与已有文本风格一致，追加语音约束反而破坏连贯性。
+    const voiceProfileForRound = promptType === 'dialogue'
+      ? buildExampleVoiceProfile({
+          mesExample: characterInfo.mes_example,
+          charName: characterInfo.characterCardName || 'Character',
+          userName: DEFAULT_USER_NAME,
+        })
+      : null;
+    if (voiceProfileForRound) {
+      addLog(
+        `[VoiceProfile] 示例画像已构建：examples=${voiceProfileForRound.turnCount} ` +
+        `avgLine=${voiceProfileForRound.avgLineChars} ` +
+        `tics=${voiceProfileForRound.verbalTics.length} ` +
+        `actions=${voiceProfileForRound.actionPerLine}`,
+        'info'
+      );
+    }
 
     // 结构化指令区开标签（Spec: propose-unified-prompt-structure-format / 阶段 4）
     // 把后续所有指令层（状态驱动/叙事主动/长度/语言/辅助/表情/禁词/humanizer/风格规避）
@@ -1486,7 +1783,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     const assistMode = characterConfig?.customParameters?.assist_mode === true;
     if (assistMode) {
       const charName = characterInfo.characterCardName || 'Character';
-      effectiveSystemPrompt += buildAssistModePrompt(charName);
+      // [2026-12-07] 传入用户名：选项必须以用户第一人称书写，不能变成角色台词
+      effectiveSystemPrompt += buildAssistModePrompt(charName, selectedPersona?.name || DEFAULT_USER_NAME);
       addLog(`[CharacterDialogueChat] 辅助模式已开启，已注入提示词约束`, 'info');
     }
 
@@ -1561,8 +1859,48 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       effectiveSystemPrompt += buildCreativeRotationPrompt(rotationSeed);
     }
 
+    // ========== 随机点数鉴定（主进程公平随机数 → 系统提示一行） ==========
+    // 仅 dialogue 模式：优先消费 /roll 手动掷出的点数（只生效一次），否则每条用户消息自动掷一次 1-100 点数。
+    // continuation（续写）不注入，避免续写片段出现新的判定指令。
+    if (promptType === 'dialogue') {
+      // 先取出并清除暂存的手动点数，保证它只作用于紧接着的这一条消息
+      const manualRoll = pendingManualRollRef.current;
+      if (manualRoll !== null) pendingManualRollRef.current = null;
+      try {
+        let rollValue: number | null = null;
+        if (manualRoll !== null) {
+          rollValue = manualRoll;
+          addLog(`[RandomCheck] 使用手动点数=${manualRoll}`, 'info');
+        } else {
+          const res = await checkService.roll();
+          if (res.success && typeof res.value === 'number') {
+            rollValue = res.value;
+            addLog(`[RandomCheck] 本回合判定点数=${res.value}`, 'info');
+          } else {
+            addLog(`[RandomCheck] 生成随机数失败，本轮不做概率判定: ${res.error ?? '点数缺失'}`, 'warn');
+          }
+        }
+        if (rollValue !== null) {
+          effectiveSystemPrompt += '\n\n' + buildRandomCheckPrompt(rollValue);
+        }
+      } catch (error) {
+        addLog(`[RandomCheck] 生成随机数异常，本轮不做概率判定: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+      }
+    }
+
     // 结构化指令区闭合标签（Spec: propose-unified-prompt-structure-format / 阶段 4）
     effectiveSystemPrompt += '\n</instructions>';
+
+    // [2026-12-05] 台词收尾硬约束放在 system 最末尾：
+    // 覆盖去 AI 味 #30 正例"多收一张门票吗？"与状态描述"经常使用询问句"的叠加影响。
+    effectiveSystemPrompt += DIALOGUE_ENDING_GUARD;
+
+    // Spec: refactor-memory-table-to-narrative-timeline —— 末尾提醒
+    // 原因（2026-12-04 日志取证）：写入协议位于 system 中部，模型把 <memoryEdit> 排到了
+    // STATE_UPDATE/SUGGESTED_OPTIONS 之后，回复被 max_tokens 截断，记忆标签从未输出。
+    if (memoryModeRef.current === 'narrative' && memoryTableAutoOrganizeRef.current) {
+      effectiveSystemPrompt += '\n\n【记忆写入顺序（最后提醒）】正文写完后，先输出 <memoryEdit>{"events":[...]}</memoryEdit>，再输出状态更新、推荐选项、表情等系统标签；不要把 <memoryEdit> 放在它们之后。';
+    }
 
     // Debug: 显示提示词末尾（背景知识注入位置）
     const promptTail = effectiveSystemPrompt.substring(Math.max(0, effectiveSystemPrompt.length - 500));
@@ -1603,6 +1941,12 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       // 借鉴 SillyTavern `data.extensions.depth_prompt` 机制：当裁剪后对话历史 token > 50% 阈值时，
       // 在 depth=4 位置注入角色精简摘要 system 消息，防止长上下文截断后角色性格漂移。
       // characterInfo 字段映射：characterCardName → name，personality → personality，characterCardContent → description
+      //
+      // ⚠️ [2026-10-25] 已知失效（Spec: optimize-example-dialogue-character-consistency / Task 4.1）：
+      // ContextTruncator 注入的这条锚定消息 role='system'，而 ChatEngine.sanitizeChatHistory（ChatEngine.ts
+      // `if (msg.role === 'system') continue`）会无条件剔除全部 system 历史消息 —— 该 depth=4 锚定
+      // 实际从未送达模型。本次示例画像不依赖此载体（改用系统提示 + 最后一条 user 消息副本），
+      // 此处保留调用与既有测试不动，待后续单独修复 sanitize 策略时再处理。
       const roleAnchorMessage = buildRoleAnchorMessage(
         {
           name: characterInfo.characterCardName,
@@ -1695,6 +2039,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
 
     engine.onStream((chunk, isDone) => {
       if (chunk) {
+        // 【2026-11-02 修复】收到流式增量即重置空闲超时，避免长回复被固定总时长误杀
+        armStreamTimeout();
         streamContentRef.current += chunk;
         const currentContent = streamContentRef.current;
 
@@ -1710,7 +2056,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         // 【Phase 2 / M8】节流：50ms 批量 dispatch，取代每 token 一次 dispatch
         scheduleStreamFlush();
       } else if (isDone) {
-        // 流结束信号：立即冲刷最后一批内容
+        // 流结束信号：立即冲刷最后一批内容并清理超时定时器
+        clearStreamTimeout();
         flushStreamNow();
       }
     });
@@ -1843,7 +2190,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
               }
               if (missingOptions) {
                 repairUserParts.push(
-                  `${repairStep++}. 必须输出选项块：<<<SUGGESTED_OPTIONS>>> 换行 3 个选项（每行一个） 换行 <<<END_OPTIONS>>>`,
+                  `${repairStep++}. 必须输出选项块：<<<SUGGESTED_OPTIONS>>> 换行 3 个选项（每行一个，必须以用户第一人称写，不能替角色说话） 换行 <<<END_OPTIONS>>>`,
                 );
               }
               if (missingExpression) {
@@ -1961,7 +2308,85 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       console.log('[DEBUG-ASYNC-ORG] characterConfig?.memoryTableOrganizeMode:', characterConfig?.memoryTableOrganizeMode);
       console.log('[DEBUG-ASYNC-ORG] Condition check:', memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async');
 
-      if (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async') {
+      const memoryTurn = contextMessages.filter(m => m.role === 'user').length;
+      // Spec: refactor-memory-table-to-narrative-timeline —— narrative 模式 sync/async 均随回复内联写入
+      const narrativeAsync = memoryModeRef.current === 'narrative' && memoryTableAutoOrganizeRef.current;
+
+      if (narrativeAsync) {
+        // Spec: refactor-memory-table-to-narrative-timeline / Task 4 —— 叙事记忆异步写入
+        const memMatch = finalContent.match(/<memoryEdit[^>]*>([\s\S]*?)<\/memoryEdit>/i);
+        const memoryChatId = characterInfo.characterCardName || characterInfo.characterCardId;
+        const level = memoryWriteLevelRef.current;
+
+        if (!memMatch) {
+          // 兜底：模型没按协议输出（常见于小模型/回复被截断）时，用正文前 80 字记一条低优先级事件，
+          // 保证「勾选自动记录后一定有内容」；重要性 0，压缩时最先被并入摘要。
+          const fallbackText = finalContent
+            .replace(/\s+/g, ' ')
+            .replace(/^[*"'“「]+|[*"'”」]+$/g, '')
+            .trim();
+          if (fallbackText.length >= 10) {
+            const summary = `本轮：${fallbackText.slice(0, 80)}`;
+            addLog('[NarrativeMemory] 未检测到 <memoryEdit>，写入本地兜底事件（正文前 80 字）', 'warn');
+            void (async () => {
+              try {
+                const res = await memoryService.narrative.ingest(
+                  memoryChatId,
+                  memoryTurn,
+                  JSON.stringify({ events: [{ summary, importance: 0 }] }),
+                  'lite',
+                  { compactEveryTurns: memoryCompactEveryTurnsRef.current }
+                );
+                addLog(
+                  `[NarrativeMemory] 兜底事件写入: success=${res.success}, inserted=${res.insertedEvents}, skipped=${res.skipped}`,
+                  res.success ? 'info' : 'warn'
+                );
+              } catch (error) {
+                addLog(
+                  `[NarrativeMemory] 兜底事件写入异常: ${error instanceof Error ? error.message : String(error)}`,
+                  'error'
+                );
+              }
+            })();
+          } else {
+            addLog('[NarrativeMemory] 未检测到 <memoryEdit> 且正文过短，跳过写入', 'info');
+          }
+        } else {
+          hasAsyncCommands = true;
+          displayContent = finalContent
+            .replace(/<memoryEdit[^>]*>[\s\S]*?<\/memoryEdit>/gi, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .replace(/\s+$/g, '')
+            .trim();
+
+          const payloadText = memMatch[1];
+          addLog(
+            `[NarrativeMemory] 检测到 <memoryEdit>，异步写入: chatId=${memoryChatId}, turn=${memoryTurn}, level=${level}`,
+            'info'
+          );
+
+          void (async () => {
+            try {
+              const res = await memoryService.narrative.ingest(memoryChatId, memoryTurn, payloadText, level, {
+                compactEveryTurns: memoryCompactEveryTurnsRef.current,
+              });
+              if (res.success) {
+                addLog(
+                  `[NarrativeMemory] 异步写入成功: events+${res.insertedEvents}, facts+${res.upsertedFacts}, skipped=${res.skipped}, total=${res.stats?.events ?? '?'}`,
+                  'info'
+                );
+              } else {
+                addLog(`[NarrativeMemory] 异步写入失败: ${res.errors?.join('; ') || '未知错误'}`, 'warn');
+              }
+            } catch (error) {
+              addLog(
+                `[NarrativeMemory] 异步写入异常: ${error instanceof Error ? error.message : String(error)}`,
+                'error'
+              );
+            }
+          })();
+        }
+      } else if (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async') {
         addLog('[CharacterDialogueChat] 进入异步整理模式，开始检测tableEdit标签...', 'info');
         console.log('[DEBUG-ASYNC-ORG] 进入异步整理模式分支');
 
@@ -2164,6 +2589,64 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         }
       }
 
+      // ===== 角色一致性校验 + 最多一次纠正重试（Spec: optimize-example-dialogue-character-consistency / Task 3.3）=====
+      // 检测顺序：禁词合规（硬合规）→ 角色一致性（人设表现）→ 去重（内容重复）。
+      // 仅 dialogue：continuation 需延续既有文本风格，重写会破坏连贯性。
+      // 仅硬违规（助手腔 / 元声明 / 语言错配 / 动作描写缺失）触发重试；软信号（Markdown / 句长漂移）只记录。
+      // 重试复用合规重试的流式重置 + requestAIResponse 自引用模式，反馈随 DedupConfig 传给消息组装处。
+      if (promptType === 'dialogue' && voiceProfileForRound) {
+        const voiceRetryCount = dedupConfig?.voiceRetryCount ?? 0;
+        const voiceCheck = checkVoiceConsistency(displayContent, voiceProfileForRound);
+        const hardViolations = voiceCheck.violations.filter(v => v.severity === 'hard');
+        const softCodes = voiceCheck.violations.filter(v => v.severity === 'soft').map(v => v.code);
+        const voiceRoundNum = contextMessages.filter(m => m.role === 'user').length;
+
+        if (hardViolations.length > 0 && voiceRetryCount < VOICE_MAX_RETRIES) {
+          const voiceFeedback = buildVoiceFeedback(
+            hardViolations,
+            voiceProfileForRound,
+            characterInfo.characterCardName || 'Character'
+          );
+          addLog(
+            `[VoiceConsistency] round=${voiceRoundNum} violations=${hardViolations.map(v => v.code).join(',')} ` +
+            `retries=${voiceRetryCount + 1}/${VOICE_MAX_RETRIES} result=retrying`,
+            'warn'
+          );
+          // 重置流式累积与消息状态（与合规/去重重试同款：防中间脏内容闪烁）
+          streamContentRef.current = initialContentRef.current;
+          const voiceRetryState = stateRef.current;
+          const voiceRetryMessages = voiceRetryState.messages.map(msg =>
+            msg.id === targetMessageId
+              ? { ...msg, content: initialContentRef.current, status: 'sending' as const }
+              : msg
+          );
+          dispatch({ type: 'UPDATE_MESSAGES', messages: voiceRetryMessages });
+          dispatch({ type: 'SET_LOADING', isLoading: true, isStreaming: true });
+          requestAIResponse(contextMessages, targetMessageId, initialContentRef.current, promptType, {
+            ...dedupConfig,
+            voiceRetryCount: voiceRetryCount + 1,
+            voiceFeedback,
+          }).catch(err => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            addLog(`[CharacterDialogueChat] Voice consistency retry failed: ${errMsg}`, 'error');
+            message.error(`角色一致性重试失败: ${errMsg}`);
+          });
+          return;
+        }
+
+        // 无硬违规 / 重试耗尽：记录本轮结果（耗尽时保留最后结果，避免无限重试）
+        const voiceResult = hardViolations.length === 0
+          ? (voiceRetryCount > 0 ? 'clean-by-retry' : 'clean')
+          : 'kept-original';
+        addLog(
+          `[VoiceConsistency] round=${voiceRoundNum} ` +
+          `violations=${hardViolations.map(v => v.code).join(',') || '-'} ` +
+          `${softCodes.length > 0 ? `soft=${softCodes.join(',')} ` : ''}` +
+          `retries=${voiceRetryCount} result=${voiceResult}`,
+          hardViolations.length === 0 ? 'info' : 'warn'
+        );
+      }
+
       // ===== 去重检测（Spec: optimize-chat-ai-intelligence / Task 5.2 + 5.3）=====
       // 在最终 setState 前检查：
       // - 重试去重：nGramJaccard(previousResponse, displayContent) > 0.8 → 重新生成
@@ -2188,7 +2671,9 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
           if (dedupRetryCount < dedupMaxRetries) {
             shouldDedupRetry = true;
             dedupReason = `similarity=${similarity.toFixed(2)}`;
-            nextDedupConfig = { ...dedupConfig, retryCount: dedupRetryCount + 1 };
+            // [2026-10-25] 一致性反馈只服务一次纠正重试：去重重试时清空，避免把已过期的
+            // "上一条偏离示例"反馈重复注入到新一轮生成。
+            nextDedupConfig = { ...dedupConfig, retryCount: dedupRetryCount + 1, voiceFeedback: undefined };
           } else {
             // 重试耗尽：保留最后一次结果，toast 提示
             message.info(`已尝试 ${dedupMaxRetries + 1} 次，回复相似度较高`);
@@ -2266,7 +2751,11 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
 
       const existingContent = targetMessage.content;
       // 异步模式下，tableEdit标签从显示内容中移除导致内容变短，需要跳过内容保护检查
-      const isAsyncMode = memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async' && hasAsyncCommands;
+      // Spec: refactor-memory-table-to-narrative-timeline —— 叙事模式移除 <memoryEdit> 同样需要跳过
+      const isAsyncMode = hasAsyncCommands && (
+        (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async')
+        || memoryModeRef.current === 'narrative'
+      );
       // 【重点标记】修复：think 标签剥离导致的合法内容缩短也不应触发保护检查，
       // 否则状态不更新 → UI 卡死在"正在生成中"（Spec: fix-think-strip-content-protection）
       // 【重点标记】修复：辅助模式选项块剥离同样会导致合法内容缩短，需跳过保护检查（Spec: add-assist-mode-options）
@@ -2283,9 +2772,16 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         return;
       }
 
-      const finalMessages = completeState.messages.map(msg =>
-        msg.id === targetMessageId ? { ...msg, content: displayContent, status: 'sent' as const, suggestedOptions: suggestedOptions.length > 0 ? suggestedOptions : undefined, emotion: parsedEmotion || undefined } : msg
-      );
+      const finalMessages = completeState.messages.map(msg => {
+        if (msg.id !== targetMessageId) return msg;
+        return {
+          ...msg,
+          content: displayContent,
+          status: 'sent' as const,
+          suggestedOptions: suggestedOptions.length > 0 ? suggestedOptions : undefined,
+          emotion: parsedEmotion || undefined,
+        };
+      });
 
       // 【重点标记 - 反复修复】诊断日志：确认 emotion 字段在 dispatch 前的最终值
       // 用于排查"表情渲染从第 3 条消息起失效"问题——确认是解析层还是渲染层的问题
@@ -2322,6 +2818,8 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         // 图片附属内容透传（Spec: enhance-conversation-image-bubble / Task 1）
         // 取代独立图片消息，作为父文本消息的嵌套字段持久化
         imageAttachment: msg.imageAttachment,
+        // [2026-12-08] 自驱标记透传（Spec: add-character-self-drive），刷新后气泡标签仍可还原
+        selfDrive: msg.selfDrive,
       }));
 
       // 使用 setTimeout 延迟保存，避免在状态更新过程中执行异步操作
@@ -2333,7 +2831,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
 
       dispatch({ type: 'STREAM_COMPLETE', messages: finalMessages });
 
-      if (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'sync' && !isOrganizingRef.current) {
+      if (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'sync' && !isOrganizingRef.current && memoryModeRef.current !== 'narrative') {
         addLog('[CharacterDialogueChat] Auto-organize triggered for memory table (sync mode)', 'info');
         // 防抖：延迟 2000ms 触发，避免高频请求
         setTimeout(async () => {
@@ -2479,7 +2977,12 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     });
 
     // 异步整理模式：在用户消息末尾拼接简短的整理指令
-    if (memoryTableAutoOrganizeRef.current && memoryTableOrganizeModeRef.current === 'async') {
+    // Spec: refactor-memory-table-to-narrative-timeline —— narrative 模式已由 system 协议约束，不再追加表格指令
+    if (
+      memoryTableAutoOrganizeRef.current
+      && memoryTableOrganizeModeRef.current === 'async'
+      && memoryModeRef.current !== 'narrative'
+    ) {
       addLog('[CharacterDialogueChat] 异步整理模式：在用户消息末尾拼接固定整理指令', 'info');
 
       // 找到最后一条用户消息的索引
@@ -2554,7 +3057,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         tagOrder.push('状态更新标签 <<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>（无实质影响时键值输出 none）');
       }
       if (assistModeEnabled) {
-        tagOrder.push('选项块 <<<SUGGESTED_OPTIONS>>>…<<<END_OPTIONS>>>（3个选项，含结束标记）');
+        tagOrder.push('选项块 <<<SUGGESTED_OPTIONS>>>…<<<END_OPTIONS>>>（3个选项，必须以用户第一人称写，不能是角色的台词或行动，含结束标记）');
       }
       tagOrder.push('表情标签 <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>>');
       const tagReminder = '\n\n【系统提醒】请在回复正文末尾严格按以下顺序、严格格式逐行输出启用的标签（每个标签单独成行，不要额外解释）：\n' + tagOrder.map((t, i) => `${i + 1}. ${t}`).join('\n');
@@ -2601,6 +3104,25 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       }
     }
 
+    // ========== 角色一致性反馈 / 语音提醒注入（Spec: optimize-example-dialogue-character-consistency / Task 3.4 + Task 2.4） ==========
+    // 载体结论（已取证）：ChatEngine.sanitizeChatHistory 剔除所有 role='system' 历史消息，
+    // 因此"历史记录后指令"只能用最后一条 user 消息承载。
+    // - 一致性重试时：注入具体的违规反馈（voiceFeedback），要求按示例特征重写
+    // - 普通轮次：注入紧凑语音提醒（[角色语音提醒]），保证每轮都有示例特征约束在场
+    // 均为副本注入，不修改 UI state；无 user 消息时跳过。
+    if (messagesToSendFinal.length > 0) {
+      if (dedupConfig?.voiceFeedback) {
+        messagesToSendFinal = appendVoiceAnchorToLastUserMessage(messagesToSendFinal, dedupConfig.voiceFeedback);
+        addLog(`[VoiceConsistency] 一致性反馈已注入到末尾 user 消息 (${dedupConfig.voiceFeedback.length} chars)`, 'info');
+      } else if (voiceProfileForRound) {
+        const voiceAnchor = renderVoiceAnchorCompact(voiceProfileForRound);
+        if (voiceAnchor) {
+          messagesToSendFinal = appendVoiceAnchorToLastUserMessage(messagesToSendFinal, voiceAnchor);
+          addLog(`[VoiceProfile] 语音提醒已注入到末尾 user 消息 (${voiceAnchor.length} chars)`, 'info');
+        }
+      }
+    }
+
     // 【{{char}}/{{user}} 单一权威替换点】（Spec: unify-prompt-injection-and-remove-dead-pipeline，2026-10-19）
     // 这是渲染进程对 {{char}}/{{user}} 通配符的【唯一】替换位置——统一语义为「发送前替换变量」，
     // 覆盖所有来源：模板输出（replaceVariables 对未声明 {{char}} 保留待替换）+ 硬编码回退
@@ -2629,6 +3151,7 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       console.log('[DEBUG-FLOW] === requestAIResponse END ===');
     } catch (error) {
       console.error('[DEBUG-FLOW] Step E: engine.sendMessage threw error:', error);
+      clearStreamTimeout(); // 【2026-11-02 修复】异常路径同样清理定时器
       flushStreamNow(); // 【Phase 2 / M8】异常前冲刷未落屏的流式内容
       const errorMessage = error instanceof Error ? error.message : 'Failed to send message';
       const catchState = stateRef.current;
@@ -2640,6 +3163,11 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
   } catch (error) {
     console.error('[DEBUG-FLOW] !!! requestAIResponse UNCAUGHT EXCEPTION:', error);
     console.error('[DEBUG-FLOW] !!! error stack:', error instanceof Error ? error.stack : 'N/A');
+    // 【2026-11-02 修复】兜底路径清理定时器（此作用域无法访问 clearStreamTimeout）
+    if (streamTimeoutHandleRef.current) {
+      clearTimeout(streamTimeoutHandleRef.current);
+      streamTimeoutHandleRef.current = null;
+    }
     dispatch({ type: 'STREAM_ERROR', targetMessageId, content: `错误: ${error instanceof Error ? error.message : '未知错误'}`, error: error instanceof Error ? error.message : '未知错误' });
     message.error(`对话请求失败: ${error instanceof Error ? error.message : '未知错误'}`);
   }
@@ -3263,6 +3791,98 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     await requestAIResponse(currentMessages, targetMessageId, existingContent, 'continuation');
   }, [state.isStreaming, requestAIResponse, addLog]);
 
+  /**
+   * [2026-12-08] 角色自驱（Spec: add-character-self-drive）
+   *
+   * 让 AI 角色脱离「回复用户」的被动模式，按时间轴自主叙述接下来一段时间内的行动。
+   * 用户已确认的设计：相对时长、单段/多段可选、纯 AI 自驱（不插入用户消息）。
+   *
+   * 实现要点：
+   *  - 复用 requestAIResponse 全链路（RAG / 记忆 / 状态 / 去重 / SSE），只在 system 末尾追加自驱指令；
+   *  - 不新增 user 消息，直接创建 assistant 占位消息并标记 selfDrive；
+   *  - 多段时逐段串行生成，每段基于已生成内容继续推进。
+   */
+  const selfDrive = useCallback(async (options: {
+    hours: number;
+    segments?: number;
+    fromStoryTime?: string;
+  }) => {
+    if (state.isStreaming) {
+      message.warning('请等待当前回复完成');
+      return;
+    }
+    if (useChatUIStore.getState().isCompressing) {
+      message.warning('上下文压缩中，请等待完成后再推进时间');
+      return;
+    }
+
+    const hours = normalizeSelfDriveHours(options.hours);
+    const segmentCount = normalizeSegmentCount(options.segments ?? 1);
+    const segments = splitSegments(hours, segmentCount);
+    const charName = characterInfo.characterCardName || 'Character';
+    const userName = selectedPersona?.name || DEFAULT_USER_NAME;
+
+    addLog(
+      `[SelfDrive] 开始时间轴推进: hours=${hours}, segments=${segmentCount}, from=${options.fromStoryTime ?? 'auto'}`,
+      'info'
+    );
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const segmentHours = segments[i];
+      const aiMessageId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+      const placeholder: ChatMessage = {
+        id: aiMessageId,
+        role: 'assistant',
+        content: '',
+        timestamp: Date.now(),
+        status: 'sending' as const,
+        speakerName: charName,
+        selfDrive: {
+          hours: segmentHours,
+          ...(options.fromStoryTime ? { fromStoryTime: options.fromStoryTime } : {}),
+          segmentIndex: segmentCount > 1 ? i + 1 : undefined,
+          segmentTotal: segmentCount > 1 ? segmentCount : undefined,
+        },
+      };
+
+      // 纯 AI 自驱：不插入 user 消息，直接追加 assistant 占位
+      dispatch({ type: 'SEND_MESSAGE', messages: [...messagesRef.current, placeholder] });
+
+      const instruction = buildSelfDrivePrompt(charName, userName, {
+        hours: segmentHours,
+        fromStoryTime: options.fromStoryTime,
+      }, segmentCount > 1 ? { index: i + 1, total: segmentCount, hours: segmentHours } : undefined);
+
+      await requestAIResponse(
+        messagesRef.current.filter(m => m.id !== aiMessageId),
+        aiMessageId,
+        '',
+        'dialogue',
+        undefined,
+        instruction,
+      );
+    }
+
+    addLog(`[SelfDrive] 时间轴推进完成: ${segmentCount} 段`, 'info');
+  }, [state.isStreaming, requestAIResponse, characterInfo.characterCardName, selectedPersona?.name, addLog]);
+
+  // 手动掷点（/roll 命令）：立即生成 1-100 点数并提示，暂存供下一条 dialogue 消息优先消费（只生效一次）
+  const rollDice = useCallback(async () => {
+    if (guardStreaming(state.isStreaming)) return;
+    try {
+      const roll = await checkService.roll();
+      if (roll.success && typeof roll.value === 'number') {
+        pendingManualRollRef.current = roll.value;
+        message.success(`本轮判定点数：${roll.value}（下一条消息生效）`);
+        addLog(`[RandomCheck] 手动掷点=${roll.value}，将在下一条消息生效`, 'info');
+      } else {
+        message.error(`掷点失败：${roll.error ?? '随机数不可用'}`);
+      }
+    } catch (error) {
+      message.error(`掷点异常：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [state.isStreaming, addLog]);
+
   const retryMessage = useCallback(async (messageId: string) => {
     // 【Phase 3 / L3 - conversation-mode-optimization-report】流式守卫改用 messageVersionService（R4）
     if (guardStreaming(state.isStreaming)) return;
@@ -3307,6 +3927,33 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       dispatchStateUpdated(chatId); // [2026-10-20] 回退后通知 StatePanel 刷新
     }
 
+    // ===== 叙事记忆跟随重新生成（2026-12-05）=====
+    // 重新生成第 N 轮前，先删掉该轮已写入的记忆，避免旧结果与新结果叠加。
+    if (memoryModeRef.current === 'narrative') {
+      const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+      const index = messagesRef.current.findIndex(m => m.id === messageId);
+      const isLast = index === messagesRef.current.length - 1;
+      if (!isLast) {
+        addLog('[NarrativeMemory] 重新生成的不是末条消息，跳过记忆回退（避免误删后续轮次）', 'warn');
+      } else {
+        const cutoffTurn = messagesRef.current.slice(0, index).filter(m => m.role === 'user').length;
+        if (cutoffTurn > 0) {
+          try {
+            const result = await memoryService.narrative.rollback(chatId, cutoffTurn);
+            addLog(
+              `[NarrativeMemory] 重新生成前回退记忆: cutoffTurn=${cutoffTurn}, events-${result.deletedEvents}, facts~${result.restoredFacts}/-${result.removedFacts}, arcs-${result.deletedArcs}`,
+              result.success ? 'info' : 'warn'
+            );
+          } catch (error) {
+            addLog(
+              `[NarrativeMemory] 重新生成前回退记忆失败: ${error instanceof Error ? error.message : String(error)}`,
+              'warn'
+            );
+          }
+        }
+      }
+    }
+
     await requestAIResponse(messagesBeforeRetry, messageId, '', 'dialogue', dedupConfig);
   }, [state.isStreaming, requestAIResponse, characterInfo, addLog]);
 
@@ -3316,15 +3963,36 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
         getActiveEngineConfig() || {} as AIEngineConfig
       );
       engine.cancelRequest();
+      // 【2026-11-02 修复】清空对话同样要作废代次并清理超时定时器，避免残留定时器 5 分钟后误报
+      requestEpochRef.current += 1;
+      if (streamTimeoutHandleRef.current) {
+        clearTimeout(streamTimeoutHandleRef.current);
+        streamTimeoutHandleRef.current = null;
+      }
     }
 
     dispatch({ type: 'CLEAR_MESSAGES' });
     messagesRef.current = [];
     await saveChatToStore([]);
     addLog('[CharacterDialogueChat] Chat cleared', 'info');
+
+    // [2026-12-07] 清空对话同步清空对话范围记忆（用户报障：记忆表格没有跟随清空）
+    const stateChatId = characterInfo.characterCardName || characterInfo.characterCardId;
+    try {
+      const cleared = await memoryService.clearConversation(stateChatId);
+      addLog(
+        `[CharacterDialogueChat] 对话范围记忆已清空（表格=${cleared.tableCleared}, 叙事=${cleared.narrativeCleared}）${cleared.errors.length ? `，错误：${cleared.errors.join('; ')}` : ''}`,
+        cleared.errors.length ? 'warn' : 'info'
+      );
+    } catch (memoryClearErr) {
+      addLog(
+        `[CharacterDialogueChat] 对话范围记忆清空失败（不阻断清空）: ${memoryClearErr instanceof Error ? memoryClearErr.message : String(memoryClearErr)}`,
+        'warn'
+      );
+    }
+
     // 新对话状态重置（Task 12.3）：清空历史后运行时状态回退角色卡默认初始值（失败不阻断）
     try {
-      const stateChatId = characterInfo.characterCardName || characterInfo.characterCardId;
       const cardDefs = await characterService.getCharacterState(characterInfo.characterCardId);
       const resetDefs = Array.isArray(cardDefs) && cardDefs.length > 0 ? cardDefs : [AFFINITY_STATE_DEF];
       await characterStateService.reset(stateChatId, resetDefs);
@@ -3333,8 +4001,17 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     } catch (stateResetErr) {
       addLog(`[CharacterDialogueChat] 状态重置失败（不阻断清空）: ${stateResetErr instanceof Error ? stateResetErr.message : String(stateResetErr)}`, 'warn');
     }
-    message.success('对话已清空');
-  }, [state.isStreaming, getActiveEngineConfig, saveChatToStore, addLog, characterInfo]);
+    // [2026-10-24 修复] 清空对话 = 回到「真首轮」，必须重新触发强制人设选择（初始数值来源）。
+    // 回归根因：17e047d 重构把 first_mes 的加载从 loadChatHistory 挪进了
+    // handleFirstRoundPersonaSelected，而本函数（对话清空/新对话，共 4 个入口）
+    // 只清消息 + 重置数值，既不重开弹窗也不放开场白 —— 表现为「清空后无法再选择
+    // 人设/初始数值，且角色开场白消失」。此处显式重开弹窗，选中人设后由该回调
+    // 重新算初始值并重新写入 first_mes。
+    setFirstRoundInitError(null);
+    setFirstRoundPersonaOpen(true);
+    addLog('[CharacterDialogueChat] 对话已清空 → 重新触发首轮人设选择（初始数值初始化）', 'info');
+    message.success('对话已清空，请重新选择人设以初始化角色数值');
+  }, [state.isStreaming, getActiveEngineConfig, saveChatToStore, addLog, characterInfo, setFirstRoundInitError, setFirstRoundPersonaOpen]);
 
   // Task 21: 清除错误状态（错误恢复 UI 的「关闭」按钮使用）
   const clearError = useCallback(() => {
@@ -3363,6 +4040,14 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       getActiveEngineConfig() || {} as AIEngineConfig
     );
     engine.cancelRequest();
+    // 【2026-11-02 修复】取消即作废当前请求代次并清理超时定时器：
+    // ChatEngine 取消时会吞掉 complete/error 回调（isCancelled 早返），
+    // 若此处不清定时器，5 分钟后残留定时器会在新请求进行中触发，误杀新请求并报“响应超时”。
+    requestEpochRef.current += 1;
+    if (streamTimeoutHandleRef.current) {
+      clearTimeout(streamTimeoutHandleRef.current);
+      streamTimeoutHandleRef.current = null;
+    }
     dispatch({ type: 'SET_LOADING', isLoading: false, isStreaming: false });
     addLog('[CharacterDialogueChat] Request cancelled', 'info');
     initialContentRef.current = '';
@@ -3620,12 +4305,53 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     );
     dispatchStateUpdated(chatId); // [2026-10-20] 回退后通知 StatePanel 刷新
 
+    // ===== 叙事记忆跟随回退（2026-12-05）=====
+    // 卷回后剩余 N 条用户消息 → 删除 turn >= N+1 的记忆（该用户消息及其后的轮次）。
+    if (memoryModeRef.current === 'narrative') {
+      const remainingUserCount = updatedMessages.filter(m => m.role === 'user').length;
+      const cutoffTurn = remainingUserCount + 1;
+      try {
+        const result = await memoryService.narrative.rollback(chatId, cutoffTurn);
+        addLog(
+          `[NarrativeMemory] 卷回记忆: cutoffTurn=${cutoffTurn}, events-${result.deletedEvents}, facts~${result.restoredFacts}/-${result.removedFacts}, arcs-${result.deletedArcs}`,
+          result.success ? 'info' : 'warn'
+        );
+      } catch (error) {
+        addLog(
+          `[NarrativeMemory] 卷回记忆失败: ${error instanceof Error ? error.message : String(error)}`,
+          'warn'
+        );
+      }
+    }
+
     return rolledBackContent;
   }, [state.isStreaming, cancelRequest, saveChatToStore, addLog, characterInfo, fetchMemoryTableData]);
 
   const handleMemoryTableToggle = useCallback((enabled: boolean) => {
     updateConfig({ memoryTableEnabled: enabled });
     addLog(`[CharacterDialogueChat] Memory table ${enabled ? 'enabled' : 'disabled'}`, 'info');
+  }, [updateConfig, addLog]);
+
+  // Spec: refactor-memory-table-to-narrative-timeline / Task 7 —— 记忆模式切换
+  const memoryMode = (characterConfig?.memoryMode
+    ?? (characterConfig?.memoryTableEnabled ? 'table' : 'off')) as 'narrative' | 'table' | 'off';
+  const memoryWriteLevel = (characterConfig?.memoryWriteLevel ?? 'lite') as 'lite' | 'structured';
+  const memoryCompactEveryTurns = characterConfig?.memoryCompactEveryTurns ?? 10;
+
+  const handleMemoryModeChange = useCallback((mode: 'narrative' | 'table' | 'off') => {
+    updateConfig({ memoryMode: mode });
+    addLog(`[CharacterDialogueChat] Memory mode changed to ${mode}`, 'info');
+  }, [updateConfig, addLog]);
+
+  const handleMemoryWriteLevelChange = useCallback((level: 'lite' | 'structured') => {
+    updateConfig({ memoryWriteLevel: level });
+    addLog(`[CharacterDialogueChat] Memory write level changed to ${level}`, 'info');
+  }, [updateConfig, addLog]);
+
+  const handleMemoryCompactEveryTurnsChange = useCallback((turns: number) => {
+    const safe = Number.isFinite(turns) ? Math.max(2, Math.floor(turns)) : 10;
+    updateConfig({ memoryCompactEveryTurns: safe });
+    addLog(`[CharacterDialogueChat] Memory compact interval changed to ${safe} turns`, 'info');
   }, [updateConfig, addLog]);
 
   const handleMemoryTableAutoOrganizeToggle = useCallback((enabled: boolean) => {
@@ -3659,6 +4385,25 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
       return;
     }
     const chatId = characterInfo.characterCardName || characterInfo.characterCardId;
+    // Spec: refactor-memory-table-to-narrative-timeline —— narrative 模式不跑旧表格整理，
+    // 改为一次性迁移旧表格数据（幂等；无旧数据则直接返回）
+    if (memoryModeRef.current === 'narrative') {
+      try {
+        const migrated = await memoryService.narrative.migrateFromTable(chatId);
+        if (migrated.success) {
+          message.success(
+            migrated.alreadyMigrated
+              ? '叙事记忆已就绪（旧表格此前已迁移）'
+              : `旧表格已迁移：${migrated.events ?? 0} 条事件 / ${migrated.facts ?? 0} 条事实`
+          );
+        } else {
+          message.error(`迁移失败：${migrated.error ?? '未知错误'}`);
+        }
+      } catch (error) {
+        message.error(`迁移失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
     isOrganizingRef.current = true;
     setManualOrganizing(true);
     try {
@@ -4009,6 +4754,11 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     stateWithVersionInfo,
     sendMessage,
     continueConversation,
+    // [2026-12-08] 角色自驱（时间轴推进）
+    selfDrive,
+    /** 当前剧情时间（来自叙事记忆，可能为空） */
+    currentStoryTime,
+    rollDice,
     retryMessage,
     retryMessageFromVersion,
     editMessage,
@@ -4038,6 +4788,13 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     memoryTableEnabled,
     memoryTableAutoOrganize,
     memoryTableOrganizeMode,
+    // Spec: refactor-memory-table-to-narrative-timeline
+    memoryMode,
+    memoryWriteLevel,
+    memoryCompactEveryTurns,
+    handleMemoryModeChange,
+    handleMemoryWriteLevelChange,
+    handleMemoryCompactEveryTurnsChange,
     memoryTableTemplateId: characterConfig?.memoryTableTemplateId ?? null,
     memoryTableTemplateName: characterConfig?.memoryTableTemplateName ?? '',
     isOrganizing,

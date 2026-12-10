@@ -26,24 +26,57 @@ import {
   RobotOutlined
 } from '@ant-design/icons';
 
-// 路由级代码分割：所有路由组件使用 React.lazy 懒加载，降低首屏 bundle 体积
-const Dashboard = React.lazy(() => import('./components/Dashboard/Dashboard'));
-const WorldBookManager = React.lazy(() => import('./components/WorldBook/WorldBookManager'));
-const AvatarManager = React.lazy(() => import('./components/Avatar/AvatarManager'));
-const CharacterManager = React.lazy(() => import('./components/Character/CharacterManager'));
-const Settings = React.lazy(() => import('./components/Settings/Settings'));
-const MemoryChatManager = React.lazy(() => import('./components/MemoryChat/MemoryChatManager'));
-const CreativeManager = React.lazy(() => import('./components/Creative/CreativeManager'));
-const DocumentVectorPage = React.lazy(() => import('./components/Test/DocumentVectorPage'));
+// ---------------------------------------------------------------------------
+// [2026-11-10] 路由级代码分割：把每个 import() 抽成命名 loader，
+// 使「懒加载」与「空闲预取」共用同一份 loader 定义（见 utils/routePrefetch.ts），
+// 避免两处各写一遍 import 路径导致漂移。
+// ---------------------------------------------------------------------------
+const loadDashboard = () => import('./components/Dashboard/Dashboard');
+const loadWorldBookManager = () => import('./components/WorldBook/WorldBookManager');
+const loadAvatarManager = () => import('./components/Avatar/AvatarManager');
+const loadCharacterManager = () => import('./components/Character/CharacterManager');
+const loadSettings = () => import('./components/Settings/Settings');
+const loadMemoryChatManager = () => import('./components/MemoryChat/MemoryChatManager');
+const loadCreativeManager = () => import('./components/Creative/CreativeManager');
+const loadDocumentVectorPage = () => import('./components/Test/DocumentVectorPage');
 // 命名导出需要通过 .then(m => ({ default: m.X })) 适配 React.lazy 的 default 导入约定
-const KnowledgeBaseManager = React.lazy(() =>
-  import('./components/KnowledgeBase/KnowledgeBaseManager').then(m => ({ default: m.KnowledgeBaseManager }))
-);
-const CreationCenter = React.lazy(() =>
-  import('./components/Chat/CreationCenter').then(m => ({ default: m.CreationCenter }))
-);
-const PromptManagement = React.lazy(() => import('./components/PromptManagement/PromptManagement'));
-const AgentCenter = React.lazy(() => import('./components/AgentCenter/AgentCenter'));
+const loadKnowledgeBaseManager = () =>
+  import('./components/KnowledgeBase/KnowledgeBaseManager').then(m => ({ default: m.KnowledgeBaseManager }));
+const loadCreationCenter = () =>
+  import('./components/Chat/CreationCenter').then(m => ({ default: m.CreationCenter }));
+const loadPromptManagement = () => import('./components/PromptManagement/PromptManagement');
+const loadAgentCenter = () => import('./components/AgentCenter/AgentCenter');
+
+const Dashboard = React.lazy(loadDashboard);
+const WorldBookManager = React.lazy(loadWorldBookManager);
+const AvatarManager = React.lazy(loadAvatarManager);
+const CharacterManager = React.lazy(loadCharacterManager);
+const Settings = React.lazy(loadSettings);
+const MemoryChatManager = React.lazy(loadMemoryChatManager);
+const CreativeManager = React.lazy(loadCreativeManager);
+const DocumentVectorPage = React.lazy(loadDocumentVectorPage);
+const KnowledgeBaseManager = React.lazy(loadKnowledgeBaseManager);
+const CreationCenter = React.lazy(loadCreationCenter);
+const PromptManagement = React.lazy(loadPromptManagement);
+const AgentCenter = React.lazy(loadAgentCenter);
+
+/**
+ * 空闲预取顺序（按实际使用频次排序）：首屏（dashboard）已加载，故不列入。
+ * 预取只下载/解析 chunk，不挂载组件，不改变任何页面行为。
+ */
+export const routePreloaders: Array<() => Promise<unknown>> = [
+  loadCreationCenter,
+  loadCharacterManager,
+  loadWorldBookManager,
+  loadSettings,
+  loadAvatarManager,
+  loadMemoryChatManager,
+  loadKnowledgeBaseManager,
+  loadPromptManagement,
+  loadCreativeManager,
+  loadAgentCenter,
+  loadDocumentVectorPage
+];
 
 export interface RouteConfig {
   /** 唯一 key，与 uiStore.activeTab 对应 */

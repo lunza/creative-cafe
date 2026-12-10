@@ -10,14 +10,19 @@
  *
  * 性能优化：
  * - 预览图懒加载（`<img loading="lazy">`）
- * - loraList 缓存于 ref，endpoint 未变化时不重复请求
  * - useMemo 计算过滤后列表（搜索 + 分类）
+ *
+ * [2026-10-28] 【重点标记】已移除「按 endpoint 缓存列表」逻辑：Forge 运行中新放入
+ * 的 LoRA 不会出现在旧列表里，缓存会让它在整个应用生命周期内都选不到。
+ * 现改为每次打开弹窗都请求（主进程会先 refresh-loras 重扫目录）。
  *
  * UI 风格：暗色主题 + inline styles + 项目 CSS 变量，参照 ExpressionGenerateModal / AssetManagerModal。
  */
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Modal, Input, Select, Tag, Tooltip, Spin, Slider, Button, Popover } from 'antd';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { Input, Select, Tag, Tooltip, Spin, Slider, Button, Popover } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { PictureOutlined, CloseOutlined, SearchOutlined } from '@ant-design/icons';
 
 // ==================== 类型定义 ====================
@@ -70,9 +75,6 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
   /** 图片加载失败的 LoRA name 集合（用于显示灰色占位） */
   const [failedImages, setFailedImages] = useState<Set<string>>(new Set());
 
-  // ====== Cache ref（endpoint 未变化时不重复请求） ======
-  const loraCacheRef = useRef<{ endpoint: string; loras: LoraModel[] } | null>(null);
-
   // ====== 获取 LoRA 列表 ======
   const fetchLoras = useCallback(async (ep: string) => {
     setLoading(true);
@@ -81,7 +83,6 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
       const result = await window.electronAPI.lora.list(ep);
       if (result?.success && Array.isArray(result.loras)) {
         setLoraList(result.loras);
-        loraCacheRef.current = { endpoint: ep, loras: result.loras };
       } else {
         setLoraList([]);
         setError(result?.error || '获取 LoRA 列表失败');
@@ -105,14 +106,8 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
       setFailedImages(new Set());
 
       if (endpoint) {
-        const cache = loraCacheRef.current;
-        if (cache && cache.endpoint === endpoint) {
-          // 缓存命中，直接使用，不重复请求
-          setLoraList(cache.loras);
-          setError(null);
-        } else {
-          fetchLoras(endpoint);
-        }
+        // [2026-10-28] 每次打开都重新拉取：Forge 可能在运行期间新增了 LoRA 文件
+        fetchLoras(endpoint);
       } else {
         // endpoint 为空，无法获取列表
         setLoraList([]);
@@ -139,7 +134,12 @@ const LoraSelectModal: React.FC<LoraSelectModalProps> = ({
     const kw = searchKeyword.trim().toLowerCase();
     return loraList.filter((l) => {
       if (selectedCategory !== ALL_CATEGORY && l.category !== selectedCategory) return false;
-      if (kw && !l.name.toLowerCase().includes(kw)) return false;
+      if (kw) {
+        // [2026-10-28] 文件名常为 adapter_model 之类的通用名，搜索需覆盖别名与路径，
+        // 否则用户按目录名（如 Qwen）搜索时永远搜不到。
+        const haystack = `${l.name} ${l.alias} ${l.path}`.toLowerCase();
+        if (!haystack.includes(kw)) return false;
+      }
       return true;
     });
   }, [loraList, searchKeyword, selectedCategory]);

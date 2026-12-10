@@ -213,6 +213,31 @@ export const MODEL_SERIES_PRESETS: ModelSeriesPreset[] = [
     },
   },
   {
+    id: 'hemmingway',
+    label: 'Hemmingway-1（写作·日常消息）',
+    tooltip:
+      'Hemmingway-1（27B 写作微调，基于 Qwen3.8-27B）：权重自带 generation_config.json 官方值 ' +
+      'temperature=1.0, top_k=20, top_p=0.95；其余字段按 Qwen 全局规则补 min_p=0, presence_penalty=0, ' +
+      'rep_pen=1.0, DRY 关闭（官方未推荐）。' +
+      '⚠ 该微调目标为「直接给出正文，不加前言/多套方案」，与思考模式冲突：应用后请求级关闭思考 ' +
+      '（chat_template_kwargs.enable_thinking=false），否则思考 token 会挤压正文并降低指令遵从。' +
+      '来源：huggingface.co/Altworld/Hemmingway-1/generation_config.json + 模型卡（HemmingwayAI/Hemmingway-1）',
+    params: {
+      temperature: 1.0,
+      top_p: 0.95,
+      top_k: 20,
+      min_p: 0,
+      frequency_penalty: 0,
+      presence_penalty: 0,
+      repetition_penalty: 1.0,
+      dry_multiplier: 0,
+      dry_base: 1.75,
+      dry_allowed_length: 2,
+      no_repeat_ngram_size: 0,
+    },
+    thinking: 'off',
+  },
+  {
     id: 'generic',
     label: '通用/其他',
     tooltip: '应用默认基线（temperature=0.7, top_p=0.95, top_k=40, min_p=0，DRY 0.4 防重复）。无官方来源，适合未收录系列',

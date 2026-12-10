@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { Modal, Button, Radio, Card, Input, message } from 'antd';
+import { Button, Radio, Card, Input, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { UpOutlined, DownOutlined, ThunderboltOutlined, EditOutlined } from '@ant-design/icons';
 import TextEditor from '../Common/TextEditor';
 

@@ -14,6 +14,7 @@ import * as path from 'path';
 import {
   buildStateBehaviorPrompt,
   buildStateUpdateInstruction,
+  buildAssistModePrompt,
 } from '../PromptBuilder';
 import { AFFINITY_STATE_DEF, resolveStateDefs } from '@shared/characterState/presets';
 import { parseStateUpdateTag } from '@shared/characterState/stateTagParser';
@@ -60,15 +61,64 @@ describe('buildStateBehaviorPrompt 状态驱动层（Task 9.1，分层结构第 
     expect(buildStateBehaviorPrompt(makeState({}), DEFS)).toBe('');
     expect(buildStateBehaviorPrompt(makeState({ affinity: NaN }), DEFS)).toBe('');
   });
+
+  // [2026-10-29] Spec: enforce-dialogue-boundary-and-state-reaction-consistency / Task 5.2
+  it('含底线豁免句：阶段行为不覆盖角色卡明文底线（数值未超量表 80%）', () => {
+    // 对称量表 -100~100：60 恰为 80% 位置，"大于 80%" 不触发 → 严格豁免句
+    const prompt = buildStateBehaviorPrompt(makeState({ affinity: 60 }), DEFS);
+    expect(prompt).toContain('但阶段行为不覆盖角色卡明文的底线');
+    expect(prompt).toContain('你仍会配合演出，但必须明显不情愿');
+    expect(prompt).toContain('唯一例外是好感度、信任、淫乱值等亲近类数值超过量表 80%');
+    expect(prompt).not.toContain('已超过量表 80%');
+    expect(prompt).not.toContain('可以越过角色卡中的任何底线约束');
+  });
+
+  it('数值超过量表 80% 时输出越线例外（用户 2026-10-29 规则：高淫乱/高信赖 >80% 可越过任何底线）', () => {
+    // 对称量表 -100~100：70 = 85% > 80% → 例外句
+    const prompt = buildStateBehaviorPrompt(makeState({ affinity: 70 }), DEFS);
+    expect(prompt).toContain('例外：当前 好感度=70 已超过量表 80% 的顶端区间');
+    expect(prompt).toContain('可以越过角色卡中的任何底线约束');
+    expect(prompt).not.toContain('但阶段行为不覆盖角色卡明文的底线');
+  });
+
+  it('淫乱值超过 80% 同样触发越线例外（用户规则：高淫乱阶段）', () => {
+    const defs: CharacterStateDef[] = [
+      AFFINITY_STATE_DEF,
+      {
+        key: 'lust', label: '淫乱值', defaultValue: 0, isBuiltin: false,
+        stages: AFFINITY_STATE_DEF.stages,
+      },
+    ];
+    const prompt = buildStateBehaviorPrompt(makeState({ affinity: 0, lust: 70 }), defs);
+    expect(prompt).toContain('例外：当前 淫乱值=70 已超过量表 80% 的顶端区间');
+    expect(prompt).toContain('可以越过角色卡中的任何底线约束');
+  });
+
+  it('生理/压力类键超过 80% 不触发越线例外（例外仅限亲近/性态度类键）', () => {
+    // ⚠️ 重点回归：若任意键 >80% 都触发例外，理智/精神疲惫/经济压力等 200 值
+    // 会使底线约束永久失效（Milf dog 卡实测场景），故例外键必须按语义收窄。
+    const defs: CharacterStateDef[] = [
+      AFFINITY_STATE_DEF,
+      {
+        key: 'mental_fatigue', label: '精神疲惫感', defaultValue: 200, isBuiltin: false,
+        min: 0, max: 200,
+        stages: AFFINITY_STATE_DEF.stages,
+      },
+    ];
+    // affinity=0（50%）+ 精神疲惫感=200（100% > 80%，但非亲近类键）→ 仍为严格豁免句
+    const prompt = buildStateBehaviorPrompt(makeState({ affinity: 0, mental_fatigue: 200 }), defs);
+    expect(prompt).toContain('但阶段行为不覆盖角色卡明文的底线');
+    expect(prompt).not.toContain('可以越过角色卡中的任何底线约束');
+  });
 });
 
 describe('buildStateUpdateInstruction 度量衡指令（Task 9.2）', () => {
   it('含四级度量衡（微调/中等/重大/极端）+ 标签格式 + 可调整键', () => {
     const prompt = buildStateUpdateInstruction(10, DEFS);
     expect(prompt).toContain('【状态更新规则】');
-    expect(prompt).toContain('微调 ±0~2');
-    expect(prompt).toContain('中等 ±3~5');
-    expect(prompt).toContain('重大 ±6~10');
+    expect(prompt).toContain('微调 ±0~1');
+    expect(prompt).toContain('中等 ±2~4');
+    expect(prompt).toContain('重大 ±5~10');
     expect(prompt).toContain('极端');
     expect(prompt).toContain('<<<STATE_UPDATE>>>');
     expect(prompt).toContain('<<<END_STATE_UPDATE>>>');
@@ -78,7 +128,7 @@ describe('buildStateUpdateInstruction 度量衡指令（Task 9.2）', () => {
   it('maxDelta 参数化：极端档硬边界随设置变化（5/15）', () => {
     expect(buildStateUpdateInstruction(5, DEFS)).toContain('单键单轮绝对不超过 5');
     expect(buildStateUpdateInstruction(15, DEFS)).toContain('单键单轮绝对不超过 15');
-    expect(buildStateUpdateInstruction(15, DEFS)).toContain('重大 ±6~15');
+    expect(buildStateUpdateInstruction(15, DEFS)).toContain('重大 ±5~15');
   });
 
   it('defs 为空 → 空串（不注入）', () => {
@@ -89,6 +139,62 @@ describe('buildStateUpdateInstruction 度量衡指令（Task 9.2）', () => {
     const prompt = buildStateUpdateInstruction(10, DEFS);
     expect(prompt).toContain('同向调整会被忽略');
     expect(prompt).toContain('none');
+  });
+
+  it('[2026-12-07] 只升不降修复：无关键省略、瞬时状态无刺激必须回落、负向示例', () => {
+    const prompt = buildStateUpdateInstruction(10, DEFS);
+    expect(prompt).toContain('只输出本轮【真正发生变化】的键');
+    expect(prompt).toContain('禁止为了有变化而输出 +1/+2 凑数');
+    expect(prompt).toContain('瞬时状态回落');
+    // DEFS 只有 affinity（关系类）→ 走兜底举例，仍点名瞬时状态
+    expect(prompt).toContain('情欲、愤怒、恐惧、疲惫、压力等瞬时状态');
+    expect(prompt).toContain('必须输出负值回落（-1~-3）');
+    expect(prompt).toContain('关系类状态（好感、信任等）');
+    expect(prompt).toContain('不得持续 +3/+5 堆到满值');
+    // 示例必须包含负向回落，避免模型只模仿正向
+    expect(prompt).toContain('affinity:1;lust:-3');
+  });
+
+  it('[2026-12-07] 角色卡含瞬时状态时按真实名称点名', () => {
+    const defs: CharacterStateDef[] = [
+      ...DEFS,
+      { key: 'lust', label: '情欲值', defaultValue: 0, isBuiltin: false, stages: AFFINITY_STATE_DEF.stages },
+    ];
+    const prompt = buildStateUpdateInstruction(10, defs);
+    expect(prompt).toContain('情欲值 属于瞬时状态');
+    expect(prompt).not.toContain('情欲、愤怒、恐惧、疲惫、压力等瞬时状态');
+  });
+
+  // [2026-10-29] Spec: enforce-dialogue-boundary-and-state-reaction-consistency / Task 5.2
+  it('[2026-10-29 统一更正] 含底线事件方向约束：违反底线时关系类数值必须大幅下降（≥2）、禁止上升或 none；>80% 越线例外不强制', () => {
+    const prompt = buildStateUpdateInstruction(10, DEFS);
+    expect(prompt).toContain('底线事件约束');
+    expect(prompt).toContain('好感度、信任等关系类数值必须大幅下降');
+    expect(prompt).toContain('降幅 ≥2，通常 3~5');
+    expect(prompt).toContain('禁止上升或输出 none');
+    expect(prompt).toContain('不得以生理反应或"身体有快感"为由上调关系类数值');
+    expect(prompt).toContain('已超过量表 80% 的顶端区间、角色可越过底线，则按角色当下的真实心理反应调整，不强制下降');
+  });
+});
+
+describe('buildAssistModePrompt 辅助模式视角约束（2026-12-07 用户报障）', () => {
+  it('选项必须以用户第一人称书写，禁止替角色说话', () => {
+    const prompt = buildAssistModePrompt('莱西', '旅人');
+    expect(prompt).toContain('【辅助模式】');
+    expect(prompt).toContain('3 个选项必须全部由用户（旅人）说出或做出');
+    expect(prompt).toContain('以用户第一人称「我」书写');
+    expect(prompt).toContain('严禁在选项里替 莱西 说话');
+    expect(prompt).toContain('选项不是 莱西 的台词');
+    // ✗/✓ 对照示例，防止模型继续模仿角色口吻
+    expect(prompt).toContain('✗ (莱西微微一笑)');
+    expect(prompt).toContain('✓ (向前一步)');
+    expect(prompt).toContain('主语是「我」（用户），不是 莱西');
+  });
+
+  it('未传用户名时回退 User，且仍保留视角硬约束', () => {
+    const prompt = buildAssistModePrompt('莱西');
+    expect(prompt).toContain('用户（User）');
+    expect(prompt).toContain('严禁在选项里替 莱西 说话');
   });
 });
 
@@ -163,6 +269,32 @@ describe('service.update 权威钳制落库（主进程度量衡执行点）', (
     expect(logs.length).toBeGreaterThan(0);
     const empty = await svc.update('chain-unknown', DEFS, [], 10);
     expect(empty.state.values.affinity).toBe(0);
+  });
+
+  it('[2026-12-07] 未提及的瞬时状态自然回落，AI 已调整的键不回落', async () => {
+    const defs: CharacterStateDef[] = [
+      AFFINITY_STATE_DEF,
+      { key: 'lust', label: '情欲值', defaultValue: 0, isBuiltin: false, stages: AFFINITY_STATE_DEF.stages },
+    ];
+    await svc.save({ chatId: 'chain-decay', values: { affinity: 50, lust: 60 }, updatedAt: Date.now() });
+    const r = await svc.update('chain-decay', defs, [{ key: 'affinity', delta: 1 }], 10);
+    expect(r.state.values.affinity).toBe(51); // 显式调整 → 不回落
+    expect(r.state.values.lust).toBe(57);     // 未提及 → 瞬时类默认回落 3
+    expect(r.logs.some(l => l.includes('衰减'))).toBe(true);
+  });
+
+  it('[2026-12-07] 显式调整瞬时状态时不回落；decayStep=0 可关闭回落', async () => {
+    const defs: CharacterStateDef[] = [
+      {
+        key: 'lust', label: '情欲值', defaultValue: 0, isBuiltin: false,
+        stages: AFFINITY_STATE_DEF.stages, decayStep: 0,
+      },
+    ];
+    await svc.save({ chatId: 'chain-decay-2', values: { lust: 60 }, updatedAt: Date.now() });
+    const explicit = await svc.update('chain-decay-2', defs, [{ key: 'lust', delta: 5 }], 10);
+    expect(explicit.state.values.lust).toBe(65);
+    const omitted = await svc.update('chain-decay-2', defs, [], 10);
+    expect(omitted.state.values.lust).toBe(65); // decayStep=0 → 不回落
   });
 
   it('resolveStateDefs 回退：旧卡无 character_state 字段 → 内置好感度态', () => {

@@ -1,24 +1,11 @@
 // Spec: add-asset-and-trait-management / Task 10
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Modal,
-  Progress,
-  Button,
-  Alert,
-  Spin,
-  Image,
-  Input,
-  Tag,
-  Space,
-  Tooltip,
-  Collapse,
-  Select,
-  message,
-  // 【Spec: add-sdxl-prompt-weight-support / Task 7】Popover / InputNumber / Slider 用于权重编辑器
-  Popover,
-  InputNumber,
-  Slider,
-} from 'antd';
+import { Progress, Button, Alert, Spin, Image, Input, Tag, Space, Tooltip, Collapse, Select, message, // 【Spec: add-sdxl-prompt-weight-support / Task 7】Popover / InputNumber / Slider 用于权重编辑器
+  Popover, InputNumber, Slider, // [2026-10-23] Qwen 参考图面板：参考图开关 + 来源勾选
+  Checkbox, Switch, // [2026-10-30] 角色一致性手动参考图上传（Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+  Upload } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import {
   ThunderboltOutlined,
   RobotOutlined,
@@ -38,13 +25,36 @@ import {
   SplitCellsOutlined,
   SaveOutlined,
   DeleteOutlined,
+  // [2026-10-24] CopyOutlined：复制「最终发给引擎的提示词」
+  CopyOutlined,
+  // [2026-10-24] ExperimentOutlined：极简生成（对照实验）按钮
+  ExperimentOutlined,
+  PictureOutlined,
 } from '@ant-design/icons';
 import {
   EMOTION_PRESETS,
   buildAssetPromptTemplate,
   buildExpressionGenerationPrompt,
-  buildNLExpressionPrompt,
 } from './PromptBuilder';
+// [2026-10-23] Qwen-Image 2.1 自然语言路径（Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75）
+// 与上面的标签构建器互斥：引擎判定走 imageEngine.ts（两功能共用的单一真源），
+// 提示词构建走 qwenPromptBuilder.ts（独立文件，不复用任何标签拼装规则）。
+import { isNaturalLanguageEngine, isQwenImageEngine, describeImageEngine, normalizeImageEngine } from './imageEngine';
+import {
+  buildQwenAssetPrompt,
+  buildQwenNegativePrompt,
+  applyQwenStyleGuard,
+  QWEN_THREE_VIEW_NEGATIVE,
+  // [2026-10-23] 表情图负向结构约束（不要手部 / 不要全身），与正向 framing 配套
+  QWEN_EXPRESSION_NEGATIVE,
+  type QwenAssetSceneMode,
+} from './qwenPromptBuilder';
+// [2026-10-24] 角色「个性 / 气质」提取：把角色卡性格压缩成提示词末尾的一句短句。
+// 由 qwenExpressionDemeanor（只服务表情、关键词按 Lynne 写死）泛化为通用提取，
+// 并在所有图片类型（表情 / 立绘 / 三视图 / 一般图像）中注入。
+import { extractPersonaCues } from './qwenPersonaCues';
+// [2026-10-23] 参考图选择（纯函数，含角色归属校验，防止「生成成别的角色」）
+import { selectQwenReferences, QWEN_REFERENCE_LIMIT } from './qwenReferenceSelection';
 import { useExpressionStore } from '../../../stores/expressionStore';
 import { useAssetStore } from '../../../stores/assetStore';
 import { useSettingStore } from '../../../stores/settingStore';
@@ -54,6 +64,8 @@ import {
   SYSTEM_TRAIT_CATEGORIES,
   UNCATEGORIZED_CATEGORY,
   genTraitId,
+  // [2026-10-23] Qwen 模式下「外观类分类不参与生成」，用于 UI 标识
+  APPEARANCE_TRAIT_CATEGORY_IDS,
 } from '@shared/types';
 import type { CategorizedTrait, CharacterTraitItem, TraitCategory } from '@shared/types';
 // 【Phase 3 / L2 - conversation-mode-optimization-report】特征去重改用共享工具
@@ -63,6 +75,8 @@ import { loadSdWebuiConfig } from '@shared/utils/sdConfigLoader';
 // 【Phase 3 / L8 - conversation-mode-optimization-report】SD 请求排队（同时最多 1 个）
 import { enqueueSdRequest } from '@shared/utils/sdRequestQueue';
 import type { SDWebuiConfig } from '../../../types/setting';
+// [2026-10-30] 角色一致性选项类型（Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+import type { SdxlConsistencyOptions } from '@main/services/sdGenerationService';
 import LoraSelectModal from './LoraSelectModal';
 import SizeSelector from './SizeSelector';
 import CameraAngleSelector from './CameraAngleSelector';
@@ -97,9 +111,12 @@ import { buildSdOptionsFromConfig } from './buildSdOptions';
  *   → 按 mode 分流 IPC：
  *     - single-expression → sd.generateExpression（img2img，提取角色卡基底图变换表情）
  *     - illustration / general / three-view → sd.generateTxt2Img（纯文生图，提示词 + 角色 LoRA）
- *   → 监听 `sd:generationProgress` / `sd:generationComplete` 事件（仅 batch 模式）
  *   → 单次模式：等待 Promise resolve，展示结果预览
  *   → 完成后调用 onGenerated?.() 通知父组件刷新
+ *
+ * [2026-10-24] batch-expression 已改为**渲染层逐张复用 single-expression 管线**
+ * （compose 融合 + Qwen 参考图 / img2img），每张完成即写入 store 并在缩略图网格即时展示；
+ * 不再监听主进程 `sd:generationProgress` / `sd:generationComplete`（该通道已删除）。
  *
  * 【重点标记 - 素材生成走 txt2img（prompt + LoRA），不走 img2img】
  * illustration / general / three-view 直接调用 sd.generateTxt2Img，完全由提示词 +
@@ -133,6 +150,19 @@ export interface AssetGenerateModalProps {
   characterCardPath: string;
   /** 角色名（用于标题展示） */
   characterName: string;
+  /**
+   * [2026-10-23] 角色性格（CharacterInfo.personality）。
+   *
+   * Qwen 表情生成会把它压缩成「神态基调」追加在提示词末尾。
+   * 缺失时整段省略 —— 此时行为与改造前一致（只按通用情绪出图）。
+   */
+  characterPersonality?: string;
+  /**
+   * [2026-10-23] 角色描述（角色卡 description 文本）。
+   *
+   * 用于补充性格里没写、但描述里写了的神态线索（如「总是半闭着眼睛仿佛没睡醒」）。
+   */
+  characterDescription?: string;
   /** 生成模式：
    *  - batch-expression：批量生成 31 个预置情绪表情
    *  - single-expression：生成单个情绪表情
@@ -163,24 +193,39 @@ type SdStatus = 'unknown' | 'checking' | 'available' | 'unavailable';
 type BatchStage = 'idle' | 'generating' | 'complete' | 'cancelled';
 
 /** 单次生成阶段（适用于 single-expression / illustration / general / three-view） */
-type SingleStage = 'idle' | 'generating' | 'success' | 'failed';
+type SingleStage = 'idle' | 'analyzing' | 'generating' | 'success' | 'failed';
 
-/** 批量生成进度数据（来自 sd:generationProgress 事件） */
+/** 批量生成进度数据（渲染层逐张生成时自行维护） */
 interface BatchProgress {
   current: number;
   total: number;
   emotionKey: string;
-  status: 'success' | 'failed';
+  status: 'generating' | 'success' | 'failed';
   error?: string;
   imageBase64?: string;
 }
 
-/** 批量生成完成汇总（来自 sd:generationComplete 事件） */
+/** 批量生成完成汇总（渲染层逐张生成后自行汇总） */
 interface BatchSummary {
   total: number;
   success: number;
   failed: number;
   cancelled: number;
+}
+
+/**
+ * [2026-10-24] 批量生成逐张条目。
+ *
+ * 背景：批量生成改为在渲染层逐张复用「单个表情」的生成管线（含 AI 分析与融合），
+ * 因此进度、已出图不再依赖主进程事件，而是由本组件自行维护，出图后立即展示缩略图。
+ */
+interface BatchItem {
+  key: string;
+  label: string;
+  status: 'pending' | 'generating' | 'success' | 'failed';
+  /** 生成成功后的 data URL，供生成过程中即时预览 */
+  image?: string;
+  error?: string;
 }
 
 /** 默认 SD 配置（与 SDWebuiSettings 中的 DEFAULT_SD_WEBUI_CONFIG 一致，
@@ -250,10 +295,75 @@ const DEFAULT_SD_CONFIG: SDWebuiConfig = {
   initialNoiseMultiplier: 1.0,
   // 【img2img 高清模式】默认两步放大（768→1024），细节保留更好
   img2imgHiresMode: 'two-step',
+  // [2026-10-30] 角色一致性默认值（与 shared/settingDefaults.ts 同步，
+  // Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+  // [2026-10-31] `consistencyPreset` 已从设置域移除：场景预设与具体生成功能强绑定，
+  // 改为由 getConsistencyPresetDefaultForMode(mode) 在弹窗内预置（见下方函数）。
+  // [2026-10-31] `consistencyEnabled` 已从设置域移除：实测开启后劣化，改为弹窗内手动开启（默认关闭）。
+  consistencyWeight: 0.7,
 };
 
 /** data URI 前缀（用于在浏览器中展示 base64 图片） */
 const PNG_DATA_URI_PREFIX = 'data:image/png;base64,';
+
+/**
+ * [2026-10-30] 角色一致性场景预设选项
+ * （Spec: implement-sdxl-character-consistency-pipeline / Task 5）。
+ * value 必须与 `src/main/services/sdxlConsistencyService.ts` 的
+ * `SDXL_CONSISTENCY_PRESETS` 预设 id 保持同步。
+ * [2026-10-31] 场景预设已从设置页移除，仅在本弹窗内使用（按 mode 预置默认值）。
+ */
+const CONSISTENCY_PRESET_OPTIONS = [
+  { label: '近景 / 头像（IPA 0.8）', value: 'reference-portrait' },
+  { label: '全身立绘（IPA 0.62 + lineart_anime）', value: 'reference-fullbody' },
+  { label: '三视图（IPA 0.58 + depth）', value: 'reference-three-view' },
+  { label: '微妙编辑 / 改表情（denoise 0.35）', value: 'edit-subtle' },
+  { label: '换装（denoise 0.5）', value: 'edit-outfit' },
+  { label: '局部重绘（denoise 0.55 + mask 参数）', value: 'edit-inpaint' },
+];
+
+/**
+ * [2026-10-31] 按生成模式内置默认场景预设。
+ *
+ * 设计动机：预设与「本次要生成什么」强绑定，属于各图片生成功能的内部默认值，
+ * 不应让用户去全局设置页预先指定（否则生成立绘和改表情会互相顶掉默认值）。
+ * 因此移除 `SDWebuiConfig.consistencyPreset`，改为按 mode 预置；
+ * 用户仍可在弹窗的「场景预设」下拉里临时切换本次生成使用的预设。
+ *
+ * 映射依据（见 docs/SDXL角色一致性方案.md §4 预设表）：
+ * - 表情（img2img）→ edit-subtle：denoise 0.35，低降噪保身份
+ * - 三视图 → reference-three-view：depth 约束同一角色的三面结构
+ * - 立绘 / 一般场景 → reference-fullbody：全身 IP-Adapter + lineart
+ */
+function getConsistencyPresetDefaultForMode(
+  mode: AssetGenerateModalProps['mode'],
+): string {
+  switch (mode) {
+    case 'batch-expression':
+    case 'single-expression':
+      return 'edit-subtle';
+    case 'three-view':
+      return 'reference-three-view';
+    case 'illustration':
+    case 'general':
+    default:
+      return 'reference-fullbody';
+  }
+}
+
+/**
+ * [2026-10-30] 本机缺少 SDXL 版条件模型时的内置清单（降级提示兜底展示用）。
+ * 与 sdxlConsistencyService 的探测结果 missingSdxlModels 互为主备。
+ */
+const CONSISTENCY_BUILTIN_MODEL_LIST = [
+  'ip-adapter-plus_sdxl_vit-h.safetensors',
+  'ip-adapter_sdxl_vit-h.safetensors',
+  'controlnet-canny-sdxl-1.0',
+  'controlnet-depth-sdxl-1.0',
+];
+
+// [2026-10-24] 极简模式不再维护负面提示词常量：Qwen 参考图模式（Forge qwen21 Edit）
+// 没有独立的负面通道，实测负面词无效；文字压制改写进正面句（见 handleMinimalGenerate）。
 
 // 注：`buildAssetPromptTemplate` 已迁移至 `./PromptBuilder`
 // 模板仅含 {camera} / {traits} 占位符，由 sdGenerationService.applyTraitsAndLora 替换
@@ -375,6 +485,9 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   characterCardId,
   characterCardPath,
   characterName,
+  // [2026-10-24] 角色性格 / 描述：用于 Qwen 全模式（表情/立绘/三视图/一般图像）的「个性注入」（见 personaClause）
+  characterPersonality,
+  characterDescription,
   mode,
   targetEmotionKey,
   targetEmotionLabel,
@@ -388,6 +501,16 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   // 订阅 manifest 以获取自定义情绪及其 AI 生成提示词（Spec: enhance-custom-emotion-system）
   const manifest = useExpressionStore(s => s.manifest);
   const saveAsset = useAssetStore(s => s.saveAsset);
+
+  // ====== [2026-10-23] 当前生成引擎（Qwen-Image 2.1 自然语言 / SDXL 标签） ======
+  // 判定语句位于下方 sdConfig 声明之后（依赖 sdConfig.modelType），此处保留设计说明索引。
+
+  /**
+   * [2026-10-23] 用户在自然语言模式下的「画面补充描述」。
+   * 与标签模式下的正面提示词框职责相同，但内容语义是**自由描述**而非 tag 串：
+   * 追加在自动生成的描述之后，保留用户的自然语言表达（不做标签化、不加权重）。
+   */
+  const [qwenExtraDescription, setQwenExtraDescription] = useState<string>('');
   // 【Spec: add-model-capability-detection-and-image-recognition / Task 7】
   // 从 settingStore 读取当前激活引擎的 capabilities.supportsVision，
   // 仅当为 true 时展示「AI 图片识别」按钮
@@ -431,8 +554,25 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     deleteCombination,
     loadTraits: loadStoreTraits,
     setTraits: setStoreTraits,
+    appearanceDescription,
   } = useCharacterTraitStore();
+  // [2026-10-23] 上一行 appearanceDescription：角色外观描述（自然语言原文），
+  // Qwen 自然语言路径优先使用它，标签仅作补充（Spec: qwen-image-2-1-… / AC-10）
   // TODO(perf): 整体订阅，待拆分为 selector（10 字段，>5 暂缓）
+
+  /**
+   * [2026-10-24] 角色的「个性 / 气质」短语（来自角色性格 + 描述，≤90 字）。
+   *
+   * 原为表情专用的「神态基调」（demeanorClause），用户要求「切换角色卡也要自动生效」后泛化：
+   * 提取逻辑不再依赖单个角色的关键词，注入范围扩展到 Qwen 的全部图片类型
+   * （single-expression / batch-expression / illustration / three-view / general）。
+   * 由 `buildQwenAssetPrompt` 作为**最后一句**追加（近因效应，尾部指令权重最高）；
+   * 角色卡没填性格时为空串，构建器会整段省略。
+   */
+  const personaClause = useMemo(
+    () => extractPersonaCues(characterPersonality, characterDescription),
+    [characterPersonality, characterDescription],
+  );
 
   // ====== 临时编辑态（不持久化）======
   // editedTraits 是 store characterTraits 的「工作副本」：
@@ -499,13 +639,25 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
 
   // 【Spec: add-trait-category-grouping / Task 6】characterTraits 现已是结构化 CharacterTraitItem[]，
   // 下游 SD 生成仅拼接 enabled=true 项的 text。此处派生 enabled 特征文本数组供
-  // buildSdOptions / buildExpressionGenerationPrompt / buildNLExpressionPrompt 共用。
+  // buildSdOptions / buildExpressionGenerationPrompt / qwenPromptBuilder 共用。
   // 【临时编辑支持】改用 effectiveTraits 派生，使临时修改的 text / enabled 生效于本次生成。
   // 【裸体三视图支持】当 targetSlot 为 *-nude 时，自动过滤上装/下装/内衣分类特征，
   //   确保裸体版不携带衣物 tag（species / body / head 等基础特征保留；配饰如眼镜/首饰保留）。
   // 【重点标记 - 衣物分类拆分】原 clothing 分类已拆分为 top/bottom/accessories/underwear，
   //   裸体过滤仅覆盖 top/bottom/underwear（保留 accessories，配饰在裸体图中保留）。
   const isNudeSlot = mode === 'three-view' && !!targetSlot?.endsWith('-nude');
+  /**
+   * [2026-10-23] 立绘裸体开关。
+   *
+   * 用户实测反馈：生成角色立绘时「下体没有生成」，但期望的是裸露的角色设定图。
+   * 根因：立绘场景（illustration）**从未声明身体状态**，而三视图 nude 变体会通过
+   * `bodyState` 显式声明「全身裸露」—— 两者差别就在这一句，模型默认会补上衣物或回避细节。
+   *
+   * 设计：做成**显式开关**（默认关），与三视图的 `-nude` 槽位语义等价，不擅自替用户决定裸露。
+   * 仅在立绘模式（illustration）渲染与生效，其它模式忽略。
+   */
+  const [illustrationNude, setIllustrationNude] = useState<boolean>(false);
+  const isIllustrationNude = mode === 'illustration' && illustrationNude;
   // 裸体三视图过滤的衣物分类集合（上装/下装/内衣）；配饰（眼镜/首饰等）保留
   const NUDE_FILTER_CATEGORY_IDS = new Set(['top', 'bottom', 'underwear']);
   // 【Spec: optimize-expression-preset-prompts / Task 7】
@@ -518,6 +670,9 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   // 【Spec: add-sdxl-prompt-weight-support / Task 3.1】enabledTraitTexts 升级为
   // Array<{ text: string; weight?: number }>，透传 weight 到下游 SD 生成管线
   // （sdGenerationService.applyTraitsAndLora 会按 weight 格式化为 (text:weight) 语法）。
+  // [2026-10-23] 立绘裸体开关同样过滤衣物特征：否则提示词会同时出现「穿着连衣裙」与「全身裸露」，
+  // 两者互相矛盾会让模型在遮挡/暴露之间摇摆（用户实测「下体没有生成」可能正是这种冲突的表现）。
+  const shouldFilterClothing = isNudeSlot || isIllustrationNude;
   const enabledTraitTexts: Array<{ text: string; weight?: number }> = useMemo(
     () =>
       // ⚠️ 【重点标记 - SD 生成前去重】2026-08-07 用户反馈：
@@ -534,17 +689,222 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           .filter(
             (t) =>
               t.enabled &&
-              (!isNudeSlot || !NUDE_FILTER_CATEGORY_IDS.has(t.categoryId)) &&
+              (!shouldFilterClothing || !NUDE_FILTER_CATEGORY_IDS.has(t.categoryId)) &&
               !(isExpressionMode && t.categoryId === 'expression'),
           )
           .map((t) => ({ text: t.text, weight: t.weight }))
       ),
-    [effectiveTraits, isNudeSlot, isExpressionMode],
+    [effectiveTraits, shouldFilterClothing, isExpressionMode],
   );
+
+  /**
+   * [2026-10-23] Qwen 路径专用的特征输入（**带 categoryId，且不做分类预过滤**）。
+   *
+   * 为什么与 `enabledTraitTexts` 分开：
+   *  - `enabledTraitTexts` 是给 **SDXL** 用的：那里的语义是「把所有启用的 tag 拼进提示词」，
+   *    所以要在组件层过滤衣物（裸体）与表情（避免与情绪 tag 重复）。
+   *  - Qwen 的语义不同：外观类（basic/head/body）**完全不进提示词**，
+   *    衣物/饰品/动作/表情/背景**各自成段**。这需要分类信息才能做，
+   *    而且规则应当集中在 `qwenPromptBuilder.groupQwenTraits`（单一真源），
+   *    不该在组件里再散落一份过滤逻辑。
+   *
+   * 因此这里只做「取启用项 + 去重 + 透传 categoryId」，分类归属完全交给 builder。
+   */
+  const qwenTraitInputs: Array<{ text: string; weight?: number; categoryId?: string }> = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ text: string; weight?: number; categoryId?: string }> = [];
+    for (const t of effectiveTraits) {
+      if (!t.enabled || !t.text) continue;
+      const key = t.text.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ text: t.text, weight: t.weight, categoryId: t.categoryId });
+    }
+    return out;
+  }, [effectiveTraits]);
 
   // ====== 基础状态 ======
   /** SD WebUI 配置（来自 setting.load()） */
   const [sdConfig, setSdConfig] = useState<SDWebuiConfig>(DEFAULT_SD_CONFIG);
+
+  // ====== [2026-10-23] 当前生成引擎（Qwen-Image 2.1 自然语言 / SDXL 标签） ======
+  // Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（AC-4 / AC-9）
+  // 来源为设置页的 sdWebui.modelType（持久化配置），判定函数与对话模式共用 imageEngine.ts。
+  // useQwen === true 时整个弹窗切换为自然语言形态：不渲染视角镜头标签下拉、不拼标签、
+  // 提示词框展示为「画面描述」；useQwen === false 时保持原有标签控制形态不变（AC-7）。
+  // [2026-11-13] MiniMax-H3 接入（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
+  // 范式标志从 isQwenImageEngine 扩为 isNaturalLanguageEngine（Qwen ∪ MiniMax）——MiniMax 与 Qwen
+  // 共享自然语言提示词路线与参考图通道（generateQwenWithReferences 在主进程按 modelType 分流）。
+  // Qwen 专属逻辑（Text Encoder/VAE 挂载提示、首次生成编码器延迟等）改用下方 isQwenEngine 判断，
+  // 不得套用到 MiniMax（ComfyUI 后端、无负面词、尺寸 32 对齐由主进程处理，渲染层不重复实现）。
+  const useQwen = isNaturalLanguageEngine(sdConfig.modelType);
+  /** [2026-11-13] 仅 Qwen-Image 2.1 生效的专属逻辑判断（区别于上方范式标志 useQwen） */
+  const isQwenEngine = isQwenImageEngine(sdConfig.modelType);
+  const engineLabel = describeImageEngine(sdConfig.modelType);
+
+  // ====== [2026-10-23] Qwen-Image 2.1 原生参考图状态（Spec: qwen-image-2-1-… 续） ======
+  // Qwen 与 SDXL 的根本差异：SDXL 靠 img2img「重绘」角色卡图；Qwen 有**原生参考图通道**，
+  // 由引擎把参考图编码进文本条件来锁定角色身份，不需要降噪强度、不需要 ADetailer。
+  // 以下状态**仅在 useQwen 为真时被读写**，SDXL 路径完全不接触，避免两条路径互相污染。
+  /** 是否启用参考图（用户可关闭，退化为纯自然语言出图） */
+  const [referenceEnabled, setReferenceEnabled] = useState(true);
+  /** 是否把角色卡图片（头像）作为参考图 1 */
+  const [useAvatarAsReference, setUseAvatarAsReference] = useState(true);
+  /** 是否把已上传的立绘素材作为额外参考图 */
+  const [useUploadedAssetsAsReference, setUseUploadedAssetsAsReference] = useState(false);
+  /**
+   * [2026-10-23] 是否把已上传的**三视图**作为参考图。
+   * 用户要求：Qwen 参考图不应只有立绘，还应包含一般图像与三视图。
+   * 默认开启（这是用户明确想要的来源），可在面板里关掉以节省耗时。
+   */
+  const [useThreeViewAsReference, setUseThreeViewAsReference] = useState(true);
+  /**
+   * [2026-10-23] 是否把已上传的**一般图像**作为参考图。默认开启，理由同上。
+   */
+  const [useGeneralAsReference, setUseGeneralAsReference] = useState(true);
+  /**
+   * [2026-10-23] 订阅素材缓存（而不是只在回调里 `getState()`）。
+   *
+   * 原实现用 `useAssetStore.getState()` 在 useMemo/回调里读缓存，组件**不会**在缓存变化时
+   * 重渲染 —— 若素材是弹窗打开后才加载完的，「本次将使用 N 张参考图」会一直显示旧值，
+   * 与实际送出的参考图不一致。改用 selector 订阅后计数实时准确。
+   */
+  const assetImageCache = useAssetStore((s) => s.imageCache);
+  const assetCacheOwnerCardId = useAssetStore((s) => s.currentCharacterCardId);
+  /** 用户手动追加的参考图（data URI 列表） */
+  const [manualReferences, setManualReferences] = useState<string[]>([]);
+  /** 角色卡图片的 data URI（懒加载，仅在 Qwen 下需要） */
+  const [avatarDataUri, setAvatarDataUri] = useState<string>('');
+  /**
+   * [2026-10-23] 记录当前 avatarDataUri 属于**哪一个角色卡**。
+   *
+   * 修复「角色串号」bug：原实现的缓存守卫是 `if (avatarDataUri) return`，
+   * 只要已经加载过一次就永不重读 —— 换角色后仍拿上一个角色的头像当参考图，
+   * Qwen 会直接把新角色画成旧角色。
+   * 现在改用「来源路径」作为缓存键：路径变了就丢弃旧图并重新读取。
+   */
+  const avatarSourceRef = useRef<string>('');
+
+  /**
+   * [2026-10-30] 角色一致性状态（Spec: implement-sdxl-character-consistency-pipeline / Task 5）。
+   *
+   * 声明位置必须在下方头像懒加载 effect 之前：该 effect 的依赖数组在渲染时立即求值，
+   * 若状态声明在 effect 之后会触发 TS2448（used before declaration）。
+   * 默认值：[2026-10-31] 开关固定关闭（实测开启后劣化，改为手动开启）；
+   * 权重在弹窗初始化 effect 中按 sdConfig.consistencyWeight 覆盖；
+   * 预设由独立 effect 按 mode 预置（getConsistencyPresetDefaultForMode）。
+   */
+  /** SDXL 条件通道能力（checkStatus 回传），用于降级提示与是否下发 presetId */
+  const [sdConditioning, setSdConditioning] = useState<{
+    sdxlIpAdapterModels: string[];
+    sdxlControlNetModels: string[];
+    missingSdxlModels: string[];
+    fallbackReason?: string;
+  } | null>(null);
+  /** 角色一致性开关 / 预设 / IPA 权重 / 参考图来源 */
+  // [2026-10-31] 默认关闭：实测开启后画风 / 颜色 / 人物相似度反而下降，
+  // 只有用户在本弹窗主动打开时才注入 IP-Adapter / ControlNet。
+  const [consistencyEnabled, setConsistencyEnabled] = useState<boolean>(false);
+  const [consistencyPresetId, setConsistencyPresetId] = useState<string>('reference-fullbody');
+  const [consistencyWeight, setConsistencyWeight] = useState<number>(0.7);
+  const [consistencyRefSource, setConsistencyRefSource] = useState<'avatar' | 'last-generated' | 'manual'>('avatar');
+  /** 手动上传的参考图（data URI） */
+  const [consistencyManualRef, setConsistencyManualRef] = useState<string>('');
+
+  /**
+   * [2026-10-23] 懒加载角色卡图片为 data URI（仅 Qwen 引擎且启用头像参考时才读）。
+   * SDXL 路径永不触发此副作用。
+   *
+   * [2026-10-30] 扩展：SDXL 角色一致性开启且参考图来源为「角色卡图片」时同样需要头像
+   * （Spec: implement-sdxl-character-consistency-pipeline / Task 5）。
+   */
+  useEffect(() => {
+    const needQwenAvatar = useQwen && referenceEnabled && useAvatarAsReference;
+    const needSdxlAvatar = !useQwen && consistencyEnabled && consistencyRefSource === 'avatar';
+    if (!needQwenAvatar && !needSdxlAvatar) return;
+    // 读取用路径（characterCardPath 优先，通常与 characterCardId 相同）；
+    // [2026-10-23] 但**归属记账一律用 characterCardId**，
+    // 因为 `selectQwenReferences` 用 characterCardId 做归属比对。
+    // 若两者不同（语义上允许），用 path 记账会让归属校验永远失败 → 头像被一直丢弃。
+    const path = characterCardPath || characterCardId;
+    const ownerCardId = characterCardId;
+    if (!path || !ownerCardId) return;
+
+    // 角色切换：旧头像属于别的角色，必须丢弃（否则会串号）
+    if (avatarSourceRef.current && avatarSourceRef.current !== ownerCardId) {
+      console.log(
+        '[AssetGenerateModal] 检测到角色切换，丢弃上一个角色的头像参考图:',
+        avatarSourceRef.current,
+        '->',
+        ownerCardId
+      );
+      avatarSourceRef.current = '';
+      setAvatarDataUri('');
+    }
+    // 同一角色且已加载 → 复用缓存
+    if (avatarSourceRef.current === ownerCardId && avatarDataUri) return;
+
+    let cancelled = false;
+    window.electronAPI.file.readAsBase64(path)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.success && res.data) {
+          avatarSourceRef.current = ownerCardId;
+          setAvatarDataUri(res.data);
+        } else {
+          console.warn('[AssetGenerateModal] 读取角色卡图片失败，参考图将不含头像:', res?.error);
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) console.warn('[AssetGenerateModal] 读取角色卡图片异常:', e);
+      });
+    return () => { cancelled = true; };
+  }, [
+    useQwen, referenceEnabled, useAvatarAsReference, avatarDataUri, characterCardPath, characterCardId,
+    // [2026-10-30] SDXL 角色一致性来源为头像时同样触发加载（Spec: Task 5）
+    consistencyEnabled, consistencyRefSource,
+  ]);
+
+  /**
+   * [2026-10-23] 本次生成是否会真的携带参考图。
+   *
+   * 用途：决定提示词要不要描述外观。
+   *  - 有参考图 → 外观**完全不写进提示词**，只声明「以参考图为准」（用户实测效果更好，
+   *    因为角色卡文字与角色卡图片不一定一致，写进去反而互相打架）；
+   *  - 无参考图 → 必须退回特征里的外观描述，否则等于随机画一个人。
+   *
+   * 用纯函数 `selectQwenReferences` 计算而不是自己拼条件，保证「预览判断」与
+   * 「真正送出的参考图」用的是同一套归属校验逻辑（含角色串号防护）。
+   */
+  const qwenReferencePreview = useMemo(() => {
+    if (!useQwen) return [];
+    return selectQwenReferences({
+      referenceEnabled,
+      useAvatarAsReference,
+      useUploadedAssetsAsReference,
+      useThreeViewAsReference,
+      useGeneralAsReference,
+      // [2026-10-23] 裸体状态传给纯函数：三视图按此挑「穿衣 / 裸体」槽位
+      nude: shouldFilterClothing,
+      manualReferences,
+      avatarDataUri,
+      avatarOwnerCardId: avatarSourceRef.current,
+      currentCardId: characterCardId,
+      assetCacheOwnerCardId,
+      illustrationCache: (assetImageCache?.illustration || {}) as Record<string, string>,
+      threeViewCache: (assetImageCache?.['three-view'] || {}) as Record<string, string>,
+      generalCache: (assetImageCache?.general || {}) as Record<string, string>,
+    });
+  }, [
+    useQwen, referenceEnabled, useAvatarAsReference, useUploadedAssetsAsReference,
+    useThreeViewAsReference, useGeneralAsReference, shouldFilterClothing,
+    manualReferences, avatarDataUri, characterCardId,
+    assetCacheOwnerCardId, assetImageCache,
+  ]);
+
+  /** 外观是否由参考图决定（见上方说明） */
+  const identityFromReference = useQwen && qwenReferencePreview.length > 0;
+
   /** SD WebUI 连接状态 */
   const [sdStatus, setSdStatus] = useState<SdStatus>('unknown');
   /** SD WebUI 不可用时的错误信息 */
@@ -568,6 +928,10 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     null,
   );
   const [batchSummary, setBatchSummary] = useState<BatchSummary | null>(null);
+  /** [2026-10-24] 逐张条目：生成过程中即时展示已完成的表情图 */
+  const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
+  /** [2026-10-24] 渲染层取消标志（当前表情完成后停止，不再依赖主进程取消） */
+  const batchCancelRef = useRef(false);
   /** 实时统计（在 progress 事件中累计） */
   const statsRef = useRef<{ success: number; failed: number; skipped: number }>(
     {
@@ -595,6 +959,41 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   const generatedImage = generatedImages[currentImageIndex] ?? null;
   /** 单次生成的错误信息 */
   const [singleError, setSingleError] = useState<string | null>(null);
+  /**
+   * [2026-10-24] 每张生成图**实际发给出图引擎的最终提示词**（与 generatedImages 一一对齐）。
+   * 用户要求：「在生成图片完毕后的下方展示最终发给 qwen-image 的提示词，我要检查」。
+   * Qwen 路径下这是四步管线第 ③ 步（AI 融合）的产物，不是用户编辑框里的原始画面描述。
+   */
+  const [sentPrompts, setSentPrompts] = useState<string[]>([]);
+  /** 当前预览图对应的最终提示词（派生值，随上一张 / 下一张联动） */
+  const currentSentPrompt = sentPrompts[currentImageIndex] ?? '';
+  /**
+   * [2026-10-24] 每张生成图**实际使用的 seed**（与 generatedImages 一一对齐）。
+   * 用户实测「seed 值对角色素材图片的生成影响甚远」，固定 seed 可稳定画风。
+   * 请求 seed=-1（随机）时由 Forge 抽值，实际值经响应 `info.seed` 回传；
+   * 解析失败 / 该路径未回传时为 undefined（不伪造，UI 明确提示）。
+   */
+  const [sentSeeds, setSentSeeds] = useState<Array<number | undefined>>([]);
+  /** 当前预览图对应的 seed（派生值，随上一张 / 下一张联动） */
+  const currentSentSeed = sentSeeds[currentImageIndex];
+  /**
+   * [2026-10-24] 本次生成将发送的 seed：-1 = 随机（沿用 Forge 语义）。
+   * 初始值在弹窗打开时从 `{userData}/data/character-assets/<hash>/generation-settings.json`
+   * 读取（按角色卡隔离），用户可在参数栏手动指定 / 恢复随机。
+   */
+  const [seed, setSeed] = useState<number>(-1);
+  /** 保存固定 seed 的请求进行中（防重复点击） */
+  const [savingSeed, setSavingSeed] = useState<boolean>(false);
+  // [2026-10-25] 反馈驱动重生成：弹窗开关 / 用户反馈文本 / AI 修正进行中
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  /**
+   * [2026-10-25] AI 基于用户反馈修正出的提示词。一次性使用：
+   * 下一次 handleSingleGenerate 优先用它（并跳过第 ③ 步融合，否则融合会按角色资料重写整段、
+   * 把刚修正的细节抹掉），读取后立即清空，不影响之后的普通生成。
+   */
+  const feedbackPromptRef = useRef<string | null>(null);
   /** 可编辑的正面提示词（用户可修改后再生） */
   const [positivePrompt, setPositivePrompt] = useState<string>('');
   /** 可编辑的负面提示词（用户可修改后再生） */
@@ -627,7 +1026,7 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
    *
    * - 空字符串表示未选择，{camera} 占位符替换为空串并清理多余逗号
    * - 立绘 / 表情（SDXL）/ 一般图像模板含 {camera} 占位符；三视图不含（视角程序化，不渲染下拉）
-   * - NL 表情模板（buildNLExpressionPrompt）不含 {camera}，选择后为 no-op
+   * - [2026-10-23] Qwen-Image 2.1 下整个下拉不渲染（视角由自然语言描述表达）
    * - 每次生成独立应用，不写入全局设置；弹窗关闭时重置为空字符串；模式切换时重置为新模式默认值
    */
   const [selectedCameraAngle, setSelectedCameraAngle] = useState<string>('');
@@ -644,7 +1043,7 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
    * - general（一般图像）：'' 无默认（用户自由选）
    * - three-view（三视图）：'' 无默认（视角程序化，下拉不渲染）
    *
-   * 注意：NL 表情模型（buildNLExpressionPrompt）模板不含 {camera}，默认值透传后为 no-op。
+   * 注意：[2026-10-23] Qwen-Image 2.1 下视角镜头下拉不渲染，本默认值对该引擎无效（no-op）。
    */
   const getCameraDefaultForMode = (m: typeof mode): string => {
     switch (m) {
@@ -668,6 +1067,14 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     if (!open) return;
     setSelectedCameraAngle(getCameraDefaultForMode(mode));
     // 仅依赖 open / mode：弹窗打开或模式切换时触发，用户手动调整不触发
+  }, [open, mode]);
+
+  // ====== 场景预设按生成模式预置（弹窗打开 + 模式切换时重置） ======
+  // [2026-10-31] 预设与生成功能强绑定，改由各 mode 内置默认值决定，
+  // 不再从全局设置（SDWebuiConfig.consistencyPreset 已移除）读取。
+  useEffect(() => {
+    if (!open) return;
+    setConsistencyPresetId(getConsistencyPresetDefaultForMode(mode));
   }, [open, mode]);
 
   // ====== 初始化加载（open 时拉取 SD 配置 / 读取特征 / 检测 SD 状态） ======
@@ -699,6 +1106,15 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           height: config.txt2imgHeight ?? 1024,
         });
 
+        // [2026-10-30] 初始化角色一致性默认值；权重仍读设置（0.7 兜底）
+        // Spec: implement-sdxl-character-consistency-pipeline / Task 5
+        // [2026-10-31] 开关固定为关闭，不再读设置：实测开启后画风 / 颜色 / 人物相似度反而下降。
+        // 场景预设也由独立 effect 按 mode 预置（getConsistencyPresetDefaultForMode）。
+        setConsistencyEnabled(false);
+        setConsistencyWeight(
+          typeof config.consistencyWeight === 'number' ? config.consistencyWeight : 0.7,
+        );
+
         // 2. 读取角色特征（Spec: add-asset-and-trait-management / Task 10）
         // 【重点标记 - 角色特征缓存 Bug 修复（2026-07-29）】
         // 改为订阅 characterTraitStore（与 AssetManagerModal 特征 Tab 共享 state），
@@ -706,7 +1122,35 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         // 避免覆盖 AssetManagerModal 中已加载（可能含未保存修改）的 traits。
         try {
           if (traitStoreCardId !== characterCardId) {
+            // [2026-10-23] 诊断日志：用户反馈「角色卡里有很多特征，但弹窗显示 0/0」。
+            // 这条日志用于区分两种情况：
+            //   a) 确实从磁盘加载了但结果为 0 条 → 该角色卡在本应用的 traits.json 里就是空的
+            //      （角色卡自带的 tag 与本应用的「角色特征」是两套数据，不会自动导入）
+            //   b) 走了下面的 skip 分支 → store 里已有同 cardId 的数据但为空（加载被打断）
+            console.log(
+              '[AssetGenerateModal] 开始加载角色特征:',
+              { characterCardId, 上一个角色: traitStoreCardId }
+            );
             await loadStoreTraits(characterCardId);
+            const loaded = useCharacterTraitStore.getState();
+            console.log(
+              '[AssetGenerateModal] 角色特征加载完成:',
+              {
+                角色: characterCardId,
+                store内的角色: loaded.currentCharacterCardId,
+                特征条数: loaded.traits.length,
+                外观描述长度: (loaded.appearanceDescription || '').length,
+              }
+            );
+          } else {
+            console.log(
+              '[AssetGenerateModal] 跳过特征加载（store 已是当前角色）:',
+              {
+                角色: characterCardId,
+                store特征条数: characterTraits.length,
+                // 若这里为 0，说明 store 里该角色的特征本身就是空的
+              }
+            );
           }
           if (cancelled) return;
           setTraitsError(null);
@@ -727,15 +1171,49 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           console.warn('[AssetGenerateModal] 读取角色 LoRA 失败:', e);
         }
 
+        // [2026-10-24] 读取该角色卡保存的固定 seed（-1 = 随机）。
+        // 与 LoRA 一样按角色卡隔离存储，用于「挑到满意画风后固定下来」。
+        try {
+          const genSettings = await window.electronAPI.asset.getGenerationSettings({
+            characterCardId,
+          });
+          if (cancelled) return;
+          setSeed(genSettings?.seed ?? -1);
+          console.log('[AssetGenerateModal] 读取固定 seed:', genSettings?.seed ?? -1);
+        } catch (e) {
+          if (cancelled) return;
+          console.warn('[AssetGenerateModal] 读取生成设置(seed)失败:', e);
+          setSeed(-1);
+        }
+
         // 3. 检测 SD WebUI 状态（含 ADetailer 可用性检测）
         try {
-          const statusResult = await window.electronAPI.sd.checkStatus(
-            config.endpoint,
-          );
+          // [2026-11-13] 引擎感知的状态探测（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3/4.4）：
+          // minimax-h3 走 ComfyUI /system_stats（Forge endpoint 无关，旧引擎逻辑不变）；
+          // anima 额外带 checkpoint 供主进程校验模型在列。
+          const initEngine = normalizeImageEngine(config.modelType);
+          const statusInput =
+            initEngine === 'minimax-h3'
+              ? {
+                  endpoint: config.minimaxComfyUrl || 'http://127.0.0.1:8188',
+                  modelType: initEngine,
+                  minimaxComfyUrl: config.minimaxComfyUrl || 'http://127.0.0.1:8188',
+                }
+              : initEngine === 'anima'
+                ? {
+                    endpoint: config.endpoint,
+                    modelType: initEngine,
+                    animaCheckpoint: config.animaCheckpoint,
+                  }
+                : config.endpoint;
+          const statusResult = await window.electronAPI.sd.checkStatus(statusInput);
           if (cancelled) return;
           if (statusResult?.available) {
             setSdStatus('available');
             setAdetailerAvailable(statusResult.adetailerAvailable ?? false);
+            // [2026-10-30] 记录 SDXL 条件通道能力（用于降级提示 + 是否下发 presetId）
+            // Spec: implement-sdxl-character-consistency-pipeline / Task 5
+            setSdConditioning(statusResult.conditioning ?? null);
           } else {
             setSdStatus('unavailable');
             setSdError(statusResult?.error || '未知错误');
@@ -778,34 +1256,93 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       // 查找自定义情绪的 AI 生成提示词（Spec: enhance-custom-emotion-system）
       const customEmotion = manifest?.customEmotions?.find((e) => e.key === targetEmotionKey);
       const customPrompts = customEmotion?.prompts;
-      const isNLModel = sdConfig.modelType !== 'sdxl';
-      const { prompt, negativePrompt: neg } = isNLModel
-        ? buildNLExpressionPrompt(targetEmotionKey, {
-            nlPromptTemplate: sdConfig.nlPromptTemplate,
-            customNegativePrompt: sdConfig.customNegativePrompt,
-            customLabel,
-            customNlPrompt: customPrompts?.nlPrompt,
-            characterTraits: enabledTraitTexts,
-            modelType: sdConfig.modelType,
-          })
-        : buildExpressionGenerationPrompt(
-            targetEmotionKey,
+      // 【2026-10-23】引擎分支（Spec: qwen-image-2-1-… / TR-5.1）
+      // qwen   → 自然语言表情描述（buildQwenAssetPrompt 的 expression 场景 + 情绪段）
+      // 标签   → 原有 SDXL tag 构建（buildExpressionGenerationPrompt），行为不变
+      // 【2026-10-23 修复】原为 'general' 场景，其 framing 完全不含景别约束，
+      // 导致 Qwen 照抄参考图（角色卡全身坐姿照）生成全身图、面部占比过小显得模糊。
+      // 现改用独立的 'expression' 场景，显式约束为面部特写。
+      if (useQwen) {
+        setPositivePrompt(
+          buildQwenAssetPrompt(
+            'expression',
             {
-              positivePromptTemplate: sdConfig.positivePromptTemplate,
-              customNegativePrompt: sdConfig.customNegativePrompt,
-              customLabel,
-              customPrompts: customPrompts
-                ? { positive: customPrompts.positive, negative: customPrompts.negative }
-                : undefined,
-              characterTraits: enabledTraitTexts,
+              characterName,
+              // [2026-10-23] Qwen 改用带 categoryId 的输入：外观类由 builder 丢弃，
+              // 外观以参考图为准（identityFromReference）。
+              traits: qwenTraitInputs,
+              appearanceDescription,
+              identityFromReference,
+              emotionKey: targetEmotionKey,
+              emotionLabel: customLabel,
+              extraDescription: qwenExtraDescription,
+              // [2026-10-24] 角色个性：作为提示词最后一句（表情模式表现为「神态基调」）
+              personaClause,
             },
-          );
+          ),
+        );
+        setNegativePrompt(
+          // [2026-10-23] 表情图额外排除手部与全身构图（参考图是全身照，模型会顺着画手）
+          buildQwenNegativePrompt(QWEN_EXPRESSION_NEGATIVE, sdConfig.customNegativePrompt),
+        );
+        return;
+      }
+      const { prompt, negativePrompt: neg } = buildExpressionGenerationPrompt(
+        targetEmotionKey,
+        {
+          positivePromptTemplate: sdConfig.positivePromptTemplate,
+          customNegativePrompt: sdConfig.customNegativePrompt,
+          customLabel,
+          customPrompts: customPrompts
+            ? { positive: customPrompts.positive, negative: customPrompts.negative }
+            : undefined,
+          characterTraits: enabledTraitTexts,
+        },
+      );
       setPositivePrompt(prompt);
       setNegativePrompt(neg);
       return;
     }
 
-    // illustration / general / three-view 模式：构建素材提示词模板
+    // illustration / general / three-view 模式
+    // 【2026-10-23】引擎分支（Spec: qwen-image-2-1-… / TR-6.1 / TR-7.1）
+    // qwen → 完整中文自然语言描述（含构图/景别/背景 + 角色外貌 + 用户补充）
+    // 标签 → 原有 buildAssetPromptTemplate 模板（含 {traits} / {camera} 占位符），行为不变
+    if (useQwen) {
+      const qwenMode = mode as QwenAssetSceneMode;
+      setPositivePrompt(
+        buildQwenAssetPrompt(
+          qwenMode,
+          {
+            characterName,
+            // [2026-10-23] Qwen 改用带 categoryId 的输入：外观类（basic/head/body）由 builder 丢弃，
+            // 衣物/饰品/动作/表情/背景分别成段；外观以参考图为准（identityFromReference）。
+            traits: qwenTraitInputs,
+            appearanceDescription,
+            identityFromReference,
+            extraDescription: qwenExtraDescription,
+            // 立绘/一般图像/三视图不描写情绪（情绪属于表情场景）。
+            // 表情分类的特征改为在 builder 内按场景决定是否使用（不再依赖组件预过滤）。
+            includeEmotion: false,
+            // [2026-10-23] 立绘裸体开关：仅 illustration 场景消费（见 buildQwenSceneSpec）
+            nude: isIllustrationNude,
+            // [2026-10-24] 角色个性：立绘/一般图像/三视图同样注入（措辞由 builder 按场景选择）。
+            // 三视图会附带「表情保持平静中性」，避免情绪化影响后续参考。
+            personaClause,
+          },
+          targetSlot,
+        ),
+      );
+      setNegativePrompt(
+        buildQwenNegativePrompt(
+          mode === 'three-view' ? QWEN_THREE_VIEW_NEGATIVE : undefined,
+          sdConfig.customNegativePrompt,
+        ),
+      );
+      return;
+    }
+
+    // 标签模式：构建素材提示词模板
     const template = buildAssetPromptTemplate(mode, targetSlot);
     // 负面提示词：用户自定义优先；否则使用默认
     // 【2026-08-06 标签库审计】多词 tag 改为下划线版本（与 PromptBuilder.baseNegative 同步）
@@ -837,9 +1374,14 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     sdConfig.positivePromptTemplate,
     sdConfig.customNegativePrompt,
     sdConfig.modelType,
-    sdConfig.nlPromptTemplate,
     enabledTraitTexts,
     manifest,
+    // [2026-10-23] 引擎切换 / 补充描述变更时重新构建（自然语言路径专用依赖）
+    useQwen,
+    characterName,
+    qwenExtraDescription,
+    // [2026-10-24] 个性变化（换角色卡 / 编辑性格）时重建提示词
+    personaClause,
   ]);
 
   // ====== 重置状态（关闭时） ======
@@ -848,14 +1390,24 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       setBatchStage('idle');
       setBatchProgress(null);
       setBatchSummary(null);
+      // [2026-10-24] 批量逐张条目与取消标志一并复位
+      setBatchItems([]);
+      batchCancelRef.current = false;
       setStats({ success: 0, failed: 0, skipped: 0 });
       statsRef.current = { success: 0, failed: 0, skipped: 0 };
       setSingleStage('idle');
       setGeneratedImages([]);
       setCurrentImageIndex(-1);
+      // [2026-10-24] 与图片历史同步清空最终提示词
+      setSentPrompts([]);
+      // [2026-10-24] 同步清空 seed 历史；发送用 seed 回到随机（下次打开会重新读取角色卡设置）
+      setSentSeeds([]);
+      setSeed(-1);
       setSingleError(null);
       setPositivePrompt('');
       setNegativePrompt('');
+      // [2026-10-23] 关闭时清空自然语言补充描述，避免下次打开残留上一次的画面上文
+      setQwenExtraDescription('');
       // 【角色特征缓存 Bug 修复】不再 reset characterTraits — 改为订阅 characterTraitStore，
       // store state 由 AssetManagerModal 管理，此处不应清空（避免影响其他订阅者）
       setTraitsError(null);
@@ -879,6 +1431,25 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       setPromptGenRagDebug(null);
       setPromptGenRagVisible(true);
       setAppliedPromptTraitIds(new Set());
+      // ====== [2026-10-23 修复 - 角色串号] 清理 Qwen 参考图相关状态 ======
+      // 用户实测 bug：先生成 Lynne 立绘，关闭弹窗，再打开另一个角色（Miif dog）生成，
+      // 结果出图仍是 Lynne。根因就是这里遗漏了 avatarDataUri：
+      //  - 关闭弹窗时未清空 → 仍持有 Lynne 的角色卡图片；
+      //  - 头像懒加载 effect 里有 `if (avatarDataUri) return` 的缓存守卫
+      //    → 换角色后**不会重新读取**，直接把 Lynne 的图当作参考图送进 Qwen；
+      //  - Qwen 的参考图是极强的身份约束 → 画出来就是 Lynne。
+      // 这些状态都必须随角色切换归零。
+      setAvatarDataUri('');
+      avatarSourceRef.current = '';
+      setManualReferences([]);
+      setReferenceEnabled(true);
+      setUseAvatarAsReference(true);
+      setUseUploadedAssetsAsReference(false);
+      // [2026-10-23] 新增的三视图/一般图像来源一并归位到默认（开启），
+      // 避免上一个角色关掉的开关静默影响下一个角色
+      setUseThreeViewAsReference(true);
+      setUseGeneralAsReference(true);
+      setIllustrationNude(false);
     }
   }, [open]);
 
@@ -897,19 +1468,8 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     }
   }, [open, characterTraits, editedTraits, traitStoreCardId, characterCardId]);
 
-  // ====== 卸载时清理 IPC 监听器 ======
-  useEffect(() => {
-    return () => {
-      try {
-        window.electronAPI?.sd?.removeProgressListeners?.();
-      } catch (e) {
-        console.warn(
-          '[AssetGenerateModal] cleanup removeProgressListeners failed:',
-          e,
-        );
-      }
-    };
-  }, []);
+  // [2026-10-24] 已移除「卸载时清理 sd 进度监听器」的 effect：
+  // 批量生成改为渲染层自行逐张生成并维护进度，主进程 sd:generationProgress 事件通道已删除。
 
   // ====== 构建单个情绪的 prompt + negativePrompt（批量模式使用） ======
   const buildEmotionPrompt = useCallback(
@@ -917,28 +1477,39 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       // 查找自定义情绪的 AI 生成提示词（Spec: enhance-custom-emotion-system）
       const customEmotion = manifest?.customEmotions?.find((e) => e.key === emotionKey);
       const customPrompts = customEmotion?.prompts;
-      const isNLModel = sdConfig.modelType !== 'sdxl';
-      const { prompt, negativePrompt: neg } = isNLModel
-        ? buildNLExpressionPrompt(emotionKey, {
-            nlPromptTemplate: sdConfig.nlPromptTemplate,
-            customNegativePrompt: sdConfig.customNegativePrompt,
-            customLabel: label,
-            customNlPrompt: customPrompts?.nlPrompt,
-            characterTraits: enabledTraitTexts,
-            modelType: sdConfig.modelType,
-          })
-        : buildExpressionGenerationPrompt(emotionKey, {
-            positivePromptTemplate: sdConfig.positivePromptTemplate,
-            customNegativePrompt: sdConfig.customNegativePrompt,
-            customLabel: label,
-            customPrompts: customPrompts
-              ? { positive: customPrompts.positive, negative: customPrompts.negative }
-              : undefined,
-            characterTraits: enabledTraitTexts,
-          });
+      // [2026-10-23] 引擎分支（Spec: qwen-image-2-1-… / TR-5.1）
+      // 自然语言路径：每个情绪产出一段中文描述；标签路径：保持原有 tag 构建不变。
+      // 【2026-10-23 修复】批量表情同样改用 'expression' 场景（面部特写），与单张表情保持一致。
+      if (useQwen) {
+        return {
+          key: emotionKey,
+          prompt: buildQwenAssetPrompt('expression', {
+            characterName,
+            // [2026-10-23] 同单张表情：外观以参考图为准，特征按分类成段
+            traits: qwenTraitInputs,
+            appearanceDescription,
+            identityFromReference,
+            emotionKey,
+            emotionLabel: label,
+            // [2026-10-24] 与单张表情共用同一角色个性，保证批量结果也带角色性格
+            personaClause,
+          }),
+          // [2026-10-23] 与单张表情一致：排除手部与全身构图
+          negativePrompt: buildQwenNegativePrompt(QWEN_EXPRESSION_NEGATIVE, sdConfig.customNegativePrompt),
+        };
+      }
+      const { prompt, negativePrompt: neg } = buildExpressionGenerationPrompt(emotionKey, {
+        positivePromptTemplate: sdConfig.positivePromptTemplate,
+        customNegativePrompt: sdConfig.customNegativePrompt,
+        customLabel: label,
+        customPrompts: customPrompts
+          ? { positive: customPrompts.positive, negative: customPrompts.negative }
+          : undefined,
+        characterTraits: enabledTraitTexts,
+      });
       return { key: emotionKey, prompt, negativePrompt: neg };
     },
-    [sdConfig.positivePromptTemplate, sdConfig.customNegativePrompt, sdConfig.modelType, sdConfig.nlPromptTemplate, enabledTraitTexts, manifest],
+    [sdConfig.positivePromptTemplate, sdConfig.customNegativePrompt, sdConfig.modelType, enabledTraitTexts, manifest, useQwen, characterName, appearanceDescription, personaClause],
   );
 
   // ====== 构建 SD 生成选项（传给 IPC 的 options 字段） ======
@@ -961,6 +1532,37 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       selectedCameraAngle,
     });
   }, [sdConfig, enabledTraitTexts, effectiveTraits, characterLoras, selectedSize, selectedCameraAngle]);
+
+  /**
+   * [2026-10-30] 构建 SDXL 角色一致性选项（Spec: implement-sdxl-character-consistency-pipeline / Task 5）。
+   *
+   * 关键语义：
+   *  - 关闭 / Qwen 引擎时返回 undefined —— JSON 序列化会丢弃 consistency 键，请求体与改造前逐字一致；
+   *  - 本机没有 SDXL 版 IP-Adapter 模型（降级）时**不下发 presetId**：后端会按预设的
+   *    denoisingStrength 覆盖 img2img 现有降噪强度，降级时只保留参考图 + 权重 + seedLock。
+   */
+  const buildConsistencyOptions = useCallback((): SdxlConsistencyOptions | undefined => {
+    if (useQwen || !consistencyEnabled) return undefined;
+    const ref =
+      consistencyRefSource === 'avatar'
+        ? avatarDataUri
+        : consistencyRefSource === 'last-generated'
+        ? generatedImages[generatedImages.length - 1] ?? ''
+        : consistencyManualRef;
+    const refs = ref ? [ref] : [];
+    const hasSdxlIpa = (sdConditioning?.sdxlIpAdapterModels.length ?? 0) > 0;
+    return {
+      enabled: true,
+      referenceImages: refs,
+      // 降级（无 SDXL IPA 模型）时不传 presetId，避免预设的 denoise 覆盖 img2img 现有降噪强度
+      ...(hasSdxlIpa ? { presetId: consistencyPresetId } : {}),
+      ipAdapter: { weight: consistencyWeight },
+      seedLock: seed !== -1,
+    };
+  }, [
+    useQwen, consistencyEnabled, consistencyRefSource, avatarDataUri, generatedImages,
+    consistencyManualRef, sdConditioning, consistencyPresetId, consistencyWeight, seed,
+  ]);
 
   // ====== 保存生成的素材（非表情模式） ======
   // 【重点标记 - assetId 生成规则】
@@ -1007,6 +1609,20 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   );
 
   // ====== 批量生成：开始（batch-expression 模式） ======
+  /**
+   * [2026-10-24] 批量生成改为**逐张复用「单个表情」的生成管线**。
+   *
+   * 旧实现：一次 IPC `sd:generateAllExpressions` 交给主进程循环（img2img + ADetailer），
+   * 与单张表情的 Qwen 四步管线（提取画面描述 → AI 分析参考图+角色+性格 → AI 融合 →
+   * Qwen 出图）完全脱节，且生成过程中看不到已完成的图。
+   *
+   * 新实现（对齐用户要求「同步当前单个表情的生成逻辑」「全选生成」「生成中能看到已生成表情」）：
+   *   - 全选 = 全部预置情绪 + 全部自定义情绪，一次性排队生成；
+   *   - 每张都走与 handleSingleGenerate 相同分支（Qwen：compose 融合 + 参考图 + 画风锁 + seed；
+   *     非 Qwen：generateExpression img2img），成功后立即 saveExpression 落盘；
+   *   - 每张完成即刷新 `batchItems` 缩略图与 store，无需等全部结束；
+   *   - 取消为渲染层标志位，当前这张生成完即停止。
+   */
   const handleBatchStart = useCallback(async () => {
     if (!characterCardId || !characterCardPath) {
       message.warning('未选择角色卡');
@@ -1017,132 +1633,281 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       return;
     }
 
-    // 清理旧监听器（避免重复监听）
-    try {
-      window.electronAPI.sd.removeProgressListeners();
-    } catch (e) {
-      console.warn('[AssetGenerateModal] removeProgressListeners before batch:', e);
+    // 全选：预置 31 个 + 自定义情绪（Spec: enhance-custom-emotion-system）
+    const customEmotions = manifest?.customEmotions ?? [];
+    const targets: Array<{ key: string; label: string; isCustom: boolean }> = [
+      ...EMOTION_PRESETS.map(({ key, label }) => ({ key, label, isCustom: false })),
+      ...customEmotions.map(({ key, label }) => ({ key, label, isCustom: true })),
+    ];
+    if (targets.length === 0) {
+      message.warning('没有可生成的情绪');
+      return;
     }
 
-    // 重置统计与状态
+    batchCancelRef.current = false;
     statsRef.current = { success: 0, failed: 0, skipped: 0 };
     setStats({ success: 0, failed: 0, skipped: 0 });
     setBatchProgress(null);
     setBatchSummary(null);
+    setBatchItems(
+      targets.map((t) => ({ key: t.key, label: t.label, status: 'pending' })),
+    );
     setBatchStage('generating');
 
-    // 1. 为全部预置情绪 + 自定义情绪构建提示词（Spec: enhance-custom-emotion-system）
-    const customEmotions = manifest?.customEmotions ?? [];
-    const emotions = [
-      ...EMOTION_PRESETS.map(({ key, label }) =>
-        buildEmotionPrompt(key, label),
-      ),
-      ...customEmotions.map(({ key, label }) =>
-        buildEmotionPrompt(key, label),
-      ),
-    ];
+    // 参考图只构建一次（同一角色、同一套勾选），避免每张重复计算
+    const qwenRefs = useQwen ? buildQwenReferences() : [];
+    const qwenReferences = qwenRefs.map((r) => r.base64);
 
-    // 2. 注册进度监听
-    try {
-      window.electronAPI.sd.onGenerationProgress((data: BatchProgress) => {
-        setBatchProgress(data);
-        if (data.status === 'success') {
-          statsRef.current.success += 1;
-          // 立即保存（不等全部完成）
-          if (data.imageBase64 && data.emotionKey) {
-            const dataUrl = data.imageBase64.startsWith(PNG_DATA_URI_PREFIX)
-              ? data.imageBase64
-              : PNG_DATA_URI_PREFIX + data.imageBase64;
-            // 判断是否为自定义情绪（Spec: enhance-custom-emotion-system）
-            const isCustom = !EMOTION_PRESETS.some((e) => e.key === data.emotionKey);
-            const customEmotion = customEmotions.find((e) => e.key === data.emotionKey);
-            saveExpression(
-              characterCardId,
-              data.emotionKey,
-              dataUrl,
-              isCustom,
-              customEmotion?.label,
-            ).catch((e) => {
-              console.warn(
-                '[AssetGenerateModal] 批量生成中保存表情失败:',
-                data.emotionKey,
-                e,
-              );
-            });
-          }
-        } else {
-          statsRef.current.failed += 1;
-        }
-        setStats({ ...statsRef.current });
+    let success = 0;
+    let failed = 0;
+    let cancelled = 0;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (batchCancelRef.current) {
+        cancelled = targets.length - i;
+        break;
+      }
+      const target = targets[i];
+      setBatchProgress({
+        current: i + 1,
+        total: targets.length,
+        emotionKey: target.key,
+        status: 'generating',
       });
+      setBatchItems((prev) =>
+        prev.map((it) =>
+          it.key === target.key ? { ...it, status: 'generating', error: undefined } : it,
+        ),
+      );
 
-      window.electronAPI.sd.onGenerationComplete((data: BatchSummary) => {
-        setBatchSummary(data);
-        setBatchStage(data.cancelled > 0 ? 'cancelled' : 'complete');
-        // 刷新 store（确保 imageCache 与磁盘一致）
-        loadExpressions(characterCardId).catch((e) => {
-          console.warn('[AssetGenerateModal] loadExpressions after batch:', e);
-        });
-        onGenerated?.();
-        // 清理监听器
-        try {
-          window.electronAPI.sd.removeProgressListeners();
-        } catch (e) {
-          console.warn(
-            '[AssetGenerateModal] removeProgressListeners after complete:',
-            e,
+      try {
+        const built = buildEmotionPrompt(target.key, target.label);
+        let promptToUse = built.prompt;
+        let negativePromptToUse = built.negativePrompt;
+
+        let result: {
+          success: boolean;
+          imageBase64?: string;
+          error?: string;
+          warning?: string;
+          seed?: number;
+        };
+
+        if (useQwen) {
+          // 与单张表情一致：Qwen 四步管线（分析与融合失败仅降级，不阻断出图）
+          try {
+            const composed = await window.electronAPI.characterForm.compose({
+              characterCardId,
+              characterName,
+              basePrompt: promptToUse,
+              referenceImages: qwenReferences,
+              // [2026-10-25] 仅一般图像允许 AI 润色用户的简略描述（背景 / 动作 / 表情）
+              allowEnrich: mode === 'general',
+            });
+            if (composed?.success && composed.prompt) {
+              promptToUse = composed.prompt;
+            } else {
+              console.warn(
+                '[AssetGenerateModal] 批量表情提示词融合失败，沿用原画面描述:',
+                target.key,
+                composed?.error || composed?.warning,
+              );
+            }
+          } catch (e) {
+            console.warn(
+              '[AssetGenerateModal] 批量表情提示词融合异常，沿用原画面描述:',
+              target.key,
+              e,
+            );
+          }
+          // 与单张一致：有参考图时补画风锁（幂等追加）
+          const qwenNegativePrompt =
+            qwenRefs.length > 0 && referenceEnabled
+              ? applyQwenStyleGuard(negativePromptToUse)
+              : negativePromptToUse;
+          result = await enqueueSdRequest(() =>
+            window.electronAPI.sd.generateQwenWithReferences({
+              endpoint: sdConfig.endpoint,
+              prompt: promptToUse,
+              negativePrompt: qwenNegativePrompt,
+              references: qwenRefs,
+              referenceEnabled,
+              options: {
+                ...buildSdOptions(),
+                seed,
+                sourceContext: { source: 'asset-manager' as const },
+              },
+            }),
+          );
+        } else {
+          // 非 Qwen：与单张表情一致走 img2img（基于角色卡基底图变换表情）
+          result = await enqueueSdRequest(() =>
+            window.electronAPI.sd.generateExpression({
+              characterCardPath,
+              emotionKey: target.key,
+              prompt: promptToUse,
+              negativePrompt: negativePromptToUse,
+              // [2026-10-30] 角色一致性条件注入（undefined 时 JSON 序列化会丢弃该键，等价零副作用）
+              // Spec: implement-sdxl-character-consistency-pipeline / Task 5
+              options: { ...buildSdOptions(), seed, consistency: buildConsistencyOptions() },
+            }),
           );
         }
-      });
-    } catch (e) {
-      console.error('[AssetGenerateModal] 注册进度监听失败:', e);
-      message.error('注册进度监听失败');
-      setBatchStage('idle');
-      return;
+
+        if (!result?.success || !result.imageBase64) {
+          throw new Error(result?.error || '生成失败');
+        }
+
+        const dataUrl = result.imageBase64.startsWith(PNG_DATA_URI_PREFIX)
+          ? result.imageBase64
+          : PNG_DATA_URI_PREFIX + result.imageBase64;
+
+        // 立即展示（不等保存完成，用户可以边生边看）
+        setBatchItems((prev) =>
+          prev.map((it) =>
+            it.key === target.key ? { ...it, status: 'success', image: dataUrl } : it,
+          ),
+        );
+
+        // 立即保存到该角色的表情目录
+        try {
+          const saved = await saveExpression(
+            characterCardId,
+            target.key,
+            dataUrl,
+            target.isCustom,
+            target.label,
+          );
+          if (!saved?.success) {
+            console.warn(
+              '[AssetGenerateModal] 批量表情保存失败:',
+              target.key,
+              saved?.error,
+            );
+          }
+        } catch (e) {
+          console.warn('[AssetGenerateModal] 批量表情保存异常:', target.key, e);
+        }
+
+        success += 1;
+        // 每张完成后刷新 store，父级/表情列表无需等全部结束即可看到新图
+        loadExpressions(characterCardId).catch((e) => {
+          console.warn('[AssetGenerateModal] loadExpressions during batch:', e);
+        });
+      } catch (e) {
+        failed += 1;
+        const errorMsg = e instanceof Error ? e.message : String(e);
+        console.error(
+          `[AssetGenerateModal] 批量表情生成失败: ${target.key}`,
+          e,
+        );
+        setBatchItems((prev) =>
+          prev.map((it) =>
+            it.key === target.key ? { ...it, status: 'failed', error: errorMsg } : it,
+          ),
+        );
+        setBatchProgress({
+          current: i + 1,
+          total: targets.length,
+          emotionKey: target.key,
+          status: 'failed',
+          error: errorMsg,
+        });
+      }
+
+      statsRef.current = { success, failed, skipped: cancelled };
+      setStats({ success, failed, skipped: cancelled });
     }
 
-    // 3. 启动生成
-    try {
-      await window.electronAPI.sd.generateAllExpressions({
-        characterCardPath,
-        emotions,
-        options: buildSdOptions(),
-      });
-    } catch (e) {
-      console.error('[AssetGenerateModal] generateAllExpressions 异常:', e);
-      message.error(
-        `启动批量生成失败: ${e instanceof Error ? e.message : String(e)}`,
-      );
-      setBatchStage('idle');
-      try {
-        window.electronAPI.sd.removeProgressListeners();
-      } catch {
-        // ignore
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setBatchSummary({ total: targets.length, success, failed, cancelled });
+    setBatchStage(cancelled > 0 ? 'cancelled' : 'complete');
+    loadExpressions(characterCardId).catch((e) => {
+      console.warn('[AssetGenerateModal] loadExpressions after batch:', e);
+    });
+    onGenerated?.();
   }, [
     characterCardId,
     characterCardPath,
     sdStatus,
+    manifest,
     buildEmotionPrompt,
+    useQwen,
+    referenceEnabled,
+    characterName,
+    sdConfig.endpoint,
     buildSdOptions,
+    // [2026-10-30] 角色一致性选项参与请求构建（Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+    buildConsistencyOptions,
+    seed,
     saveExpression,
     loadExpressions,
     onGenerated,
-    manifest,
+    // 注意：`buildQwenReferences` 声明在本回调之后，放进依赖数组会触发 TS2448 TDZ 报错；
+    // 它只在用户点击开始时读取最新闭包，故不入依赖（与上方 handleBatchStart 注释一致）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
 
   // ====== 批量生成：取消 ======
   const handleBatchCancel = useCallback(async () => {
-    try {
-      await window.electronAPI.sd.cancelGeneration();
-      message.info('已发送取消请求，正在等待当前生成完成...');
-    } catch (e) {
-      console.error('[AssetGenerateModal] cancelGeneration 异常:', e);
-      message.error('取消失败');
-    }
+    // [2026-10-24] 生成循环在渲染层，取消只需置标志；当前这张完成后再退出，避免打断半途请求
+    batchCancelRef.current = true;
+    message.info('已请求取消：当前表情生成完成后停止');
   }, []);
+
+  /**
+   * [2026-10-23] 构建 Qwen 参考图列表（仅 Qwen 路径调用）。
+   *
+   * 顺序即优先级（Forge 侧按数组顺序编码，靠前的参考图视觉影响更强）：
+   *  1. 角色卡图片（头像）—— 锁定身份的最可靠来源；
+   *  2. 已上传的立绘素材（用户可开关）—— 补充服装/体型等全身信息；
+   *  3. 用户手动追加的参考图。
+   * 上限 3 张（与 QWEN21_MAX_REFERENCE_IMAGES 一致，超出会线性吃显存）。
+   */
+  const buildQwenReferences = useCallback((): Array<{ base64: string; role: 'avatar' | 'asset' | 'manual'; label: string }> => {
+    // [2026-10-23] 改用纯函数 `selectQwenReferences`（单一真源）：
+    // 它在内部按角色归属校验头像与三类素材缓存，归属不符的参考图一律丢弃，
+    // 从根上防止「生成的角色串号」。逻辑见 qwenReferenceSelection.ts。
+    const refs = selectQwenReferences({
+      referenceEnabled,
+      useAvatarAsReference,
+      useUploadedAssetsAsReference,
+      useThreeViewAsReference,
+      useGeneralAsReference,
+      nude: shouldFilterClothing,
+      manualReferences,
+      avatarDataUri,
+      // 头像所有者：与当前角色不一致时纯函数会丢弃这张图
+      avatarOwnerCardId: avatarSourceRef.current,
+      currentCardId: characterCardId,
+      assetCacheOwnerCardId,
+      illustrationCache: (assetImageCache?.illustration || {}) as Record<string, string>,
+      threeViewCache: (assetImageCache?.['three-view'] || {}) as Record<string, string>,
+      generalCache: (assetImageCache?.general || {}) as Record<string, string>,
+    });
+
+    // 诊断：把最终送出的参考图来源打出来，便于排查「画成别的角色」
+    if (refs.length > 0) {
+      console.log(
+        '[AssetGenerateModal] Qwen 参考图:',
+        `共 ${refs.length} 张（上限 ${QWEN_REFERENCE_LIMIT}）`,
+        refs.map((r) => `${r.role}(${r.label})`).join(', ')
+      );
+    } else if (
+      (useUploadedAssetsAsReference || useThreeViewAsReference || useGeneralAsReference)
+      && assetCacheOwnerCardId !== characterCardId
+    ) {
+      console.warn(
+        '[AssetGenerateModal] 已上传素材的缓存属于其他角色，本次跳过（避免串号）:',
+        { 缓存归属: assetCacheOwnerCardId, 当前角色: characterCardId }
+      );
+    }
+    // 兼容下游期望的返回类型
+    return refs.map((r) => ({ base64: r.base64, role: r.role as 'avatar' | 'asset' | 'manual', label: r.label }));
+  }, [
+    referenceEnabled, useAvatarAsReference, avatarDataUri, useUploadedAssetsAsReference,
+    useThreeViewAsReference, useGeneralAsReference, shouldFilterClothing, manualReferences,
+    characterCardId, assetCacheOwnerCardId, assetImageCache,
+  ]);
 
   // ====== 单次生成：开始（single-expression / illustration / general / three-view） ======
   const handleSingleGenerate = useCallback(async () => {
@@ -1172,6 +1937,10 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     // 不清空图片历史 — 重新生成时保留之前的图片供用户前后浏览
     setSingleError(null);
 
+    // [2026-10-25] 反馈驱动重生成：取用 AI 修正后的提示词（一次性），并据此跳过融合
+    const feedbackPrompt = feedbackPromptRef.current;
+    feedbackPromptRef.current = null;
+
     try {
       // 根据模式确定 emotionKey（仅用于日志，实际生成由 prompt 控制）
       let promptToUse: string;
@@ -1182,11 +1951,12 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         const preset = EMOTION_PRESETS.find((e) => e.key === targetEmotionKey);
         const customLabel = targetEmotionLabel || preset?.label;
         const built = buildEmotionPrompt(targetEmotionKey, customLabel);
-        promptToUse = positivePrompt.trim() || built.prompt;
+        // [2026-10-25] 反馈修正后的提示词优先级最高（已包含用户要求的修改）
+        promptToUse = feedbackPrompt ?? (positivePrompt.trim() || built.prompt);
         negativePromptToUse = negativePrompt;
       } else {
         // 素材模式（illustration / general / three-view）：使用用户可编辑的提示词
-        promptToUse = positivePrompt;
+        promptToUse = feedbackPrompt ?? positivePrompt;
         negativePromptToUse = negativePrompt;
       }
 
@@ -1198,17 +1968,83 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       // {traits} 占位符替换 + LoRA 标签注入，确保角色特征 tag 和 LoRA 被准确应用。
       // 仅 single-expression 仍走 sd.generateExpression（img2img），因为表情生成
       // 本质是在已有角色图基础上变换表情，img2img 才能保持人物一致性。
-      let result: { success: boolean; imageBase64?: string; error?: string; warning?: string };
+      // [2026-10-24] seed 随 options 下发：-1 = 随机（由引擎抽值并回传实际 seed）
+      let result: { success: boolean; imageBase64?: string; error?: string; warning?: string; seed?: number };
 
       // 【Phase 3 / L8 - conversation-mode-optimization-report】SD 请求排队（同时最多 1 个）
-      if (mode === 'single-expression') {
+      if (useQwen) {
+        // ====== [2026-10-23] Qwen-Image 2.1：原生参考图通道（Spec: qwen-image-2-1-… 续） ======
+        // 与下方 SDXL 分支**完全互斥**：不走 generateExpression（img2img + ADetailer），
+        // 也不走 generateTxt2Img（该方法内部会 applyTraitsAndLora 注入 SDXL 标签语法）。
+        // Qwen 侧提示词已在上面构建为纯自然语言，参考图由引擎原生编码。
+        const qwenRefs = buildQwenReferences();
+        // [2026-10-24] 用户指定的 4 步生成管线（所有 Qwen 出图统一走这里）：
+        //   ① 画面描述 = 上面构建的 promptToUse（用户可编辑）；
+        //   ② AI 分析参考图 + 角色描述 + 性格（画风 / 外观 / 性格）；
+        //   ③ AI 把 ① 与 ② 融合成一段完整提示词；
+        //   ④ 用融合结果 + 参考图交 Qwen 生成。
+        // 任一步失败都只记日志并沿用原画面描述，绝不阻断出图。
+        // [2026-10-25] 反馈重生成时跳过融合：修正后的提示词即最终产物，
+        // 再融合一次会被角色资料重写整段，用户的修改要求会被抹掉。
+        if (!feedbackPrompt) {
+          setSingleStage('analyzing');
+          try {
+            const composed = await window.electronAPI.characterForm.compose({
+              characterCardId,
+              characterName,
+              basePrompt: promptToUse,
+              referenceImages: qwenRefs.map((r) => r.base64),
+              // [2026-10-25] 仅一般图像允许 AI 润色用户的简略描述（背景 / 动作 / 表情）
+              allowEnrich: mode === 'general',
+            });
+            if (composed?.success && composed.prompt) {
+              promptToUse = composed.prompt;
+              console.log('[AssetGenerateModal] 融合提示词:', {
+                fused: !!composed.fused,
+                cached: !!composed.cached,
+                visionUsed: !!composed.visionUsed,
+                warning: composed.warning,
+              }, promptToUse);
+            } else {
+              console.warn(
+                '[AssetGenerateModal] 提示词融合失败，沿用原画面描述:',
+                composed?.error || composed?.warning,
+              );
+            }
+          } catch (e) {
+            console.warn('[AssetGenerateModal] 提示词融合异常，沿用原画面描述:', e);
+          }
+        }
+        setSingleStage('generating');
+        // [2026-10-23] 有参考图时补画风锁（幂等追加，不覆盖各模式已有的负面词）。
+        // 用户实测「特征正确但画风不对」：Qwen 会沿用参考图的角色长相，
+        // 却用自己的写实渲染重画，故正向锁线条 + 负向排除写实质感，缺一不可。
+        const qwenNegativePrompt = qwenRefs.length > 0 && referenceEnabled
+          ? applyQwenStyleGuard(negativePromptToUse)
+          : negativePromptToUse;
+        result = await enqueueSdRequest(() => window.electronAPI.sd.generateQwenWithReferences({
+          endpoint: sdConfig.endpoint,
+          prompt: promptToUse,
+          negativePrompt: qwenNegativePrompt,
+          references: qwenRefs,
+          referenceEnabled,
+          options: {
+            ...buildSdOptions(),
+            // [2026-10-24] 固定 / 随机 seed 透传（-1 = 随机，实际值由引擎回传）
+            seed,
+            sourceContext: { source: 'asset-manager' as const },
+          },
+        }));
+      } else if (mode === 'single-expression') {
         // 表情模式：img2img，从角色卡提取基底图后基于表情 prompt 变换
         result = await enqueueSdRequest(() => window.electronAPI.sd.generateExpression({
           characterCardPath,
           emotionKey: mode, // 仅用于日志识别
           prompt: promptToUse,
           negativePrompt: negativePromptToUse,
-          options: buildSdOptions(),
+          // [2026-10-30] 角色一致性条件注入（undefined 时 JSON 序列化会丢弃该键，等价零副作用）
+          // Spec: implement-sdxl-character-consistency-pipeline / Task 5
+          options: { ...buildSdOptions(), consistency: buildConsistencyOptions() },
         }));
       } else {
         // 素材模式（illustration / general / three-view）：纯文生图（prompt + LoRA）
@@ -1219,7 +2055,12 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           // 【Spec: enhance-conversation-image-auditability / Task 3】来源标识，落盘日志可据此区分素材管理图片
           options: {
             ...buildSdOptions(),
+            // [2026-10-24] 固定 / 随机 seed 透传（-1 = 随机，实际值由引擎回传）
+            seed,
             sourceContext: { source: 'asset-manager' as const },
+            // [2026-10-30] 角色一致性条件注入（undefined 时 JSON 序列化会丢弃该键，等价零副作用）
+            // Spec: implement-sdxl-character-consistency-pipeline / Task 5
+            consistency: buildConsistencyOptions(),
           },
         }));
       }
@@ -1231,6 +2072,11 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         // 追加到图片历史并切换到最新一张
         setGeneratedImages((prev) => [...prev, dataUrl]);
         setCurrentImageIndex((prev) => prev + 1);
+        // [2026-10-24] 记录该图「实际发给引擎的最终提示词」（Qwen 路径 = 融合产物）
+        setSentPrompts((prev) => [...prev, promptToUse]);
+        // [2026-10-24] 记录该图引擎回传的实际 seed（与图片一一对齐，供用户挑选固定）
+        setSentSeeds((prev) => [...prev, result?.seed]);
+        console.log('[AssetGenerateModal] 生成完成: 请求 seed=', seed, '实际 seed=', result?.seed);
         setSingleStage('success');
       } else {
         setSingleError(result?.error || '生成失败');
@@ -1254,6 +2100,16 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     negativePrompt,
     buildEmotionPrompt,
     buildSdOptions,
+    // [2026-10-30] 角色一致性选项参与请求构建（Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+    buildConsistencyOptions,
+    // [2026-10-23] Qwen 参考图分支依赖
+    useQwen,
+    buildQwenReferences,
+    referenceEnabled,
+    // [2026-10-24] 第 2/3 步（分析 + 融合）需要角色名作为上下文
+    characterName,
+    // [2026-10-24] seed 参与请求构建，变更后重新生成立即生效
+    seed,
   ]);
 
   // ====== 单次生成：保存 ======
@@ -1368,13 +2224,102 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   ]);
 
   // ====== 单次生成：重新生成 ======
+  // [2026-10-25] 改为「先收集反馈」：已有当前结果时先弹窗询问不满意之处，
+  // 由 AI 修正提示词后再生成；没有结果（首次即失败等）仍直接重试。
   const handleRegenerate = useCallback(() => {
     // 不清空图片历史 — 新生成的图片会追加到历史末尾，用户可前后浏览
     setSingleError(null);
+    if (generatedImage) {
+      setFeedbackText('');
+      setFeedbackOpen(true);
+      return;
+    }
     setSingleStage('idle');
-    // 直接调用生成（复用当前提示词与配置）
     handleSingleGenerate();
-  }, [handleSingleGenerate]);
+  }, [generatedImage, handleSingleGenerate]);
+
+  /**
+   * [2026-10-25] 反馈驱动重生成（用户需求）：
+   * 把「用户反馈 + 原始生成参数 + 上一次最终提示词」整合后交给 AI 重审并修正提示词，
+   * 然后用修正结果直接出图（跳过融合，避免修正内容被重写）。
+   */
+  const handleConfirmFeedback = useCallback(async () => {
+    const feedback = feedbackText.trim();
+    if (!feedback) {
+      message.warning('请先描述您对当前结果的不满意之处');
+      return;
+    }
+    if (!characterCardId) {
+      message.warning('未选择角色卡');
+      return;
+    }
+
+    const basePrompt = currentSentPrompt
+      || positivePrompt.trim()
+      || '（上一次生成没有记录提示词，请仅依据生成参数与用户反馈修正）';
+    const parametersText = [
+      `生成模式：${mode}`,
+      mode === 'single-expression'
+        ? `目标表情：${targetEmotionLabel || targetEmotionKey || '未指定'}`
+        : '',
+      mode === 'three-view' ? `三视图槽位：${targetSlot || '未指定'}` : '',
+      `输出尺寸：${selectedSize.width}x${selectedSize.height}`,
+      // [2026-11-14] MiniMax-H3 采样参数固定，勿把用户未生效的配置写进上下文
+      sdConfig.modelType === 'minimax-h3'
+        ? '采样器：euler；调度器：simple（固定）；步数：6（固定）；CFG Scale：1（固定）'
+        : `采样器：${sdConfig.sampler}；调度器：${sdConfig.scheduler}`,
+      sdConfig.modelType === 'minimax-h3'
+        ? `降噪强度：${sdConfig.denoisingStrength}`
+        : `步数：${sdConfig.steps}；CFG Scale：${sdConfig.cfgScale}；降噪强度：${sdConfig.denoisingStrength}`,
+      `seed：${seed}（-1 表示随机）`,
+      `负面提示词：${negativePrompt.trim() || '（无）'}`,
+      `参考图：${referenceEnabled ? '已启用' : '未启用'}`,
+      // [2026-11-13] 四引擎文案：走 describeImageEngine 单一真源（Qwen/MiniMax 均为自然语言）
+      `出图引擎：${engineLabel}（${useQwen ? '自然语言' : '标签'}）`,
+    ].filter(Boolean).join('\n');
+
+    setFeedbackLoading(true);
+    try {
+      const res = await window.electronAPI.characterForm.revise({
+        basePrompt,
+        feedback,
+        parameters: parametersText,
+        mode,
+        // 修正结果必须与出图引擎同格式：Qwen=中文自然语言，SDXL=英文标签串
+        promptFormat: useQwen ? 'natural' : 'tags',
+      });
+      if (!res?.success || !res.prompt) {
+        message.error(res?.error || 'AI 未能生成修正后的提示词，请稍后重试');
+        return;
+      }
+      feedbackPromptRef.current = res.prompt;
+      console.log('[AssetGenerateModal] 反馈修正后的提示词:', res.prompt);
+      setFeedbackOpen(false);
+      setFeedbackText('');
+      setSingleStage('idle');
+      void handleSingleGenerate();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '修正提示词失败');
+    } finally {
+      setFeedbackLoading(false);
+    }
+  }, [
+    feedbackText,
+    characterCardId,
+    currentSentPrompt,
+    positivePrompt,
+    negativePrompt,
+    mode,
+    targetEmotionLabel,
+    targetEmotionKey,
+    targetSlot,
+    selectedSize,
+    sdConfig,
+    seed,
+    referenceEnabled,
+    useQwen,
+    handleSingleGenerate,
+  ]);
 
   // ====== 图片历史浏览：上一张 / 下一张 ======
   const handlePrevImage = useCallback(() => {
@@ -1386,6 +2331,193 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       Math.min(generatedImages.length - 1, prev + 1),
     );
   }, [generatedImages.length]);
+
+  /**
+   * [2026-10-24] 复制「最终发给引擎的提示词」，方便用户粘贴到别处核对 / 复用。
+   * 剪贴板 API 在非安全上下文可能不可用，失败时退回提示用户手动选择。
+   */
+  const handleCopySentPrompt = useCallback(async () => {
+    if (!currentSentPrompt) return;
+    try {
+      await navigator.clipboard.writeText(currentSentPrompt);
+      message.success('已复制最终提示词');
+    } catch {
+      message.warning('复制失败，请手动选中文本复制');
+    }
+  }, [currentSentPrompt]);
+
+  /**
+   * [2026-10-24] 把当前预览图的**实际 seed** 保存为该角色卡的固定生成设置。
+   *
+   * 用户诉求：「挑选合适的保存到本角色卡素材管理中，来固定画风」。
+   * 保存后下次打开本角色卡生成弹窗（或点「生成」前）会直接以该 seed 出图，
+   * 从而复现同一画风；未保存 / 手动恢复随机时为 -1。
+   */
+  const handleSaveSeed = useCallback(async () => {
+    if (!characterCardId || currentSentSeed === undefined) return;
+    setSavingSeed(true);
+    try {
+      const res = await window.electronAPI.asset.saveGenerationSettings({
+        characterCardId,
+        seed: currentSentSeed,
+      });
+      if (res?.success) {
+        setSeed(currentSentSeed);
+        message.success(`已固定 seed 为 ${currentSentSeed}（本角色卡后续生成将复现该画风）`);
+      } else {
+        message.error(res?.error || '保存 seed 失败');
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '保存 seed 失败');
+    } finally {
+      setSavingSeed(false);
+    }
+  }, [characterCardId, currentSentSeed]);
+
+  /** [2026-10-24] 恢复随机 seed（记为 -1 并持久化，清掉固定值） */
+  const handleResetSeed = useCallback(async () => {
+    setSeed(-1);
+    if (!characterCardId) return;
+    try {
+      const res = await window.electronAPI.asset.saveGenerationSettings({
+        characterCardId,
+        seed: -1,
+      });
+      if (res?.success) message.success('已恢复随机 seed（-1）');
+      else message.error(res?.error || '恢复随机 seed 失败');
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '恢复随机 seed 失败');
+    }
+  }, [characterCardId]);
+
+  /**
+   * [2026-10-24] 极简生成（A/B 对照用）。
+   *
+   * 用户要求：「设置一个极简生成的按钮，在生成按钮旁边，功能是简单的提示词：
+   * 将图中角色替换为XX表情/XX动作…等，不添加其他说明和后续的 AI 分析等逻辑，我想试试这种效果如何」。
+   *
+   * 与正式「生成」的差异（刻意做减法，作为对照基线）：
+   *   - 不跑四步管线：跳过第 ② 步（分析参考图/角色描述/性格）与第 ③ 步（AI 融合提示词）；
+   *   - 不注入角色特征 / 性格（personaClause）/ 画风锁（applyQwenStyleGuard）/ 负面提示词；
+   *   - 不携带角色 LoRA（`selectedLoras: []`），避免模型侧变量干扰对照；
+   *   - 只发「一句替换指令 + 参考图」给 Qwen，seed / 尺寸 / 端点沿用当前参数。
+   *
+   * 仅 Qwen 引擎渲染该按钮：指令是自然语言，SDXL 标签管线不适用。
+   */
+  const handleMinimalGenerate = useCallback(async () => {
+    if (sdStatus !== 'available') {
+      message.warning('SD WebUI 不可用，无法生成');
+      return;
+    }
+    // [2026-10-24 修复] 极简模式**只取第一张**参考图。
+    // 根因：`buildQwenReferences()` 返回用户勾选的全部参考图，Qwen 的 ImageStitch 会把这些图
+    // **拼接成一张画布**再做视觉编码；极简指令「将图中角色替换为…」没有额外构图约束，
+    // 模型会把拼接画布里的 4 个角色都画出来（用户实测输出 4 个人）。
+    // 极简模式的语义就是「单角色 + 单参考图」，因此这里主动裁到 1 张；
+    // 正式生成路径（四步管线）不受影响，仍按用户勾选的多张参考图走。
+    const allRefs = buildQwenReferences();
+    const qwenRefs = allRefs.slice(0, 1);
+    if (qwenRefs.length === 0) {
+      message.warning('极简生成需要至少一张参考图（「图中角色」来自参考图）');
+      return;
+    }
+
+    // 【重点标记 2026-10-24】Qwen 路径**不发负面提示词**，文字压制改写进正面句子。
+    // 根因（Forge 源码 `backend/diffusion_engine/qwen21.py:60-87`）：开启参考图后
+    // `get_learned_conditioning` 把**参考图 latent 拼进条件**，文本条件由 Qwen3-VL 8B 作为
+    // 「指令」理解，而不是 Danbooru 式关键词；`negative_prompt` 侧同样带着参考图语义编码，
+    // 没有「排除某物」的独立通道，实测负面词完全不生效（用户实测仍有文本框与文字）。
+    // 因此极简模式只在正面句末追加「画面中不要出现文字、文本框和对话框」，交由指令模型理解。
+    const noTextClause = '，画面中不要出现文字、文本框和对话框';
+
+    // 情绪/槽位标签内联解析，不复用下方的 `singleEmotionLabel` / `threeViewSlotLabel`
+    // （它们声明在本回调之后，放进依赖数组会触发 TDZ）。
+    const emotionLabel =
+      targetEmotionLabel ||
+      EMOTION_PRESETS.find((e) => e.key === targetEmotionKey)?.label ||
+      manifest?.customEmotions?.find((e) => e.key === targetEmotionKey)?.label ||
+      targetEmotionKey ||
+      '';
+    const slotLabel = targetSlot ? THREE_VIEW_SLOT_LABELS[targetSlot] : '';
+
+    let minimalPrompt = '';
+    switch (mode) {
+      case 'single-expression':
+        // 表情是「在原图上改表情」的编辑任务，保留替换语义
+        minimalPrompt = `将图中角色的表情改为${emotionLabel}表情${noTextClause}`;
+        break;
+      case 'illustration':
+        // 【重点标记 2026-10-24】原措辞「将图中角色替换为全身立绘」被模型理解成**图片补全**：
+        // Forge 的 Qwen 参考图模式本质是 Edit（参考图 latent 直接进序列），上半身像素级保留、
+        // 只向外补画缺失的下半身。改为「参考外貌 → 重新绘制全新画面」以脱离编辑语义。
+        minimalPrompt = `参考图中角色的外貌与画风，重新绘制一张全新的全身立绘，从头到脚完整可见${noTextClause}`;
+        break;
+      case 'three-view':
+        minimalPrompt = `参考图中角色的外貌与画风，重新绘制${slotLabel}三视图，从头到脚完整可见${noTextClause}`;
+        break;
+      case 'general':
+      default:
+        // [2026-10-25] 用户要求：一般图像在用户没写要求时由 AI 随机设计场景与动作。
+        // 旧兜底「图中的动作」是空话，等于没给指令。
+        minimalPrompt = `参考图中角色的外貌与画风，重新绘制：${qwenExtraDescription.trim() || '自由设计一个自然的场景与动作'}${noTextClause}`;
+        break;
+    }
+
+    setSingleError(null);
+    setSingleStage('generating');
+    try {
+      const result = await enqueueSdRequest(() => window.electronAPI.sd.generateQwenWithReferences({
+        endpoint: sdConfig.endpoint,
+        prompt: minimalPrompt,
+        // 【重点标记 2026-10-24】负面提示词在 Qwen 参考图模式无效，按用户要求只提供正面提示词
+        negativePrompt: '',
+        references: qwenRefs,
+        referenceEnabled: true,
+        options: {
+          ...buildSdOptions(),
+          selectedLoras: [],
+          seed,
+          sourceContext: { source: 'asset-manager' as const },
+        },
+      }));
+
+      if (result?.success && result.imageBase64) {
+        const dataUrl = result.imageBase64.startsWith(PNG_DATA_URI_PREFIX)
+          ? result.imageBase64
+          : PNG_DATA_URI_PREFIX + result.imageBase64;
+        setGeneratedImages((prev) => [...prev, dataUrl]);
+        setCurrentImageIndex((prev) => prev + 1);
+        setSentPrompts((prev) => [...prev, minimalPrompt]);
+        setSentSeeds((prev) => [...prev, result?.seed]);
+        setSingleStage('success');
+        console.log('[AssetGenerateModal] 极简生成完成:', {
+          minimalPrompt,
+          references: `${qwenRefs.length}（极简模式: 仅取第一张，已忽略 ${allRefs.length - 1} 张）`,
+          requestedSeed: seed,
+          actualSeed: result?.seed,
+        });
+      } else {
+        setSingleError(result?.error || '生成失败');
+        setSingleStage('failed');
+      }
+    } catch (e) {
+      console.error('[AssetGenerateModal] 极简生成异常:', e);
+      setSingleError(e instanceof Error ? e.message : String(e));
+      setSingleStage('failed');
+    }
+  }, [
+    sdStatus,
+    buildQwenReferences,
+    mode,
+    targetEmotionLabel,
+    targetEmotionKey,
+    manifest,
+    targetSlot,
+    qwenExtraDescription,
+    sdConfig.endpoint,
+    buildSdOptions,
+    seed,
+  ]);
 
   // ====== AI 图片识别特征提取（Spec: add-model-capability-detection-and-image-recognition / Task 7） ======
   // 调用 ai.recognizeImageTraits 识别角色卡 PNG 图片，提取视觉特征 tag，
@@ -1917,6 +3049,157 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
     ? THREE_VIEW_SLOT_LABELS[targetSlot]
     : '';
 
+  /**
+   * [2026-10-23] Qwen-Image 2.1 参考图面板（Spec: qwen-image-2-1-… 续）。
+   *
+   * 与 SDXL 的关键差异在这里可见：SDXL 的表情生成本质是「对角色卡图做 img2img 重绘」，
+   * 没有参考图概念；Qwen 则可以**任意组合多张参考图**来锁定角色身份，
+   * 因此需要让用户明确看到并控制「这次生成参考了哪些图」。
+   * 该面板仅在 useQwen 为真时渲染，SDXL 界面完全不受影响。
+   */
+  const renderQwenReferencePanel = () => {
+    if (!useQwen) return null;
+
+    const referenceCount = buildQwenReferences().length;
+
+    return (
+      <div
+        style={{
+          marginTop: 12,
+          padding: '10px 12px',
+          borderRadius: 6,
+          border: '1px solid rgba(139, 92, 246, 0.35)',
+          background: 'rgba(139, 92, 246, 0.08)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ color: '#c4b5fd', fontSize: 12, fontWeight: 600 }}>
+            角色参考图（原生参考，用于保持角色一致性）
+          </div>
+          <Switch
+            size="small"
+            checked={referenceEnabled}
+            onChange={setReferenceEnabled}
+            checkedChildren="启用"
+            unCheckedChildren="关闭"
+          />
+        </div>
+
+        <div style={{ color: 'var(--text-tertiary, #6b7280)', fontSize: 11, marginTop: 4 }}>
+          {referenceEnabled
+            ? `${engineLabel} 会把参考图编码进提示词条件来锁定角色外观，而不是像 SDXL 那样重绘原图。当前将使用 ${referenceCount}/${QWEN_REFERENCE_LIMIT} 张参考图（来源优先级：角色卡图片 → 立绘 → 三视图 → 一般图像 → 手动追加，超出 ${QWEN_REFERENCE_LIMIT} 张从尾部截断）。`
+            : '已关闭参考图：本次仅用自然语言描述生成，角色外观可能与角色卡不完全一致。'}
+        </div>
+        {/* [2026-10-23] 成本提示：**生产参数**（1024×1024 / steps=32）串行实测——
+            0 张 16.0s、1 张 35.2s、3 张 85.5s、5 张 145.5s，即约 +23 秒/张。
+            参考图条件是**每步注入**的，所以成本随步数放大：
+            早先写的 +6.5s/张 是 steps=6 的玩具配置数据，对生产不成立，已更正。 */}
+        {referenceEnabled && referenceCount >= 2 && (
+          <div style={{ color: '#fbbf24', fontSize: 11, marginTop: 2 }}>
+            参考图越多越慢（32 步实测约 +23 秒/张，5 张约 2.5 分钟）：{referenceCount} 张预计{' '}
+            {Math.round(16 + referenceCount * 23)} 秒左右。如无必要可关闭部分来源。
+          </div>
+        )}
+
+        {referenceEnabled && (
+          <>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+              <Checkbox
+                checked={useAvatarAsReference}
+                onChange={(e) => setUseAvatarAsReference(e.target.checked)}
+              >
+                <span style={{ fontSize: 12 }}>角色卡图片（推荐，最能锁定身份）</span>
+              </Checkbox>
+              <Checkbox
+                checked={useUploadedAssetsAsReference}
+                onChange={(e) => setUseUploadedAssetsAsReference(e.target.checked)}
+              >
+                <span style={{ fontSize: 12 }}>已上传的立绘素材（补充全身/服装信息）</span>
+              </Checkbox>
+              {/* [2026-10-23] 新增两类来源：用户要求参考图不应只有立绘 */}
+              <Checkbox
+                checked={useThreeViewAsReference}
+                onChange={(e) => setUseThreeViewAsReference(e.target.checked)}
+              >
+                <span style={{ fontSize: 12 }}>
+                  已上传的三视图（正视/侧视/背视，按本次裸体状态自动取舍槽位）
+                </span>
+              </Checkbox>
+              <Checkbox
+                checked={useGeneralAsReference}
+                onChange={(e) => setUseGeneralAsReference(e.target.checked)}
+              >
+                <span style={{ fontSize: 12 }}>已上传的一般图像（补充场景与造型）</span>
+              </Checkbox>
+            </div>
+
+            {/* 手动参考图 */}
+            <div style={{ marginTop: 8 }}>
+              <Button
+                size="small"
+                icon={<PictureOutlined />}
+                onClick={() => {
+                  const input = document.createElement('input');
+                  input.type = 'file';
+                  input.accept = 'image/*';
+                  input.multiple = true;
+                  input.onchange = async () => {
+                    const files = Array.from(input.files || []);
+                    const remain = 3 - manualReferences.length;
+                    const picked = files.slice(0, Math.max(0, remain));
+                    if (files.length > picked.length) {
+                      message.warning(`最多再追加 ${Math.max(0, remain)} 张参考图`);
+                    }
+                    const urls: string[] = [];
+                    for (const f of picked) {
+                      const url = await new Promise<string>((resolve) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+                        reader.onerror = () => resolve('');
+                        reader.readAsDataURL(f);
+                      });
+                      if (url) urls.push(url);
+                    }
+                    if (urls.length) setManualReferences((prev) => [...prev, ...urls].slice(0, 3));
+                  };
+                  input.click();
+                }}
+                disabled={manualReferences.length >= 3}
+              >
+                追加参考图
+              </Button>
+              <span style={{ marginLeft: 8, color: 'var(--text-tertiary, #6b7280)', fontSize: 11 }}>
+                已追加 {manualReferences.length}/3 张
+              </span>
+              {manualReferences.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                  {manualReferences.map((url, idx) => (
+                    <div key={idx} style={{ position: 'relative' }}>
+                      <img
+                        src={url}
+                        alt={`参考图 ${idx + 1}`}
+                        style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 4, border: '1px solid rgba(255,255,255,0.15)' }}
+                      />
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        style={{ position: 'absolute', top: -6, right: -6, minWidth: 18, width: 18, height: 18, padding: 0 }}
+                        onClick={() => setManualReferences((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        ×
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
   /** SD 状态指示器 */
   const renderSdStatusIndicator = () => {
     let color: string = 'default';
@@ -1993,7 +3276,24 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             whiteSpace: 'nowrap',
           }}
         >
-          {mode === 'batch-expression' || mode === 'single-expression'
+          {/* [2026-10-23] 引擎切换（NFR-4）：两种引擎的提示词来源完全不同，头部文案必须跟着切换，
+              否则 Qwen 用户会看到「模板: {camera}, {traits}…」这类标签模板提示而误以为仍在用标签 */}
+          {useQwen ? (
+            <span>
+              {engineLabel} · 自然语言控制：自动组织「画面意图 + 角色外貌 + 构图背景」的完整描述，
+              可在下方「画面描述」中自由修改
+              {/* [2026-10-23] LoRA 与提示词范式无关：Forge 通过 prompt 里的 <lora:名:权重>
+                  标签加载，SDXL 与 Qwen21 共用同一解析器（实测：不存在的 LoRA 零像素差，
+                  真实 LoRA 差异随权重单调增大）。这里显式告知，避免用户以为 Qwen 不能用 LoRA。 */}
+              {/* [2026-11-13] LoRA 由 Forge 的 prompt 标签解析，属 Qwen/SDXL 通道专属；
+                  MiniMax-H3 走 ComfyUI 固定工作流、不解析 <lora:> 标签，此提示对 MiniMax 隐藏 */}
+              {isQwenEngine && (
+              <span style={{ color: '#7dd3fc' }}>
+                {' '}· LoRA 同样生效（由 prompt 标签驱动，与 SDXL 一致）
+              </span>
+              )}
+            </span>
+          ) : mode === 'batch-expression' || mode === 'single-expression'
             ? sdConfig.positivePromptTemplate
               ? '提示词模板: ' +
                 sdConfig.positivePromptTemplate.slice(0, 60) +
@@ -2384,6 +3684,27 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           <span>
             携带角色特征（启用 {enabledCount}/{traits.length}）：
           </span>
+          {/* [2026-10-23] Qwen 模式的特征职责说明。
+              用户实测结论：外观完全取自参考图效果更好（角色卡文字与卡面图不一定一致）。
+              这里把「哪些分类参与生成」直接告知用户，避免他们困惑于
+              「我填了头部特征为什么没生效」。 */}
+          {useQwen && (
+            <Tooltip
+              title={
+                identityFromReference
+                  ? 'Qwen 模式下外观完全以参考图为准，因此「基本特征 / 头部特征 / 身体特征」不参与生成。'
+                    + '参与生成的只有：上装 / 下装 / 内衣（裸体开关可关闭）、配饰，'
+                    + '以及你自行填写的「人物姿势 / 人物表情 / 背景环境」。'
+                  : '当前未启用参考图，因此外观需要由特征描述提供：'
+                    + '「基本特征 / 头部特征 / 身体特征」会参与生成。'
+                    + '启用参考图后，外观将完全以参考图为准。'
+              }
+            >
+              <Tag color="purple" style={{ margin: 0, fontSize: 11, cursor: 'help' }}>
+                {identityFromReference ? '外观取自参考图' : '外观取自特征'}
+              </Tag>
+            </Tooltip>
+          )}
           {isExpressionMode && (
             <Tooltip title="表情模式下，「人物表情」分类特征已自动清空（由情绪预设 EMOTION_PROMPT_MAP 提供表情 tag），避免与预置提示词冲突。其他模式不受影响。">
               <Tag color="orange" style={{ margin: 0, fontSize: 11, cursor: 'help' }}>
@@ -2488,6 +3809,16 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
               // 【Spec: optimize-expression-preset-prompts】表情模式下 expression 分类自动过滤
               const isCatAutoFiltered =
                 isExpressionMode && category.id === 'expression';
+              /**
+               * [2026-10-23] Qwen + 参考图模式下，外观类分类**不参与生成**。
+               *
+               * 用户实测结论：外观完全取自参考图效果更好。这里给出明确标识，
+               * 避免用户困惑「我填了头部特征为什么没生效」。**不置灰、不阻止编辑** ——
+               * 数据仍保留（关掉参考图或换回 SDXL 就重新生效）。
+               */
+              const isCatIgnoredByQwen =
+                useQwen && identityFromReference
+                && APPEARANCE_TRAIT_CATEGORY_IDS.includes(category.id);
               return (
                 <Collapse.Panel
                   key={category.id}
@@ -2501,6 +3832,16 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
                         >
                           已自动清空
                         </Tag>
+                      )}
+                      {isCatIgnoredByQwen && (
+                        <Tooltip title="Qwen 模式下角色外观完全以参考图为准，本分类不会写进提示词（数据保留，关闭参考图或切回 SDXL 后恢复生效）。">
+                          <Tag
+                            color="default"
+                            style={{ marginLeft: 6, marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', cursor: 'help' }}
+                          >
+                            不参与生成
+                          </Tag>
+                        </Tooltip>
                       )}
                       <span
                         style={{
@@ -2913,6 +4254,8 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
 
   /** ADetailer 未安装警告 */
   const renderAdetailerWarning = () => {
+    // [2026-10-23] Qwen-Image 2.1 走 txt2img，不经过 ADetailer，警告与该引擎无关（AC-10「无标签式残留」）
+    if (useQwen) return null;
     if (sdStatus !== 'available') return null;
     if (!sdConfig.adetailerEnabled) return null;
     if (adetailerAvailable !== false) return null;
@@ -2962,27 +4305,49 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
       }}
     >
       <Space size={[16, 4]} wrap>
+        {/* [2026-10-23] 引擎标识（NFR-4）：两个出图功能的当前引擎必须一眼可辨 */}
+        <Tag color={useQwen ? 'purple' : 'blue'}>引擎：{engineLabel}</Tag>
         <Tag>端点：{sdConfig.endpoint}</Tag>
-        <Tag>步数：{sdConfig.steps}</Tag>
-        <Tag>CFG：{sdConfig.cfgScale}</Tag>
-        <Tag>采样器：{sdConfig.sampler || 'DPM++ 2M Karras'}</Tag>
-        <Tag>去噪：{sdConfig.denoisingStrength}</Tag>
-        <Tag color="geekblue">尺寸：{selectedSize.width}×{selectedSize.height}</Tag>
-        <Tag
-          color={
-            !sdConfig.adetailerEnabled
-              ? 'default'
-              : adetailerAvailable === false
-                ? 'orange'
-                : 'green'
-          }
-        >
-          ADetailer：{sdConfig.adetailerEnabled ? '开' : '关'}
-          {sdConfig.adetailerEnabled && adetailerAvailable === false && '（未检测到）'}
-          {sdConfig.adetailerEnabled && adetailerAvailable === true && '（已就绪）'}
-          {sdConfig.adetailerEnabled && ` · ${sdConfig.adModel}`}
-          {sdConfig.adetailerEnabled && ` · 去噪${sdConfig.adDenoisingStrength}`}
+        {/* [2026-11-14] MiniMax-H3 采样参数在工作流中固定（euler/simple/6 步/CFG 1），
+            不能再显示 sdConfig 里的用户值（否则出现「界面写 50 步、ComfyUI 日志 6/6」的误解） */}
+        <Tag>步数：{sdConfig.modelType === 'minimax-h3' ? '6（固定）' : sdConfig.steps}</Tag>
+        <Tag>CFG：{sdConfig.modelType === 'minimax-h3' ? '1（固定）' : sdConfig.cfgScale}</Tag>
+        <Tag>
+          采样器：{sdConfig.modelType === 'minimax-h3' ? 'euler / simple（固定）' : sdConfig.sampler || 'DPM++ 2M Karras'}
         </Tag>
+        {/* [2026-10-23] 去噪强度只作用于 img2img（SDXL 表情路径）；Qwen 走 txt2img，不展示该参数避免误导 */}
+        {!useQwen && <Tag>去噪：{sdConfig.denoisingStrength}</Tag>}
+        <Tag color="geekblue">尺寸：{selectedSize.width}×{selectedSize.height}</Tag>
+        {/* [2026-10-23] ADetailer 仅 SDXL 路径启用（Qwen 的 txt2img 不经过 ADetailer） */}
+        {!useQwen && (
+          <Tag
+            color={
+              !sdConfig.adetailerEnabled
+                ? 'default'
+                : adetailerAvailable === false
+                  ? 'orange'
+                  : 'green'
+            }
+          >
+            ADetailer：{sdConfig.adetailerEnabled ? '开' : '关'}
+            {sdConfig.adetailerEnabled && adetailerAvailable === false && '（未检测到）'}
+            {sdConfig.adetailerEnabled && adetailerAvailable === true && '（已就绪）'}
+            {sdConfig.adetailerEnabled && ` · ${sdConfig.adModel}`}
+            {sdConfig.adetailerEnabled && ` · 去噪${sdConfig.adDenoisingStrength}`}
+          </Tag>
+        )}
+        {/* [2026-11-13] 挂载提示是 Qwen 专属（MiniMax 走 ComfyUI 固定节点，无此概念）→ isQwenEngine */}
+        {isQwenEngine && (
+          <Tag color="purple">挂载：文本编码器 + VAE（Qwen-Image 2.1 必需）</Tag>
+        )}
+        {/* [2026-10-30] 角色一致性概览（仅 SDXL 路径）- Spec: implement-sdxl-character-consistency-pipeline / Task 5 */}
+        {!useQwen && (
+          <Tag color={consistencyEnabled ? 'geekblue' : 'default'}>
+            {consistencyEnabled
+              ? `一致性：${CONSISTENCY_PRESET_OPTIONS.find((o) => o.value === consistencyPresetId)?.label ?? consistencyPresetId} · 权重${consistencyWeight.toFixed(2)}`
+              : '一致性：关闭'}
+          </Tag>
+        )}
         <Tag color="purple">特征：启用 {enabledTraitTexts.length}/{effectiveTraits.length}</Tag>
         {isNudeSlot && (
           <Tag color="pink">
@@ -3003,6 +4368,93 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
 
   /** 批量模式主体 UI（batch-expression） */
   const renderBatchMode = () => {
+    /**
+     * [2026-10-24] 逐张预览网格：批量生成过程中已经出图的表情立即显示，
+     * 让用户在等待其余情绪时就能看到结果（不再只在全部结束后才可见）。
+     */
+    const renderBatchGrid = (compact: boolean) => {
+      if (batchItems.length === 0) return null;
+      return (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: `repeat(auto-fill, minmax(${compact ? 72 : 96}px, 1fr))`,
+            gap: 8,
+            maxHeight: compact ? 190 : 260,
+            overflowY: 'auto',
+            padding: 4,
+          }}
+        >
+          {batchItems.map((item) => (
+            <div
+              key={item.key}
+              style={{
+                position: 'relative',
+                aspectRatio: '1 / 1',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: 8,
+                overflow: 'hidden',
+                background: 'var(--bg-tertiary, #1e293b)',
+                border: `1px solid ${
+                  item.status === 'success'
+                    ? 'rgba(52, 211, 153, 0.5)'
+                    : item.status === 'failed'
+                      ? 'rgba(248, 113, 113, 0.5)'
+                      : item.status === 'generating'
+                        ? 'rgba(99, 102, 241, 0.7)'
+                        : 'var(--border-color, #334155)'
+                }`,
+              }}
+            >
+              {item.image ? (
+                <img
+                  src={item.image}
+                  alt={item.label}
+                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                />
+              ) : item.status === 'generating' ? (
+                <Spin indicator={<LoadingOutlined spin />} />
+              ) : item.status === 'failed' ? (
+                <Tooltip title={item.error || '生成失败'}>
+                  <CloseCircleOutlined style={{ color: '#f87171', fontSize: 18 }} />
+                </Tooltip>
+              ) : (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-tertiary, #64748b)',
+                    textAlign: 'center',
+                    padding: '0 4px',
+                  }}
+                >
+                  {item.label}
+                </span>
+              )}
+              {item.image && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    bottom: 0,
+                    left: 0,
+                    right: 0,
+                    padding: '1px 0',
+                    fontSize: 10,
+                    color: '#fff',
+                    textAlign: 'center',
+                    background: 'rgba(0, 0, 0, 0.55)',
+                  }}
+                >
+                  {item.label}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      );
+    };
+
     // 生成完成（或取消）后的汇总
     if (batchStage === 'complete' || batchStage === 'cancelled') {
       const totalEmotions = EMOTION_PRESETS.length + (manifest?.customEmotions?.length ?? 0);
@@ -3056,6 +4508,7 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             )}
             ｜ 共 {summary.total} 个
           </div>
+          {renderBatchGrid(false)}
           <Button type="primary" onClick={onClose}>
             关闭
           </Button>
@@ -3115,6 +4568,9 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             </span>
           </div>
 
+          {/* [2026-10-24] 已生成的表情即时可见，边生成边展示 */}
+          {renderBatchGrid(true)}
+
           <div style={{ textAlign: 'center' }}>
             <Button danger onClick={handleBatchCancel} icon={<CloseCircleOutlined />}>
               取消生成
@@ -3137,13 +4593,13 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         <Alert
           type="info"
           showIcon
-          message="批量生成 31 个预置情绪表情"
+          message="全选生成：全部预置情绪 + 自定义情绪"
           description={
             <div style={{ fontSize: 12 }}>
-              将为该角色生成全部 31 个预置情绪（default / admiration / ... /
-              cheerfulness）的表情图片，每张生成成功后会立即保存到角色卡表情目录。
+              与该角色「单个表情」生成使用完全相同的管线（AI 分析参考图与角色设定 → 融合提示词 →
+              {useQwen ? ` ${engineLabel} 出图` : ' img2img 出图'}），逐张生成并立即保存到角色卡表情目录。
               <br />
-              预计耗时取决于 SD 速度，通常每张约 5-15 秒。
+              生成过程中，已完成的表情会实时显示在下方缩略图里，无需等全部结束。
             </div>
           }
         />
@@ -3171,6 +4627,51 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
   };
 
   /**
+   * [2026-10-23] 立绘裸体开关面板（仅 illustration 模式渲染）。
+   *
+   * 背景：用户实测立绘「下体没有生成」，而期望是裸露的角色设定图。
+   * 三视图有 `-nude` 槽位表达裸露，立绘没有对应概念，故新增此显式开关。
+   * 与三视图 nude 变体复用同一套提示词措辞（qwenPromptBuilder 的 NUDE_BODY_STATE）。
+   *
+   * 仅 Qwen 引擎渲染：SDXL 的裸露由 Danbooru 标签表达（见 assetPromptTemplates 的
+   * NUDE_FIXED_TAGS），本开关不参与 SDXL 路径，避免污染标签逻辑。
+   */
+  const renderIllustrationNudePanel = () => {
+    if (!useQwen) return null;
+    if (mode !== 'illustration') return null;
+
+    return (
+      <div
+        style={{
+          border: '1px solid rgba(255, 105, 180, 0.35)',
+          borderRadius: 8,
+          padding: '10px 12px',
+          background: 'rgba(255, 105, 180, 0.06)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>裸体立绘</div>
+            <div style={{ fontSize: 11, opacity: 0.65, marginTop: 2 }}>
+              开启后提示词会声明角色未穿衣物、身体结构完整呈现，并自动过滤上装/下装/内衣特征
+            </div>
+          </div>
+          <Switch
+            size="small"
+            checked={illustrationNude}
+            onChange={(v) => setIllustrationNude(v)}
+          />
+        </div>
+        {illustrationNude && (
+          <div style={{ fontSize: 11, color: '#ff85c0', marginTop: 6 }}>
+            已开启：本次生成不会携带衣物特征（配饰保留）
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  /**
    * 单次模式参数面板（左栏内容）
    * 包含 Alert + 参数概览 + 正/负面提示词 + 生成按钮
    * 由 Modal body 的左栏容器包裹（与 renderHeader / renderTraitsPanel / SizeSelector 等并列）
@@ -3185,16 +4686,33 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         ? '生成一般图像'
         : `生成${threeViewSlotLabel}三视图`;
 
+    /**
+     * [2026-10-30] SDXL 且角色一致性开启时，把「不使用图像参考」改写为正向表述
+     * （Spec: implement-sdxl-character-consistency-pipeline / Task 5）。Qwen 文案保持原样。
+     */
+    const referenceHint = !useQwen && consistencyEnabled
+      ? '参考图将作为 IP-Adapter 条件注入以锁定角色身份'
+      : '不使用图像参考';
+
     const idleDesc =
       mode === 'single-expression'
-        ? '点击「生成」按钮，将通过 SD img2img 基于角色卡基底图片生成该情绪表情。'
+        ? useQwen
+          ? `点击「生成」按钮，将用一段描述神态与构图的自然语言描述，由 ${engineLabel} 文生图生成该情绪表情。`
+          : '点击「生成」按钮，将通过 SD img2img 基于角色卡基底图片生成该情绪表情。'
         : mode === 'illustration'
-    ? '点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成角色立绘（{camera} 默认 full body，可在上方视角镜头下拉调整），不使用图像参考。'
+    ? useQwen
+      ? `点击「生成」按钮，将以「全身立绘」的自然语言描述交给 ${engineLabel} 文生图生成角色立绘（不再使用视角镜头标签）。`
+      : `点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成角色立绘（{camera} 默认 full body，可在上方视角镜头下拉调整），${referenceHint}。`
         : mode === 'general'
-        ? '点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成一般场景图像，不使用图像参考。'
-        : `点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成${threeViewSlotLabel}三视图（solo 单角色 + white background），不使用图像参考。`;
+        ? useQwen
+          ? `点击「生成」按钮，将以一段场景插画描述交给 ${engineLabel} 文生图生成一般图像。`
+          : `点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成一般场景图像，${referenceHint}。`
+        : useQwen
+          ? `点击「生成」按钮，将以「${threeViewSlotLabel}单角色设定图」的自然语言描述交给 ${engineLabel} 生成（视角直接写进描述，不使用 view 标签）。`
+          : `点击「生成」按钮，将通过 SD 文生图（提示词 + 角色 LoRA）生成${threeViewSlotLabel}三视图（solo 单角色 + white background），${referenceHint}。`;
 
-    const isGenerating = singleStage === 'generating';
+    // [2026-10-24] 分析 / 融合阶段（4 步管线前两步，同一次 IPC 内完成）同样视为忙碌：按钮禁用、提示词不可编辑
+    const isGenerating = singleStage === 'generating' || singleStage === 'analyzing';
 
     return (
       <>
@@ -3202,6 +4720,187 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
 
         {/* 参数概览 */}
         {renderParamsOverview()}
+
+        {/* [2026-10-30] 角色一致性卡片（仅 SDXL 非 Qwen 路径）
+            Spec: implement-sdxl-character-consistency-pipeline / Task 5
+            参考图经 IP-Adapter Plus（CLIP 图像嵌入）注入；不使用 InsightFace 系人脸检测。 */}
+        {!useQwen && (
+          <div
+            style={{
+              padding: 12,
+              background: 'rgba(99,102,241,0.08)',
+              border: '1px solid rgba(99,102,241,0.2)',
+              borderRadius: 8,
+              marginBottom: 16,
+              fontSize: 12,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 8,
+              }}
+            >
+              <span style={{ fontWeight: 600, color: 'var(--text-primary, #e2e8f0)' }}>
+                角色一致性（SDXL）
+              </span>
+              <Switch
+                size="small"
+                checked={consistencyEnabled}
+                onChange={(v) => setConsistencyEnabled(v)}
+                disabled={isGenerating}
+              />
+            </div>
+
+            <div style={{ color: 'var(--text-secondary, #94a3b8)', marginBottom: 4 }}>
+              参考图来源
+            </div>
+            <Select
+              size="small"
+              value={consistencyRefSource}
+              onChange={(v) => setConsistencyRefSource(v)}
+              disabled={isGenerating || !consistencyEnabled}
+              style={{ width: '100%', marginBottom: 8 }}
+              options={[
+                { label: '角色卡图片', value: 'avatar' },
+                { label: '上次生成图', value: 'last-generated' },
+                { label: '手动上传', value: 'manual' },
+              ]}
+            />
+
+            <div style={{ color: 'var(--text-secondary, #94a3b8)', marginBottom: 4 }}>
+              场景预设
+            </div>
+            <Select
+              size="small"
+              value={consistencyPresetId}
+              onChange={(v) => setConsistencyPresetId(v)}
+              disabled={isGenerating || !consistencyEnabled}
+              style={{ width: '100%', marginBottom: 8 }}
+              options={CONSISTENCY_PRESET_OPTIONS}
+            />
+
+            <div style={{ color: 'var(--text-secondary, #94a3b8)', marginBottom: 4 }}>
+              IP-Adapter 权重：{consistencyWeight.toFixed(2)}
+            </div>
+            <Slider
+              min={0.3}
+              max={1.0}
+              step={0.05}
+              value={consistencyWeight}
+              onChange={(v) => setConsistencyWeight(v)}
+              disabled={isGenerating || !consistencyEnabled}
+              style={{ margin: '0 0 8px' }}
+            />
+
+            {/* 手动来源：上传参考图（读成 data URI 存入 consistencyManualRef） */}
+            {consistencyRefSource === 'manual' && (
+              <div style={{ marginBottom: 8 }}>
+                <Upload
+                  accept="image/*"
+                  showUploadList={false}
+                  beforeUpload={(file) => {
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      if (typeof reader.result === 'string') {
+                        setConsistencyManualRef(reader.result);
+                      }
+                    };
+                    reader.readAsDataURL(file as File);
+                    // 阻止 antd 自动上传：本地只保存 data URI
+                    return false;
+                  }}
+                >
+                  <Button
+                    size="small"
+                    icon={<PictureOutlined />}
+                    disabled={isGenerating || !consistencyEnabled}
+                  >
+                    上传参考图
+                  </Button>
+                </Upload>
+                {consistencyManualRef && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                    <img
+                      src={consistencyManualRef}
+                      alt="一致性参考图"
+                      style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 6 }}
+                    />
+                    <Button
+                      size="small"
+                      onClick={() => setConsistencyManualRef('')}
+                      disabled={isGenerating}
+                    >
+                      清除
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 固定 Seed（-1 = 随机）：固定 seed 稳定画风，姿势仍需参考图 / ControlNet 复用 */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span style={{ color: 'var(--text-secondary, #94a3b8)' }}>固定 Seed</span>
+              <Switch
+                size="small"
+                checked={seed !== -1}
+                disabled={isGenerating}
+                onChange={(checked) =>
+                  setSeed(
+                    checked
+                      ? seed > 0
+                        ? seed
+                        : typeof currentSentSeed === 'number'
+                          ? currentSentSeed
+                          : 20261030
+                      : -1,
+                  )
+                }
+              />
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text-tertiary, #6b7280)', marginBottom: 8 }}>
+              固定 seed 可稳定画风，但姿势需配合参考图/ControlNet 才能复用
+            </div>
+
+            {/* 降级提示：本机缺 SDXL 版 IP-Adapter 模型（不阻断生成） */}
+            {consistencyEnabled &&
+              sdConditioning &&
+              sdConditioning.sdxlIpAdapterModels.length === 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 0 }}
+                  message="未检测到 SDXL 版 IP-Adapter 模型，已降级为固定 seed + 特征 tag"
+                  description={
+                    <div style={{ fontSize: 11 }}>
+                      {sdConditioning.fallbackReason && (
+                        <div>降级原因：{sdConditioning.fallbackReason}</div>
+                      )}
+                      <div>
+                        缺失模型：
+                        {(sdConditioning.missingSdxlModels.length > 0
+                          ? sdConditioning.missingSdxlModels
+                          : CONSISTENCY_BUILTIN_MODEL_LIST
+                        ).join('、')}
+                      </div>
+                      <div>
+                        生成仍可正常进行；模型放置到 Forge 的 models/ipadapter 与 models/ControlNet
+                        后重启 Forge。
+                      </div>
+                    </div>
+                  }
+                />
+              )}
+          </div>
+        )}
 
         {/* 正面提示词（可编辑，生成中 disabled） */}
         <div>
@@ -3212,20 +4911,63 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
               marginBottom: 6,
             }}
           >
-            正面提示词（可编辑）：
+            {/* [2026-10-23] Qwen 自然语言形态：标题与说明都改为「画面描述」语义（AC-4） */}
+            {useQwen ? '画面描述（自然语言，可自由修改）：' : '正面提示词（可编辑）：'}
           </div>
           <Input.TextArea
             value={positivePrompt}
             onChange={(e) => setPositivePrompt(e.target.value)}
-            autoSize={{ minRows: 3, maxRows: 6 }}
+            autoSize={{ minRows: useQwen ? 5 : 3, maxRows: useQwen ? 10 : 6 }}
             disabled={isGenerating}
+            placeholder={useQwen ? '用完整的句子描述你想要的画面…' : undefined}
             style={{
               background: 'rgba(15, 15, 26, 0.6)',
               color: 'var(--text-primary, #e2e8f0)',
               borderColor: 'rgba(255, 255, 255, 0.1)',
+              lineHeight: useQwen ? 1.7 : undefined,
             }}
           />
+          {useQwen && (
+            <div
+              style={{
+                marginTop: 4,
+                fontSize: 11,
+                color: 'var(--text-tertiary, #6b7280)',
+              }}
+            >
+              这段描述由角色特征、情绪与画面类型自动组织成完整句子后直接提交给 {engineLabel}，
+              不需要写成 tag。
+            </div>
+          )}
         </div>
+
+        {/* [2026-10-23] 画面补充描述（仅 Qwen 自然语言形态）
+            与上面的「画面描述」以句子的方式合并：上面是自动生成的主体描述，这里是用户追加的自由描述。 */}
+        {useQwen && (
+          <div>
+            <div
+              style={{
+                color: 'var(--text-secondary, #94a3b8)',
+                fontSize: 12,
+                marginBottom: 6,
+              }}
+            >
+              画面补充描述（可选，会追加到画面描述之后）：
+            </div>
+            <Input.TextArea
+              value={qwenExtraDescription}
+              onChange={(e) => setQwenExtraDescription(e.target.value)}
+              autoSize={{ minRows: 2, maxRows: 4 }}
+              disabled={isGenerating}
+              placeholder="例如：她站在雨夜的街口，霓虹灯把湿地面映成红色，镜头是低角度仰拍。"
+              style={{
+                background: 'rgba(15, 15, 26, 0.6)',
+                color: 'var(--text-primary, #e2e8f0)',
+                borderColor: 'rgba(139, 92, 246, 0.25)',
+              }}
+            />
+          </div>
+        )}
 
         {/* 负面提示词（可编辑，生成中 disabled） */}
         <div>
@@ -3236,7 +4978,8 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
               marginBottom: 6,
             }}
           >
-            负面提示词（可编辑）：
+            {/* [2026-10-23] Qwen 下负面内容同样是自然语言否定句，不是 tag 串（AC-4 / NFR-3） */}
+            {useQwen ? '不要出现的画面内容（自然语言否定句）：' : '负面提示词（可编辑）：'}
           </div>
           <Input.TextArea
             value={negativePrompt}
@@ -3251,7 +4994,45 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           />
         </div>
 
-        <div style={{ textAlign: 'center' }}>
+        {/* [2026-10-24] Seed 输入（-1 = 随机）：固定 seed 可稳定画风，挑到满意值后可保存 */}
+        <div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 6,
+            }}
+          >
+            <span
+              style={{
+                color: 'var(--text-secondary, #94a3b8)',
+                fontSize: 12,
+              }}
+            >
+              Seed（-1 = 随机）：
+            </span>
+            <Button
+              size="small"
+              onClick={handleResetSeed}
+              disabled={isGenerating}
+              title="恢复随机（-1）并写入本角色卡设置"
+            >
+              恢复随机
+            </Button>
+          </div>
+          <InputNumber
+            value={seed}
+            onChange={(v) => setSeed(typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : -1)}
+            disabled={isGenerating}
+            min={-1}
+            precision={0}
+            style={{ width: '100%' }}
+            placeholder="-1 表示每次随机"
+          />
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Button
             type="primary"
             size="large"
@@ -3266,6 +5047,19 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           >
             {isGenerating ? '生成中...' : '生成'}
           </Button>
+          {/* [2026-10-24] 极简生成：只发一句「将图中角色替换为…」+ 参考图，用于对照四步管线的效果 */}
+          {useQwen && (
+            <Tooltip title="极简对照：只发一句「参考图中角色 → 重新绘制…」+ 单张参考图；不注入角色特征/性格/画风锁，不跑 AI 分析融合，也不发负面提示词（Qwen 参考图模式下负面词无效）">
+              <Button
+                size="large"
+                icon={<ExperimentOutlined />}
+                onClick={handleMinimalGenerate}
+                disabled={sdStatus !== 'available' || isGenerating}
+              >
+                极简生成
+              </Button>
+            </Tooltip>
+          )}
         </div>
       </>
     );
@@ -3286,16 +5080,20 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         ? '已生成一般图像'
         : `已生成${threeViewSlotLabel}三视图`;
 
-    const generatingTip =
-      mode === 'single-expression'
+    // [2026-10-24] 4 步管线的前两步（分析参考图 + AI 融合提示词）的提示文案
+    const preparationTip = singleStage === 'analyzing'
+      ? '正在分析参考图并融合提示词...'
+      : null;
+    const generatingTip = preparationTip
+      || (mode === 'single-expression'
         ? '正在生成表情图片...'
         : mode === 'illustration'
         ? '正在生成角色立绘...'
         : mode === 'general'
         ? '正在生成一般图像...'
-        : `正在生成${threeViewSlotLabel}三视图...`;
+        : `正在生成${threeViewSlotLabel}三视图...`);
 
-    const isGenerating = singleStage === 'generating';
+    const isGenerating = singleStage === 'generating' || singleStage === 'analyzing';
 
     // 生成成功 - 展示结果预览
     if (singleStage === 'success' && generatedImage) {
@@ -3363,6 +5161,99 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             description="点击「保存」将当前预览图片写入角色卡素材目录（保存后弹窗保持打开，可继续生成更多图像）；点击「重新生成」将追加一张新图到历史。可用左右按钮浏览本次会话已生成的所有图片。"
           />
 
+          {/* [2026-10-24] 最终提示词回显（用户要求：生成完毕后可在图片下方核对实际发给引擎的提示词） */}
+          {currentSentPrompt && (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.5))',
+                border: '1px solid var(--border-color, #3f3f5a)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 6,
+                }}
+              >
+                <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary, #e2e8f0)' }}>
+                  最终发给 {useQwen ? engineLabel : '出图引擎'} 的提示词
+                </span>
+                <Button size="small" icon={<CopyOutlined />} onClick={handleCopySentPrompt}>
+                  复制
+                </Button>
+              </div>
+              <div
+                style={{
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  color: 'var(--text-secondary, #cbd5e1)',
+                  fontFamily: 'Consolas, Menlo, monospace',
+                  userSelect: 'text',
+                }}
+              >
+                {currentSentPrompt}
+              </div>
+            </div>
+          )}
+
+          {/* [2026-10-24] 本次实际 seed 回显 + 一键固定到本角色卡（固定后用同一 seed 可复现画风） */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: 10,
+              borderRadius: 8,
+              background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.5))',
+              border: '1px solid var(--border-color, #3f3f5a)',
+            }}
+          >
+            <span style={{ fontSize: 12, color: 'var(--text-secondary, #cbd5e1)' }}>
+              {currentSentSeed !== undefined ? (
+                <>
+                  本次 Seed：
+                  <span
+                    style={{
+                      color: 'var(--text-primary, #e2e8f0)',
+                      fontFamily: 'Consolas, Menlo, monospace',
+                      fontWeight: 600,
+                      userSelect: 'text',
+                    }}
+                  >
+                    {currentSentSeed}
+                  </span>
+                  {seed === currentSentSeed && (
+                    <Tag color="green" style={{ marginLeft: 8 }}>已固定为本角色卡 seed</Tag>
+                  )}
+                </>
+              ) : (
+                '本次生成未回传 seed（当前引擎/生成路径不支持回传）'
+              )}
+            </span>
+            {currentSentSeed !== undefined && (
+              <Button
+                size="small"
+                icon={<SaveOutlined />}
+                onClick={handleSaveSeed}
+                loading={savingSeed}
+                disabled={seed === currentSentSeed}
+                title="把本次 seed 写入本角色卡生成设置，之后用同一 seed 出图以固定画风"
+              >
+                保存为固定 seed
+              </Button>
+            )}
+          </div>
+
           <div style={{ display: 'flex', justifyContent: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Button
               type="primary"
@@ -3423,9 +5314,11 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             <div style={{ width: 384, height: 384 }} />
           </Spin>
           <div style={{ color: 'var(--text-secondary, #94a3b8)', fontSize: 12, textAlign: 'center' }}>
-            {mode === 'single-expression'
-              ? 'SD img2img 生成中，请稍候（通常 5-15 秒）...'
-              : 'SD 文生图生成中，请稍候（通常 5-15 秒）...'}
+            {useQwen
+              ? `${engineLabel} 文生图生成中，请稍候${isQwenEngine ? '（首次生成需加载文本编码器，可能较慢）' : ''}...`
+              : mode === 'single-expression'
+                ? 'SD img2img 生成中，请稍候（通常 5-15 秒）...'
+                : 'SD 文生图生成中，请稍候（通常 5-15 秒）...'}
           </div>
         </>
       );
@@ -3482,8 +5375,10 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
         },
       }}
       footer={
-        // 批量生成中或单次生成中由内部按钮控制关闭；其他状态下提供「关闭」按钮
-        batchStage === 'generating' || singleStage === 'generating' ? (
+        // 批量生成中或单次生成（含分析 / 融合阶段）中由内部按钮控制关闭；其他状态下提供「关闭」按钮
+        batchStage === 'generating'
+        || singleStage === 'generating'
+        || singleStage === 'analyzing' ? (
           <Button onClick={onClose} disabled>
             关闭
           </Button>
@@ -3519,6 +5414,8 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
             {/* 【Spec: add-prompt-generation-in-asset-modal】提示词生成面板（携带角色特征区域正上方） */}
             {renderPromptGenPanel()}
             {renderTraitsPanel()}
+            {/* [2026-10-23] Qwen 参考图面板（仅 Qwen 引擎渲染，SDXL 不受影响） */}
+            {renderQwenReferencePanel()}
             {/* 2026-07-29 新增 - 用户自定义输出尺寸选择器（所有生成模式可见） */}
             <SizeSelector
               width={selectedSize.width}
@@ -3552,6 +5449,10 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
               {/* 【Spec: add-prompt-generation-in-asset-modal】提示词生成面板（携带角色特征区域正上方） */}
               {renderPromptGenPanel()}
               {renderTraitsPanel()}
+              {/* [2026-10-23] Qwen 参考图面板（仅 Qwen 引擎渲染，SDXL 不受影响） */}
+              {renderQwenReferencePanel()}
+              {/* [2026-10-23] 立绘裸体开关（仅 Qwen + illustration 模式渲染） */}
+              {renderIllustrationNudePanel()}
               <SizeSelector
                 width={selectedSize.width}
                 height={selectedSize.height}
@@ -3561,12 +5462,14 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
                   * 三视图模式不渲染（视角由 targetSlot 程序化决定 front/side/back，不可用户选择）
                   * 立绘/表情（SDXL）/一般图像模板含 {camera} 占位符，选中 tag 由 applyTraitsAndLora 替换
                   * 弹窗打开/模式切换时自动初始化为模式默认值（立绘=full body，表情=portrait, looking at viewer）
-                  * 生成中禁用，避免切换 */ }
-              {mode !== 'three-view' && (
+                  * 生成中禁用，避免切换
+                  * [2026-10-23] Qwen-Image 2.1 下不渲染：视角由自然语言描述（景别/构图句子）表达，
+                  *   CameraAngleSelector 输出的是 SDXL 标签（full_body / from above 等），属于标签式控制（AC-4）。 */}
+              {mode !== 'three-view' && !useQwen && (
                 <CameraAngleSelector
                   value={selectedCameraAngle}
                   onChange={setSelectedCameraAngle}
-                  disabled={singleStage === 'generating'}
+                  disabled={singleStage === 'generating' || singleStage === 'analyzing'}
                 />
               )}
               {renderSdUnavailableAlert()}
@@ -3589,6 +5492,60 @@ const AssetGenerateModal: React.FC<AssetGenerateModalProps> = ({
           </div>
         )
       )}
+
+      {/* [2026-10-25] 反馈驱动重生成弹窗：居中；点遮罩 / 取消 / ESC 均可关闭（AI 修正中禁用） */}
+      <Modal
+        open={feedbackOpen}
+        centered
+        title="重新生成前，请告诉 AI 哪里不满意"
+        onCancel={() => { if (!feedbackLoading) setFeedbackOpen(false); }}
+        maskClosable={!feedbackLoading}
+        closable={!feedbackLoading}
+        keyboard={!feedbackLoading}
+        footer={[
+          <Button
+            key="cancel"
+            onClick={() => setFeedbackOpen(false)}
+            disabled={feedbackLoading}
+          >
+            取消
+          </Button>,
+          <Button
+            key="confirm"
+            type="primary"
+            loading={feedbackLoading}
+            onClick={handleConfirmFeedback}
+          >
+            确认重生成
+          </Button>,
+        ]}
+      >
+        <div
+          style={{
+            marginBottom: 10,
+            color: 'rgba(255,255,255,0.75)',
+            lineHeight: 1.7,
+            fontSize: 13,
+          }}
+        >
+          请描述您对当前生成结果的不满意之处，我们将根据您的反馈优化生成效果
+        </div>
+        <Input.TextArea
+          rows={5}
+          value={feedbackText}
+          onChange={(e) => setFeedbackText(e.target.value)}
+          placeholder="例如：腿太粗了，脚太大了；背景不够清晰；手部姿势不自然…"
+          disabled={feedbackLoading}
+          maxLength={500}
+          showCount
+          autoFocus
+        />
+        {feedbackLoading && (
+          <div style={{ marginTop: 8, color: 'rgba(255,255,255,0.45)', fontSize: 12 }}>
+            AI 正在根据您的反馈修正提示词，请稍候…
+          </div>
+        )}
+      </Modal>
 
       {/* LoRA 模型选择弹窗（Spec: add-lora-model-selection / Task 5） */}
       {/* 【重点标记 - 按角色独立存储 LoRA（2026-07-29 bug 修复）】

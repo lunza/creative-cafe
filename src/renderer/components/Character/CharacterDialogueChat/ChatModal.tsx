@@ -9,7 +9,9 @@
  * - 组合 ChatMessageArea / ChatConfigSidebar / ChatOverlays
  */
 import React, { Suspense, lazy, useEffect } from 'react';
-import { ConfigProvider, Modal } from 'antd';
+import { ConfigProvider } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 // [2026-10-20] 对话配色：CSS 变量类名（作用域容器）+ antd token 覆盖（嵌套 ConfigProvider）
 import {
   useChatPaletteStore,
@@ -42,7 +44,8 @@ interface ChatModalProps {
   characters?: CharacterSelectorItem[];
   onCharacterSelect?: (character: CharacterSelectorItem) => void;
   chat: ChatHook;
-  imageGen: { isGeneratingImage: boolean; handleGenerateImage: (messageId: string) => Promise<void>; handleRegenerateImage: (messageId: string) => Promise<void> };
+  // [2026-11-13] imageEngine 扩为四值（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）
+  imageGen: { isGeneratingImage: boolean; imageEngine?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3'; handleGenerateImage: (messageId: string) => Promise<void>; handleRegenerateImage: (messageId: string) => Promise<void> };
   inputActions: ChatInputActions;
   exportActions: ChatExportActions;
   configActions: ChatConfigActions;

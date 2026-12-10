@@ -4,10 +4,12 @@
  * 提供基于 fetch 的 AI API 调用，支持：
  * - chat_completion / text_completion 两种模式
  * - header / body 两种鉴权传输方式
- * - 300s 超时控制
+ * - 统一内部流式（chat 模式以 stream=true 请求后聚合，响应头到达即不再计总时长）
  * - 指数退避重试（1s→2s→4s，最多 3 次，仅对 5xx 和网络错误重试）
  * - 响应解析兼容 choices[0].message.content 和 choices[0].text
  */
+
+import { fetchChatCompletionAggregated } from './chatCompletionStream';
 
 // ---------------------------------------------------------------------------
 // 类型定义
@@ -180,6 +182,24 @@ export async function callAIAPIWithFetch(
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
       console.log(`[aiHttpClient] 尝试第 ${attempt + 1}/${MAX_RETRIES + 1} 次调用...`);
+
+      if (isChat) {
+        // 【全量流式化】内部以 stream=true 请求并聚合正文：响应头到达后不再有总时长超时，
+        // 避免本地慢模型（27B 级）长输出被 300s 硬超时误杀；TIMEOUT_MS 改为空闲看门狗。
+        const aggregate = await fetchChatCompletionAggregated({
+          url: resolvedUrl,
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: requestBody,
+          idleTimeoutMs: TIMEOUT_MS,
+        });
+        const content = aggregate.content.trim();
+        console.log(`[aiHttpClient] 提取内容长度: ${content.length} 字符`);
+        console.log(`[aiHttpClient] 调用成功`);
+        return content;
+      }
 
       const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS);
 

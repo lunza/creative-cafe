@@ -1,13 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useUIStore } from '../../stores/uiStore';
+import { perfRoutePhase } from '../../utils/perfTrace';
 
 interface PageTransitionProps {
   children: React.ReactNode;
   activeKey: string;
 }
-
-const EXIT_DURATION = 300;
-const ENTER_DURATION = 450;
 
 const PageTransition: React.FC<PageTransitionProps> = ({ children, activeKey }) => {
   const animationEnabled = useUIStore(s => s.animationEnabled);
@@ -18,63 +16,35 @@ const PageTransition: React.FC<PageTransitionProps> = ({ children, activeKey }) 
 
   const pendingChildrenRef = useRef(children);
   const pendingKeyRef = useRef(activeKey);
-  const isTransitioningRef = useRef(false);
-  const timerRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
     pendingChildrenRef.current = children;
     pendingKeyRef.current = activeKey;
   });
 
+  // [2026-11-10] 切页「立即挂载」改造（性能）
+  // 原实现：点击 → 播 300ms 退场动画 → 定时器到点才 setDisplayChildren 挂载新页面。
+  // 实测打包版（默认开启动画）每次切页 route:swap 恒为 305~310ms，即每次切换都硬等一个动画，
+  // 页面本体的加载与渲染被推迟 300ms 之后才开始。
+  // 现改为：点击即换页，动画只做「入场」视觉过渡（原入场动画保留），阻塞消失。
+  // 交互语义不变：用户点哪个菜单就渲染哪个页面，只是不再为动画买单。
   useEffect(() => {
     if (isFirstRender) {
       setIsFirstRender(false);
       return;
     }
+    if (activeKey === displayKey) return;
 
-    if (activeKey !== displayKey && !isTransitioningRef.current) {
-      if (animationEnabled) {
-        isTransitioningRef.current = true;
-        setAnimClass('page-exit');
-
-        if (timerRef.current) {
-          clearTimeout(timerRef.current);
-        }
-
-        timerRef.current = setTimeout(() => {
-          setDisplayKey(pendingKeyRef.current);
-          setDisplayChildren(pendingChildrenRef.current);
-          setAnimClass('page-enter');
-        }, EXIT_DURATION);
-
-        return () => {
-          if (timerRef.current) {
-            clearTimeout(timerRef.current);
-            timerRef.current = null;
-          }
-        };
-      } else {
-        setDisplayKey(pendingKeyRef.current);
-        setDisplayChildren(pendingChildrenRef.current);
-        setAnimClass('');
-      }
-    }
-  }, [activeKey, displayKey, animationEnabled]);
+    perfRoutePhase('swap', pendingKeyRef.current);
+    setDisplayKey(pendingKeyRef.current);
+    setDisplayChildren(pendingChildrenRef.current);
+    setAnimClass(animationEnabled ? 'page-enter' : '');
+  }, [activeKey, displayKey, animationEnabled, isFirstRender]);
 
   const handleAnimationEnd = useCallback((e: React.AnimationEvent<HTMLDivElement>) => {
     if (e.animationName === 'pageEnter') {
       setAnimClass('');
-      isTransitioningRef.current = false;
     }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
   }, []);
 
   return (

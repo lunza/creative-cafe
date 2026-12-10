@@ -17,7 +17,6 @@ import '@milkdown/crepe/theme/common/style.css';
 import '@milkdown/crepe/theme/nord.css';
 import '@milkdown/crepe/theme/nord-dark.css';
 import '../../../styles/milkdownFixes.css';
-import { useSettingStore } from '../../../stores/settingStore';
 import { useLogStore } from '../../../stores/logStore';
 import {
   MarkdownEditorProps,
@@ -70,7 +69,6 @@ const MarkdownEditorComponent = (
     containerStyle,
   } = props;
 
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   const addLog = useLogStore(s => s.addLog);
   const { token } = antTheme.useToken();
 
@@ -509,13 +507,13 @@ const MarkdownEditorComponent = (
       valueIsUndefined: value === undefined,
       storageKey
     });
-    fetchSetting();
+    // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
     if (enableSave && value === undefined) {
       loadFromStorage();
     } else {
       setIsLoading(false);
     }
-  }, [fetchSetting, enableSave, loadFromStorage]);
+  }, [enableSave, loadFromStorage]);
 
   // 注意：组件卸载时不再自动保存内容。
   // 所有内容保存必须通过用户明确的手动操作（点击保存按钮或 Ctrl+S）完成。

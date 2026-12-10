@@ -169,4 +169,46 @@ describe('applyStateDecay', () => {
     expect(r.values).toEqual({ affinity: NaN });
     expect(r.decayedKeys).toEqual([]);
   });
+
+  // [2026-12-07] 用户报障：角色状态只升不降、几轮就触顶
+  it('[2026-12-07] 瞬时类状态在未提及且全局关闭时默认回落 3 点', () => {
+    const mixed = [
+      { key: 'lust', label: '情欲值', defaultValue: 0 },
+      { key: 'affinity', label: '好感度', defaultValue: 0 },
+    ];
+    const r = applyStateDecay({ lust: 60, affinity: 50 }, mixed, { enabled: false, step: 2 }, ['affinity']);
+    expect(r.values.lust).toBe(57);
+    expect(r.values.affinity).toBe(50);
+    expect(r.decayedKeys).toEqual(['lust']);
+  });
+
+  it('[2026-12-07] 本轮 AI 明确调整过的键不回落', () => {
+    const transient = [{ key: 'lust', label: '情欲值', defaultValue: 0 }];
+    const r = applyStateDecay({ lust: 60 }, transient, { enabled: false, step: 2 }, ['lust']);
+    expect(r.values.lust).toBe(60);
+    expect(r.decayedKeys).toEqual([]);
+  });
+
+  it('[2026-12-07] 关系类状态默认不回落（全局关闭时）', () => {
+    const relationship = [{ key: 'affinity', label: '好感度', defaultValue: 0 }];
+    const r = applyStateDecay({ affinity: 80 }, relationship, { enabled: false, step: 2 });
+    expect(r.values.affinity).toBe(80);
+    expect(r.decayedKeys).toEqual([]);
+  });
+
+  it('[2026-12-07] 显式 decayStep 覆盖自动判断，0 表示关闭', () => {
+    const custom = [
+      { key: 'lust', label: '情欲值', defaultValue: 0, decayStep: 5 },
+      { key: 'lust2', label: '情欲值2', defaultValue: 0, decayStep: 0 },
+    ];
+    const r = applyStateDecay({ lust: 60, lust2: 60 }, custom, null);
+    expect(r.values.lust).toBe(55);
+    expect(r.values.lust2).toBe(60);
+  });
+
+  it('[2026-12-07] decayTarget 可自定义回落目标', () => {
+    const custom = [{ key: 'lust', label: '情欲值', defaultValue: 0, decayTarget: 20 }];
+    expect(applyStateDecay({ lust: 60 }, custom, null).values.lust).toBe(57);
+    expect(applyStateDecay({ lust: 21 }, custom, null).values.lust).toBe(20);
+  });
 });

@@ -15,6 +15,8 @@
 import { getStorageService } from '../storageService';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { normalizeApiBaseUrl } from '../../../shared/utils/apiUrl';
 import { addLog } from '../memory/chatLogService';
 
 /** 指令串（prompt_format.json 的 instr，逐字节；不得增删空白） */
@@ -99,9 +101,8 @@ class HumanizerService {
     let apiKey = '';
     let transmission = 'header';
     if (useEngine) {
-      baseUrl = (useEngine.api_url || DEFAULT_ENGINE_PARAMS.apiBaseUrl)
-        .replace(/\/v1\/chat\/completions$/, '')
-        .replace(/\/v1\/completions$/, '');
+      // [2026-11-29] 统一规范化：地址写成 .../proxy/v1 时不再拼出 /v1/v1/completions（404）
+      baseUrl = normalizeApiBaseUrl(useEngine.api_url || DEFAULT_ENGINE_PARAMS.apiBaseUrl);
       model = useEngine.model_name || '';
       // 宽读取（与 AIConfigProvider.buildApiEndpoint 同源）：本地引擎无 api_key 不报错
       apiKey = useEngine.api_key || settings?.ai?.apiKey || settings?.ai?.apiToken || settings?.apiKey || '';

@@ -23,26 +23,9 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import {
-  Modal,
-  Button,
-  Progress,
-  Input,
-  Slider,
-  Tag,
-  Space,
-  Divider,
-  Alert,
-  Typography,
-  List,
-  Empty,
-  Steps,
-  Tooltip,
-  Switch,
-  Select,
-  Badge,
-  message,
-} from 'antd';
+import { Button, Progress, Input, Slider, Tag, Space, Divider, Alert, Typography, List, Empty, Steps, Tooltip, Switch, Select, Badge, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   RobotOutlined,
   PlayCircleOutlined,

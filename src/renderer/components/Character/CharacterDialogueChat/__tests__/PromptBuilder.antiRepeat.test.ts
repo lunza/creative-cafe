@@ -88,8 +88,9 @@ describe('buildFinalSystemPrompt 防逐字复读措辞（Task 4.1 / 根因 R5）
       undefined
     );
     expect(result).toContain('<reference_materials readonly type="memory">');
-    expect(result).toContain('不要逐字引用或复述表格行');
-    expect(result).toContain('保证角色关系与事实的一致性');
+    expect(result).toContain('不要逐字引用或复述记忆条目');
+    expect(result).toContain('保证角色关系、事实与时间的一致性');
+    expect(result).toContain('【当前剧情时间】');
   });
 
   it('无背景知识/历史/记忆表格时不注入任何防复读措辞（区域 4 异步指令不受影响）', async () => {

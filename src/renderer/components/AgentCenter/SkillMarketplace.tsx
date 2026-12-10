@@ -14,20 +14,9 @@
  *  8. 查看技能详情（Drawer 展示 SKILL.md body 内容）
  */
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import {
-  Table,
-  Tag,
-  Button,
-  Space,
-  Segmented,
-  Modal,
-  Input,
-  Drawer,
-  Empty,
-  Spin,
-  Typography,
-  message,
-} from 'antd';
+import { Table, Tag, Button, Space, Segmented, Input, Drawer, Empty, Spin, Typography, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { FolderOpenOutlined, LinkOutlined, PlusOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import SkillFormModal from './SkillFormModal';

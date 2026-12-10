@@ -11,6 +11,7 @@
  *  2. agent:cancel               - 取消运行中的 agent（ipcMain.handle）
  *  3. agent:toolCall             - 工具调用事件流（event.sender.send 推送）
  *  4. agent:token                - 文本 token 流式推送（event.sender.send 推送）
+ *  4.1 agent:reasoning           - [2026-10-29] 思考增量（delta.reasoning_content）推送
  *  5. agent:done                 - agent 完成事件（event.sender.send 推送）
  *  6. skill:list                 - 列出可用技能（ipcMain.handle）
  *  7. skill:invoke               - 调用技能（ipcMain.handle）
@@ -353,12 +354,22 @@ function registerAgentRunHandler(): void {
       }
 
       // 创建 LLM 适配器（流式 chunk 通过 event.sender.send 推送）
-      const llmProvider = new AIServiceAdapter(aiService, (chunk: string) => {
-        // 推送 token 流
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('agent:token', { chunk, timestamp: Date.now() });
+      const llmProvider = new AIServiceAdapter(
+        aiService,
+        (chunk: string) => {
+          // 推送 token 流
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('agent:token', { chunk, timestamp: Date.now() });
+          }
+        },
+        // [2026-10-29] 思考增量走独立通道：正文与思考严格分离，
+        // 渲染层按 think_tag_mode 决定是否折叠展示
+        (reasoning: string) => {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('agent:reasoning', { reasoning, timestamp: Date.now() });
+          }
         }
-      });
+      );
 
       // 创建 AgentCore（工具提供方为 ToolRegistry，已注册 updateStateTable 工具）
       // 注：不设置 onTextChunk —— 流式 token 已由 AIServiceAdapter.onStreamChunk 实时推送，

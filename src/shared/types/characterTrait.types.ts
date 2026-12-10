@@ -276,6 +276,59 @@ export const UNCATEGORIZED_CATEGORY: TraitCategory = {
   order: 999,
 };
 
+// ==================== 【2026-10-23】Qwen 模式特徵分类分组 ====================
+
+/**
+ * 【重点标记 - 2026-10-23】Qwen 模式下的特征分类职责划分。
+ *
+ * 用户实测结论：**Qwen 模式下不携带「角色特征」的提示词效果更好**，
+ * 因为角色卡里的文字内容与角色卡图片的实际内容**不一定一致**。
+ * 因此改为：外观完全由参考图决定，提示词只负责「可变可控」的部分。
+ *
+ * 分工：
+ *  - **不参与生成**（外观类，取自参考图）：`basic` / `head` / `body`
+ *  - **参与生成**（可穿戴，裸体开关可关闭）：`top` / `bottom` / `underwear`
+ *  - **参与生成**（饰品，裸体时保留）：`accessories`
+ *  - **由用户决定**（而非 AI 提取）：`pose` / `expression` / `background`
+ *
+ * 本常量是**主进程与渲染进程的共同真源**，避免两侧各写一份导致漂移。
+ */
+export const APPEARANCE_TRAIT_CATEGORY_IDS: readonly string[] = ['basic', 'head', 'body'];
+
+/** 衣物分类（Qwen 模式下裸体开关开启时会被过滤掉） */
+export const CLOTHING_TRAIT_CATEGORY_IDS: readonly string[] = ['top', 'bottom', 'underwear'];
+
+/** 饰品分类（裸体时仍保留） */
+export const ACCESSORY_TRAIT_CATEGORY_IDS: readonly string[] = ['accessories'];
+
+/**
+ * Qwen 模式下「AI 生成特征」允许产出的分类 = 衣物 + 饰品。
+ *
+ * 角色特征（外观）不再提取；动作/表情/背景由用户自行决定，也不提取。
+ * 主进程会用它做**代码级后置过滤**，不依赖 LLM 遵守提示词。
+ */
+export const QWEN_EXTRACT_TRAIT_CATEGORY_IDS: readonly string[] = [
+  ...CLOTHING_TRAIT_CATEGORY_IDS,
+  ...ACCESSORY_TRAIT_CATEGORY_IDS,
+];
+
+/**
+ * Qwen 模式下会进入提示词的分类（不含外观类）。
+ *
+ * 与 `QWEN_EXTRACT_TRAIT_CATEGORY_IDS` 的区别：这里额外包含用户手填的
+ * `pose` / `expression` / `background` / `interaction` / 未分类，
+ * 因为它们是用户显式设置的内容，不该被丢弃。
+ */
+export const QWEN_PROMPT_TRAIT_CATEGORY_IDS: readonly string[] = [
+  ...CLOTHING_TRAIT_CATEGORY_IDS,
+  ...ACCESSORY_TRAIT_CATEGORY_IDS,
+  'pose',
+  'expression',
+  'background',
+  'interaction',
+  UNCATEGORIZED_CATEGORY_ID,
+];
+
 /**
  * 生成特征项 / 自定义分类 / 组合方案的全局唯一 ID。
  *

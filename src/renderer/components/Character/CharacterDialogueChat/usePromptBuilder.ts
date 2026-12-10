@@ -16,6 +16,9 @@ function mapCharacterInfoToPromptInfo(info: CharacterInfo): CharacterInfoForProm
     characterCardContent: info.characterCardContent,
     scenario: info.scenario,
     mes_example: info.mes_example,
+    // [2026-10-25] 内置初始消息并入语音画像：即使角色卡没有示例对话，
+    // 开场白也是角色亲口说出的台词，可作为语言风格的直接证据。
+    first_mes: info.first_mes,
     system_prompt: info.system_prompt,
     creator_notes: info.creator_notes,
   };
@@ -37,6 +40,7 @@ export function usePromptBuilder(
     characterInfo.characterCardContent,
     characterInfo.scenario,
     characterInfo.mes_example,
+    characterInfo.first_mes,
     characterInfo.system_prompt,
     characterInfo.creator_notes,
   ]);
@@ -72,7 +76,9 @@ export function usePromptBuilder(
      * 本会话相关历史片段（Spec: optimize-chat-ai-intelligence / Task 7.5）
      * 仅在对话历史 > 20 轮时由 hooks.ts 传入（短对话时为 undefined）
      */
-    chatHistoryItems?: Array<{ content: string; score: number; timestamp: number }>
+    chatHistoryItems?: Array<{ content: string; score: number; timestamp: number }>,
+    /** [2026-12-08] 角色自驱指令（追加在 system prompt 最末尾） */
+    selfDriveInstruction?: string
   ): Promise<string> => {
     console.log('[usePromptBuilder] buildCompleteSystemPrompt 调用:');
     console.log('  - promptType:', promptType);
@@ -85,7 +91,18 @@ export function usePromptBuilder(
     }
     console.log('  - organizeMode:', organizeMode);
     console.log('  - tableStructure sheets:', tableStructure?.sheets);
-    const result = await buildSystemPromptPure(characterInfoRef, personaRef, promptType, vectorContextItems, memoryTableData, organizeMode, tableStructure, chatHistoryItems);
+    console.log('  - selfDrive:', !!selfDriveInstruction);
+    const result = await buildSystemPromptPure(
+      characterInfoRef,
+      personaRef,
+      promptType,
+      vectorContextItems,
+      memoryTableData,
+      organizeMode,
+      tableStructure,
+      chatHistoryItems,
+      selfDriveInstruction
+    );
     console.log('  - 最终 system prompt 长度:', result.length);
     console.log('  - 最终 system prompt 末尾 300 字符:', result.substring(Math.max(0, result.length - 300)));
     return result;

@@ -32,6 +32,14 @@ export default defineConfig(async (): Promise<UserConfig> => {
       {
         // Main process - do NOT bundle @xenova/transformers and native modules
         entry: 'src/main/index.ts',
+        // [2026-11-10] CAFE_CDP_PORT=9333 时给 dev 的 Electron 开远程调试端口，
+        // 供 AGENTS §一之二 要求的 CDP 驱动式 UI/性能验证使用。未设置则不开启（默认）。
+        onstart: ({ startup }) => {
+          const argv = ['.', '--no-sandbox'];
+          const cdpPort = process.env.CAFE_CDP_PORT;
+          if (cdpPort) argv.push(`--remote-debugging-port=${cdpPort}`);
+          void startup(argv);
+        },
         vite: {
           plugins: [copyBuiltinSkills()],
           resolve: {

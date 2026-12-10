@@ -108,21 +108,58 @@ const ADETAILER_MODEL_OPTIONS = [
  */
 const MODEL_TYPE_PRESETS: Record<string, { denoising: number; steps: number; cfgScale: number; sampler: string; scheduler: string; adetailerEnabled: boolean; width: number; height: number }> = {
   'sdxl': { denoising: 0.55, steps: 28, cfgScale: 7, sampler: 'DPM++ 3M SDE', scheduler: 'Karras', adetailerEnabled: true, width: 512, height: 512 },
-  'qwen-image': { denoising: 1.0, steps: 28, cfgScale: 7, sampler: 'Euler', scheduler: 'Normal', adetailerEnabled: false, width: 1024, height: 1024 },
-  'qwen-image-edit': { denoising: 0.95, steps: 28, cfgScale: 7, sampler: 'Euler', scheduler: 'Normal', adetailerEnabled: false, width: 512, height: 512 },
-  'flux2': { denoising: 0.8, steps: 28, cfgScale: 7, sampler: 'Euler', scheduler: 'Beta', adetailerEnabled: false, width: 1024, height: 1024 },
+  // [2026-10-23] 用户要求只保留 SDXL 与 2.1，已删除 qwen-image(2512) / qwen-image-edit / flux2 预设
+  // Qwen-Image-2.1：cfgScale 2.5（qwen21 引擎 shift 动态 0.5~0.9，高 CFG 会过曝/崩结构）
+  'qwen-image-2.1': { denoising: 1.0, steps: 25, cfgScale: 2.5, sampler: 'Euler', scheduler: 'Normal', adetailerEnabled: false, width: 1024, height: 1024 },
+  // [2026-11-13] Anima（标签范式，Forge txt2img）：Euler a / 25 步 / CFG 5 / 无 ADetailer / 1024×1024。
+  // 与主进程 MODEL_TYPE_PRESETS['anima'] 一致；scheduler 'Automatic' 对应 Forge Neo 下
+  // "Euler a" 的 Euler+Automatic 映射语义（Task 2.1 实测确认）。
+  'anima': { denoising: 1.0, steps: 25, cfgScale: 5, sampler: 'Euler a', scheduler: 'Automatic', adetailerEnabled: false, width: 1024, height: 1024 },
+  // [2026-11-13] MiniMax-H3-Image（ComfyUI 后端专用）：采样固定 euler/simple / 6 步 / CFG 1 / 不支持负面提示词。
+  // 实际请求体由 minimaxH3Service 构造，本预设仅提供与主进程一致的参数形状。
+  'minimax-h3': { denoising: 1.0, steps: 6, cfgScale: 1, sampler: 'euler', scheduler: 'Simple', adetailerEnabled: false, width: 1024, height: 1024 },
 };
 
 /**
  * 根据模型文件名自动检测模型类型（Spec: integrate-nl-driven-sd-models / Task 2）
  * 与 src/main/services/sdGenerationService.ts 的 detectModelType 逻辑一致。
  */
-const detectModelTypeFromName = (modelName: string): 'sdxl' | 'qwen-image' | 'qwen-image-edit' | 'flux2' => {
+const detectModelTypeFromName = (modelName: string): 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3' => {
   const lower = (modelName || '').toLowerCase();
-  if (lower.includes('qwen') && lower.includes('edit')) return 'qwen-image-edit';
-  if (lower.includes('qwen')) return 'qwen-image';
-  if (lower.includes('klein') || lower.includes('flux.2')) return 'flux2';
+  // [2026-11-13] 与主进程 detectModelType 四值规则一致：
+  // - 文件名含 'anima'（如 molKeunMix_anima38B_denoiser-only-bf16.safetensors）→ 'anima'
+  // - 任何 Qwen 系模型（含 2512 / edit）→ 'qwen-image-2.1'；其余 → 'sdxl'
+  if (lower.includes('anima')) return 'anima';
+  if (lower.includes('qwen')) return 'qwen-image-2.1';
   return 'sdxl';
+};
+
+/**
+ * [2026-11-13] 引擎切换影响范围横幅文案（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.2）。
+ * 范式分组与 imageEngine.ts isNaturalLanguageEngine 保持一致：
+ * sdxl / anima 为标签范式，qwen-image-2.1 / minimax-h3 为自然语言范式。
+ */
+const ENGINE_BANNER: Record<string, { type: 'success' | 'info'; message: string; description: string }> = {
+  'sdxl': {
+    type: 'info',
+    message: '当前引擎：SDXL（标签控制）',
+    description: '角色卡素材管理与对话模式图片生成都会使用 Danbooru 标签控制：由 AI 生成/审计标签、支持标签权重与视角镜头；对话中的表情图层走 img2img + ADetailer。',
+  },
+  'qwen-image-2.1': {
+    type: 'success',
+    message: '当前引擎：Qwen-Image 2.1（自然语言控制）',
+    description: '角色卡素材管理与对话模式图片生成都会切换为自然语言形态：用完整句子描述画面，不再生成或审计 Danbooru 标签，界面不再显示视角镜头等标签控件。',
+  },
+  'anima': {
+    type: 'info',
+    message: '当前引擎：Anima（标签控制，Forge 底模）',
+    description: '使用 Danbooru 标签范式（复用 SDXL 标签模板与情绪 tag），经 Forge txt2img 出图并在生成前自动切换到下方配置的 Anima 底模；不支持 ADetailer / Hires.fix / 角色一致性。',
+  },
+  'minimax-h3': {
+    type: 'success',
+    message: '当前引擎：MiniMax-H3-Image（自然语言控制，ComfyUI 后端）',
+    description: '角色卡素材管理与对话模式图片生成都会切换为自然语言形态（与 Qwen 共用自然语言路由）；不支持负面提示词（传入将被静默丢弃），采样固定 6 步 / CFG 1。',
+  },
 };
 
 /**
@@ -166,6 +203,8 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
     error?: string;
   } | null>(null);
   const [testLoading, setTestLoading] = useState(false);
+  // [2026-11-13] MiniMax-H3 ComfyUI 后端连通性测试 loading（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.3）
+  const [minimaxTestLoading, setMinimaxTestLoading] = useState(false);
 
   // 【重点标记 - AutoComplete 搜索词分离（2026-08-07）】
   // AutoComplete 的 filterOption 默认用输入框值（inputValue）过滤选项。
@@ -183,10 +222,11 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
     );
   }, [adModelSearch]);
 
-  // 监听模型类型与去噪强度，用于条件渲染（Spec: integrate-nl-driven-sd-models / Task 2）
+  // 监听模型类型，用于条件渲染（Spec: integrate-nl-driven-sd-models / Task 2）
   // modelType 默认 'sdxl'（初始渲染时 useWatch 返回 undefined 的兜底）
   const modelType = Form.useWatch('modelType', form) ?? 'sdxl';
-  const denoisingStrength = Form.useWatch('denoisingStrength', form);
+  // [2026-10-23] 已删除 denoisingStrength 监听：它仅被 qwen-image-edit 警告使用，
+  // 随该模型类型移除后已无消费方。表单字段本身仍正常渲染与提交。
 
   // 【重点标记 - Furry/拟人生物面部识别扩展（2026-08-07）】
   // 监听 adModel 用于条件渲染：
@@ -223,6 +263,35 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
       message.error(`连接测试异常：${errorMsg}`);
     } finally {
       setTestLoading(false);
+    }
+  }, [form]);
+
+  /**
+   * [2026-11-13] MiniMax-H3 连通性测试（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.3）：
+   * 用表单当前 minimaxComfyUrl（留空回退默认 8188）+ modelType='minimax-h3' 调 checkStatus，
+   * 主进程探测 ComfyUI /system_stats 并回传 minimaxOnline。
+   */
+  const handleTestMinimaxConnection = useCallback(async () => {
+    const raw = form.getFieldValue('minimaxComfyUrl');
+    const comfyUrl = (typeof raw === 'string' ? raw.trim() : '') || 'http://127.0.0.1:8188';
+    setMinimaxTestLoading(true);
+    try {
+      const result = await window.electronAPI.sd.checkStatus({
+        endpoint: comfyUrl,
+        modelType: 'minimax-h3',
+        minimaxComfyUrl: comfyUrl,
+      });
+      const online = result?.minimaxOnline;
+      if (online) {
+        message.success(`MiniMax ComfyUI 后端在线：${comfyUrl}`);
+      } else {
+        const err = result?.error;
+        message.error(`MiniMax ComfyUI 后端离线：${err || '未探测到 /system_stats，请确认 ComfyUI 已启动并开启 API'}`);
+      }
+    } catch (error) {
+      message.error(`连通性测试异常：${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setMinimaxTestLoading(false);
     }
   }, [form]);
 
@@ -417,17 +486,30 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
             </Space>
           }
           name="modelType"
-          tooltip="SDXL 使用 img2img + ADetailer；Qwen-Image 使用 txt2img；Qwen-Image-Edit 使用 img2img（推荐用于表情生成）；Flux2 支持 txt2img/img2img"
+          tooltip="SDXL 使用 img2img + ADetailer（标签范式）；Qwen-Image-2.1 使用 txt2img（自然语言，需额外挂载文本编码器与 VAE）；Anima 使用 txt2img（标签范式，Forge 底模）；MiniMax-H3-Image 走 ComfyUI 后端（自然语言，不支持负面提示词）"
         >
           <Select
             placeholder="选择模型类型"
             onChange={handleModelTypeChange}
             options={[
               { label: 'SDXL (img2img + ADetailer)', value: 'sdxl' },
-              { label: 'Qwen-Image (txt2img)', value: 'qwen-image' },
-              { label: 'Qwen-Image-Edit (img2img, 推荐用于表情生成)', value: 'qwen-image-edit' },
-              { label: 'Flux2 (txt2img/img2img)', value: 'flux2' },
+              { label: 'Qwen-Image-2.1 (txt2img, 自然语言)', value: 'qwen-image-2.1' },
+              // [2026-11-13] Spec: integrate-minimax-h3-and-anima-image-models / Task 4.2 新增两引擎
+              { label: 'Anima（标签控制，Forge 底模）', value: 'anima' },
+              { label: 'MiniMax-H3-Image（自然语言，ComfyUI 后端）', value: 'minimax-h3' },
             ]}
+          />
+        </Form.Item>
+
+        {/* [2026-10-23] 引擎切换影响范围说明（Spec: qwen-image-2-1-… / NFR-4「用户能看出当前使用的引擎」）
+            该选择不只影响底层请求方式，还会让「角色卡素材管理」和「对话模式图片生成」两个功能
+            整体切换提示词形态与界面（标签 ↔ 自然语言），必须让用户在选择处就能预期到。 */}
+        <Form.Item>
+          {/* [2026-11-13] 横幅由两值三元改为四引擎查表（ENGINE_BANNER） */}
+          <Alert
+            {...(ENGINE_BANNER[modelType] ?? ENGINE_BANNER['sdxl'])}
+            showIcon
+            style={{ marginTop: 4 }}
           />
         </Form.Item>
 
@@ -440,8 +522,78 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
           </Button>
         </Form.Item>
 
-        {/* ===== txt2img 输出尺寸（仅 txt2img 模型：qwen-image / flux2）===== */}
-        {(modelType === 'qwen-image' || modelType === 'flux2') && (
+        {/* ===== [2026-11-13] Anima 专属设置（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.2）=====
+            选中 Anima 时显示底模文件名输入；留空表示由主进程使用内置缺省底模。 */}
+        {modelType === 'anima' && (
+          <Form.Item
+            label={
+              <Space>
+                <span>Anima 底模（checkpoint）</span>
+                <Tooltip title="生成前经 override_settings.sd_model_checkpoint 切换到该底模，填入 models/Stable-diffusion/Anima/ 下的完整文件名（如 novaFurryAM_v20.safetensors）；留空使用内置缺省">
+                  <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
+                </Tooltip>
+              </Space>
+            }
+            name="animaCheckpoint"
+            tooltip="留空使用默认 molKeunMix_anima38B_denoiser-only-bf16.safetensors"
+          >
+            <Input placeholder="molKeunMix_anima38B_denoiser-only-bf16.safetensors" allowClear />
+          </Form.Item>
+        )}
+
+        {/* ===== [2026-11-13] Anima 附加模块设置（Spec: integrate-minimax-h3-and-anima-image-models / Task 7.2）=====
+            denoiser-only 底模无内嵌 VAE/文本编码器，必须经 forge_additional_modules 挂载；留空用主进程默认。 */}
+        {modelType === 'anima' && (
+          <Form.Item
+            label={
+              <Space>
+                <span>Anima 附加模块</span>
+                <Tooltip title="注入 override_settings.forge_additional_modules，逗号分隔文件名（VAE + 文本编码器）。缺省底模为 denoiser-only checkpoint，缺这两类模块会报「You do not have VAE state dict!」；仅在换用自定义模块文件名时填写，留空使用内置默认">
+                  <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
+                </Tooltip>
+              </Space>
+            }
+            name="animaAdditionalModules"
+            tooltip="逗号分隔文件名；留空使用默认 qwen_image_vae.safetensors, qwen_3_8b.safetensors"
+          >
+            <Input placeholder="qwen_image_vae.safetensors,qwen_3_8b.safetensors" allowClear />
+          </Form.Item>
+        )}
+
+        {/* ===== [2026-11-13] MiniMax-H3-Image 专属设置 ===== */}
+        {modelType === 'minimax-h3' && (
+          <>
+            <Form.Item
+              label="MiniMax ComfyUI 后端地址"
+              name="minimaxComfyUrl"
+              tooltip="MiniMax-H3-Image 的 ComfyUI API 地址，默认 http://127.0.0.1:8188"
+            >
+              <Input placeholder="http://127.0.0.1:8188" />
+            </Form.Item>
+            {/* [2026-11-13] 连通性测试按钮（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.3）：
+                按表单当前 minimaxComfyUrl 探测 ComfyUI /system_stats，成功/失败以 message 反馈 */}
+            <Form.Item>
+              <Button
+                icon={<ApiOutlined />}
+                onClick={handleTestMinimaxConnection}
+                loading={minimaxTestLoading}
+              >
+                测试 MiniMax 后端连通性
+              </Button>
+            </Form.Item>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="MiniMax-H3-Image 范式说明"
+              description="自然语言提示词（与 Qwen 共用自然语言路由）；不支持负面提示词（传入将被静默丢弃）；采样固定 6 步 / CFG 1；输出尺寸按 32 像素对齐。"
+            />
+          </>
+        )}
+
+        {/* ===== txt2img 输出尺寸 ===== */}
+        {/* [2026-11-13] 扩为四引擎后 qwen-image-2.1 / anima / minimax-h3 均为 txt2img（仅 SDXL 走 img2img）。 */}
+        {modelType !== 'sdxl' && (
           <>
             <Form.Item
               label={
@@ -479,33 +631,36 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
           label={
             <Space>
               <span>Denoising Strength（去噪强度）</span>
-              <Tooltip title="0=不改变原图，1=完全重绘。SDXL 表情生成推荐 0.5-0.6；qwen-image-edit 推荐 ≥ 0.9">
+              <Tooltip title="0=不改变原图，1=完全重绘。SDXL 表情生成推荐 0.5-0.6">
                 <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
               </Tooltip>
             </Space>
           }
           name="denoisingStrength"
-          tooltip="0.1-1.0，步进 0.05。SDXL 推荐 0.55；qwen-image-edit 推荐 0.95"
+          tooltip="0.1-1.0，步进 0.05。SDXL 推荐 0.55"
         >
           <Slider min={0.1} max={1.0} step={0.05} marks={{ 0.1: '0.1', 0.55: '0.55', 0.9: '0.9', 1.0: '1.0' }} />
         </Form.Item>
 
-        {/* qwen-image-edit 去噪强度警告（Spec: integrate-nl-driven-sd-models / Task 2）*/}
-        {modelType === 'qwen-image-edit' && denoisingStrength !== undefined && denoisingStrength < 0.9 && (
-          <Alert
-            type="warning"
-            showIcon
-            style={{ marginBottom: 16 }}
-            message="qwen-image-edit 模型推荐 denoising ≥ 0.9，当前值可能导致编辑效果不佳"
-          />
-        )}
+        {/* [2026-10-23] 已删除 qwen-image-edit 去噪强度警告：该模型类型已从选项中移除。 */}
 
+        {/* [2026-11-14] MiniMax-H3 为 6 步蒸馏模型（工作流固定 euler/simple/6 步/CFG1），
+            用户在此改 steps/CFG/采样器/调度器都不会生效——之前仍可编辑导致「设了 50 步但日志只有 6/6」的误解，
+            故对这四项禁用并给出明确提示。 */}
         <Form.Item
           label="Steps（采样步数）"
           name="steps"
           tooltip="1-100，SDXL 推荐 28。步数越多细节越丰富但耗时越长"
+          extra={modelType === 'minimax-h3' ? 'MiniMax-H3 为 6 步蒸馏模型，采样步数固定为 6，此项不生效' : undefined}
         >
-          <InputNumber min={1} max={100} step={1} style={{ width: '100%' }} placeholder="例如: 28" />
+          <InputNumber
+            min={1}
+            max={100}
+            step={1}
+            style={{ width: '100%' }}
+            placeholder="例如: 28"
+            disabled={modelType === 'minimax-h3'}
+          />
         </Form.Item>
 
         <Form.Item
@@ -519,8 +674,16 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
           }
           name="cfgScale"
           tooltip="1-20，推荐 7"
+          extra={modelType === 'minimax-h3' ? 'MiniMax-H3 的 CFG 固定为 1（蒸馏模型），此项不生效' : undefined}
         >
-          <InputNumber min={1} max={20} step={0.5} style={{ width: '100%' }} placeholder="例如: 7" />
+          <InputNumber
+            min={1}
+            max={20}
+            step={0.5}
+            style={{ width: '100%' }}
+            placeholder="例如: 7"
+            disabled={modelType === 'minimax-h3'}
+          />
         </Form.Item>
 
         <Form.Item
@@ -534,10 +697,12 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
           }
           name="sampler"
           tooltip="SDXL 推荐 DPM++ 2M Karras。支持下拉选择或手动输入自定义采样器名"
+          extra={modelType === 'minimax-h3' ? 'MiniMax-H3 采样器固定为 euler / simple，此项不生效' : undefined}
         >
           <AutoComplete
             options={SAMPLER_OPTIONS}
             placeholder="选择或输入采样器名"
+            disabled={modelType === 'minimax-h3'}
             filterOption={(inputValue, option) =>
               (option?.value ?? '').toLowerCase().includes(inputValue.toLowerCase())
             }
@@ -551,11 +716,13 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
             label="调度器"
             name="scheduler"
             tooltip="Forge Neo 将采样器与调度器分离。Karras 适合大多数场景，Exponential 更快但细节略少"
+            extra={modelType === 'minimax-h3' ? 'MiniMax-H3 调度器固定为 simple，此项不生效' : undefined}
             style={{ flex: 1, marginBottom: 0, minWidth: 200 }}
           >
             <AutoComplete
               options={SCHEDULER_OPTIONS}
               placeholder="选择调度器"
+              disabled={modelType === 'minimax-h3'}
               allowClear
             />
           </Form.Item>
@@ -565,11 +732,17 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
             tooltip="CLIP 停止层数。SD1.5 推荐 2，SDXL 推荐 1~2。通过 override_settings 注入"
             style={{ width: 120, marginBottom: 0 }}
           >
-            <InputNumber min={1} max={12} style={{ width: '100%' }} />
+            <InputNumber
+              min={1}
+              max={12}
+              style={{ width: '100%' }}
+              disabled={modelType === 'minimax-h3'}
+            />
           </Form.Item>
         </Space>
 
-        {/* ADetailer 面部修复（仅 SDXL）/ NL 提示词模板（非 SDXL 模型）- Spec: integrate-nl-driven-sd-models / Task 2 */}
+        {/* ADetailer 面部修复（仅 SDXL）/ NL 提示词模板（自然语言引擎）- Spec: integrate-nl-driven-sd-models / Task 2
+            [2026-11-13] Anima 为标签范式（复用下方「正面提示词模板」），两者都不显示 */}
         {modelType === 'sdxl' ? (
           <Form.Item
             label={
@@ -586,12 +759,12 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
           >
             <Switch />
           </Form.Item>
-        ) : (
+        ) : modelType === 'anima' ? null : (
           <Form.Item
             label={
               <Space>
                 <span>NL 提示词模板</span>
-                <Tooltip title="自然语言驱动的模型（Qwen-Image / Flux2 等）使用此模板构建提示词。支持 {traits}（角色视觉特征）与 {emotion}（情绪描述）两个占位符">
+                <Tooltip title="自然语言驱动的模型（Qwen-Image-2.1 / MiniMax-H3-Image）使用此模板构建提示词。支持 {traits}（角色视觉特征）与 {emotion}（情绪描述）两个占位符">
                   <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
                 </Tooltip>
               </Space>
@@ -984,6 +1157,58 @@ const SDWebuiSettings = forwardRef<SDWebuiSettingsRef, SDWebuiSettingsProps>(({ 
                       <InputNumber min={0.5} max={1.5} step={0.05} style={{ width: '100%' }} />
                     </Form.Item>
                   </Space>
+                </>
+              ),
+            },
+          ]}
+        />
+      )}
+
+        {/* ===== 角色一致性（仅 SDXL 模型显示）- Spec: implement-sdxl-character-consistency-pipeline / Task 5 =====
+         * [2026-10-30] 参考图经 IP-Adapter Plus（CLIP 图像嵌入）作为条件注入，锁定五官/服饰/画风；
+         * 本方案不使用 InsightFace 系人脸检测（兽人/拟人角色不适用）。
+         * 本机缺少 SDXL 版模型时主进程自动降级为固定 seed + 特征 tag，前端只提示、不阻断生成。
+         */}
+        {modelType === 'sdxl' && (
+        <Collapse
+          ghost
+          style={{ marginTop: 8, background: 'rgba(99, 102, 241, 0.04)', borderRadius: 8 }}
+          items={[
+            {
+              key: 'consistency',
+              label: (
+                <Space>
+                  <SettingOutlined style={{ color: 'var(--color-primary, #6366f1)' }} />
+                  <span style={{ fontWeight: 500 }}>角色一致性（SDXL）</span>
+                  <span style={{ fontSize: 12, color: '#9ca3af' }}>
+                    （参考图 IP-Adapter / 权重；场景预设随生成功能内置）
+                  </span>
+                </Space>
+              ),
+              children: (
+                <>
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message="角色一致性默认关闭"
+                    description="实测开启后画风 / 颜色 / 人物相似度反而下降，因此不再默认注入。需要时请在素材生成弹窗里手动打开「角色一致性」，普通出图保持原有的纯提示词行为。本机若缺少 SDXL 版 IP-Adapter（如 ip-adapter-plus_sdxl_vit-h.safetensors）或 ControlNet 模型，主进程会自动降级为固定 seed + 特征 tag。模型清单与放置位置见 docs/SDXL角色一致性方案.md §6。"
+                  />
+
+                  <Form.Item
+                    label={
+                      <Space>
+                        <span>IP-Adapter 权重</span>
+                        <Tooltip title="0.55~0.85 常用；>0.85 会锁死姿势构图，<0.5 基本不生效">
+                          <QuestionCircleOutlined style={{ color: '#999', cursor: 'pointer' }} />
+                        </Tooltip>
+                      </Space>
+                    }
+                    name="consistencyWeight"
+                    tooltip="0.55~0.85 常用；>0.85 会锁死姿势构图，<0.5 基本不生效"
+                  >
+                    <Slider min={0.3} max={1.0} step={0.05} marks={{ 0.3: '0.3', 0.7: '0.7', 1.0: '1.0' }} />
+                  </Form.Item>
                 </>
               ),
             },

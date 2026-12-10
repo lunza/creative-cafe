@@ -11,10 +11,9 @@
  * - 查看知识条目详情 Modal（Descriptions）
  */
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import {
-  Table, Button, Input, Modal, Form, Select, Tag, Space,
-  Popconfirm, message, Alert, Descriptions, Typography,
-} from 'antd';
+import { Table, Button, Input, Form, Select, Tag, Space, Popconfirm, message, Alert, Descriptions, Typography } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   PlusOutlined, EditOutlined, DeleteOutlined, CloudUploadOutlined,
   FileTextOutlined, EyeOutlined, FolderOutlined, ReloadOutlined,

@@ -8,21 +8,9 @@
  * - 「导出 Markdown」保存含大纲/角色表/逐页分析的 .md 文件
  */
 import React, { useState } from 'react';
-import {
-  Button,
-  Empty,
-  Spin,
-  message,
-  Divider,
-  theme,
-  Alert,
-  Modal,
-  Form,
-  Input,
-  Select,
-  InputNumber,
-  Tag,
-} from 'antd';
+import { Button, Empty, Spin, message, Divider, theme, Alert, Form, Input, Select, InputNumber, Tag } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import {
   FileTextOutlined,
   EditOutlined,

@@ -19,7 +19,10 @@ import {
   type EngineConfig
 } from './ai/AIConfigProvider';
 import { SSEStreamParser, type StreamChunkCallback } from './ai/SSEStreamParser';
+import { fetchChatCompletionAggregated } from './ai/chatCompletionStream';
 import { createLogger } from './logger';
+// [2026-11-29] 端点 URL 单一真源：修复「地址已含 /v1 时拼成 /v1/v1/chat/completions → 404」
+import { buildChatCompletionsUrl } from '../../shared/utils/apiUrl';
 
 // ai-service 日志：记录每一次 AI 引擎请求的完整入参/出参/精简统计。
 // 与 ai-handler（ai:request 代理路径）日志格式统一，便于对照排查参数/管线问题。
@@ -242,6 +245,35 @@ export class AIService {
   }
 
   /**
+   * [2026-10-29] 注入思维链参数（与渲染层 ChatEngine.ts 完全同一协议）。
+   *
+   * 修复两个历史缺陷：
+   *  ① 原判断用 `config.enableChainOfThought`，但 AIConfigProvider 此前根本没暴露该字段，
+   *     等于智能体路径几乎永不注入思考参数；
+   *  ② 原实现写成**顶层** `enable_thinking`，llama-server / vLLM 会静默忽略
+   *     （必须嵌套在 `chat_template_kwargs` 内），且完全不读引擎的 `thinking_mode`。
+   *
+   * 结果：智能体路径（tool calling）的请求体与普通对话路径一致，思考模型的
+   * `delta.reasoning_content` 才会真正产生并可回传 UI。
+   */
+  private applyThinkingParams(requestBody: Record<string, any>, config: AIServiceConfig): void {
+    const mode = config.thinkingMode;
+    const wantsThinking =
+      mode === 'off'
+        ? false
+        : mode === 'on'
+          ? true
+          : (config.enableChainOfThought === true && config.capabilities?.supportsThinking === true
+            ? true
+            : undefined);
+    if (wantsThinking === undefined) return;
+    requestBody.chat_template_kwargs = {
+      ...(requestBody.chat_template_kwargs as Record<string, unknown> | undefined),
+      enable_thinking: wantsThinking,
+    };
+  }
+
+  /**
    * 将引擎系统提示词注入到 system message 中
    *
    * 【重点标记 - 多模态兼容】类型守卫说明：
@@ -316,63 +348,42 @@ export class AIService {
       model,
       temperature,
       maxTokens,
-      stream: false,
+      // 内部统一流式：fetchChatCompletionAggregated 会聚合为完整正文
+      stream: true,
       config
     });
 
-    // 能力感知：思维链参数仅在双条件满足时注入（与 ChatEngine.ts 对齐）
-    //   1. enable_chain_of_thought === true（用户在引擎设置中启用了思维链）
-    //   2. capabilities.supportsThinking === true（模型探测支持思维链/推理）
-    // 缺任一条件则不注入，避免向不支持该参数的 API（如 DeepSeek）发送非标准字段导致 400
-    const supportsThinking = (config as any).capabilities?.supportsThinking === true;
-    if (config.enableChainOfThought === true && supportsThinking) {
-      requestBody.enable_thinking = true;
-    }
-
-    const controller = new AbortController();
-    const timeoutId = timeoutMs && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    // [2026-10-29] 思维链参数统一走 applyThinkingParams（嵌套 chat_template_kwargs 协议）
+    this.applyThinkingParams(requestBody, config);
 
     // ===== ai-service 日志：requestId + 完整入参（美化 JSON，不截断，api_key 脱敏）=====
     const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const url = `${config.baseUrl}/v1/chat/completions`;
+    const url = buildChatCompletionsUrl(config.baseUrl);
     const reqStartTime = Date.now();
     const sanitizedBody = { ...requestBody };
     if (sanitizedBody.api_key) sanitizedBody.api_key = '[REDACTED]';
     logger.info(
-      `[${requestId}] ▶ 入参 | POST ${url} | model=${model} | streaming=false`,
+      `[${requestId}] ▶ 入参 | POST ${url} | model=${model} | streaming=forced-internal`,
       JSON.stringify(sanitizedBody, null, 2)
     );
 
     try {
-      const response = await fetch(url, {
-        method: 'POST',
+      // 【全量流式化 - v1.21.2】内部以 stream=true 请求并聚合正文：
+      // 响应头到达即视为请求已建立，不再有「总时长」超时；timeoutMs 退化为
+      // 空闲看门狗（只有连续 timeoutMs 收不到任何数据才中止），
+      // 解决本地慢模型（27B 级）长输出被 120s/300s 硬超时误杀的问题。
+      const aggregate = await fetchChatCompletionAggregated({
+        url,
         headers,
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
+        body: requestBody,
+        idleTimeoutMs: timeoutMs && timeoutMs > 0 ? timeoutMs : undefined
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        logger.error(`[${requestId}] 请求失败 | status=${response.status} ${response.statusText}`, errorText);
-        throw new Error(`AI 请求失败: ${response.status} ${response.statusText} - ${errorText}`);
-      }
-
-      const data = await response.json();
-      const message = data.choices?.[0]?.message;
-      // 【协议规范 - 16_THINKING_MODE_SAMPLING_CONFIG.md §4.3 / F5 教训】
-      // 只取 content 作为正文；勿回退 reasoning_content（思考中模型会复述/分析提示词，
-      // content 为空 = max_tokens 预算被思维链耗尽，回退会把思维链污染为正文）
-      const content = message?.content;
-
-      if (!content) {
-        logger.error(`[${requestId}] AI 返回内容为空 | finish_reason=${data.choices?.[0]?.finish_reason ?? 'N/A'}`);
-        throw new Error('AI 返回内容为空');
-      }
+      const content = aggregate.content;
 
       // ===== 出参（完整，不截断）+ 精简统计 =====
       logger.info(`[${requestId}] ◀ 出参 | AI完整回复（${content.length} 字符）`, content);
       logger.info(
-        `[${requestId}] 统计 | status=${response.status} | total=${Date.now() - reqStartTime}ms | bytes=${content.length}`,
+        `[${requestId}] 统计 | streaming=forced | total=${Date.now() - reqStartTime}ms | bytes=${content.length}`,
         undefined,
         { requestId }
       );
@@ -380,11 +391,9 @@ export class AIService {
       return content;
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') {
-        throw new Error(`AI 请求超时（${(timeoutMs || 0) / 1000}秒），请稍后重试`);
+        throw new Error('AI 请求超时（流式响应长时间无数据），请稍后重试');
       }
       throw error;
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
     }
   }
 
@@ -416,7 +425,13 @@ export class AIService {
       parallelToolCalls?: boolean;
       supportsToolCalling?: boolean;
     },
-    onChunk: StreamChunkCallback
+    onChunk: StreamChunkCallback,
+    /**
+     * [2026-10-29] 思考增量回调（`delta.reasoning_content`）。
+     * 思考内容与正文严格分离：正文仍走 onChunk，思考仅经此回调透出，
+     * 供智能体路径通过 `agent:reasoning` 事件送达渲染层折叠块。
+     */
+    onReasoning?: StreamChunkCallback
   ): Promise<StreamResponse> {
     const config = await this.getConfig();
     const { model, temperature, maxTokens, abortSignal, maxRetries = 2, tools, parallelToolCalls, supportsToolCalling } = options;
@@ -439,16 +454,14 @@ export class AIService {
       supportsToolCalling,
     });
 
-    // 能力感知：思维链参数仅在双条件满足时注入（与 ChatEngine.ts 对齐）
-    const supportsThinking = (config as any).capabilities?.supportsThinking === true;
-    if (config.enableChainOfThought === true && supportsThinking) {
-      requestBody.enable_thinking = true;
-    }
+    // [2026-10-29] 思维链参数统一走 applyThinkingParams（嵌套 chat_template_kwargs 协议）。
+    // 智能体路径此前不注入思考参数，是「折叠模式无任何思维链输出」的直接根因之一。
+    this.applyThinkingParams(requestBody, config);
 
     // ===== ai-service 日志：requestId + 完整入参（美化 JSON，不截断，api_key 脱敏）=====
     // 入参在重试循环外记录一次（每次重试请求体相同）；统计日志带 attempts 反映实际尝试次数。
     const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const url = `${config.baseUrl}/v1/chat/completions`;
+    const url = buildChatCompletionsUrl(config.baseUrl);
     const reqStartTime = Date.now();
     const sanitizedBody = { ...requestBody };
     if (sanitizedBody.api_key) sanitizedBody.api_key = '[REDACTED]';
@@ -484,7 +497,7 @@ export class AIService {
         }
 
         const ttfbMs = Date.now() - reqStartTime;
-        const result = await this.streamParser.parseStream(response, onChunk, abortSignal);
+        const result = await this.streamParser.parseStream(response, onChunk, abortSignal, onReasoning);
 
         // ===== 出参（完整累加回复，不截断）+ 精简统计 =====
         logger.info(`[${requestId}] ◀ 出参 | AI完整回复（${result.content.length} 字符）`, result.content);
@@ -569,7 +582,8 @@ export class AIService {
 
   /**
    * 探测模型是否支持视觉输入（多模态）
-   * 发送含 1x1 透明 PNG 的多模态请求，HTTP 200 且无 error 则判定支持
+   * 发送含 32×32 测试 PNG 的多模态请求，HTTP 200 则判定支持
+   * （[2026-10-24] 原注释写的 1×1 透明 PNG 实际是损坏的 base64，见下方常量注释）
    */
   async probeVisionCapability(config: {
     baseUrl: string;
@@ -578,10 +592,22 @@ export class AIService {
     modelName: string;
   }): Promise<boolean> {
     try {
-      // 1x1 透明 PNG base64
-      const TRANSPARENT_PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQABNjN9GQAAAABJRf5Dg0EA';
+      /**
+       * [2026-10-24] 测试图改为**合法的 32×32 PNG**（棋盘格）。
+       *
+       * 【重点标记 - 用户报障「引擎里 Deepseek 没有视觉标志」的根因】
+       * 原常量是 1×1 透明 PNG 的 base64，但被截断了：解码后仅 66 字节、**没有 IEND 块**，
+       * 属于损坏 PNG。服务端做图片解码校验时直接以 400 拒绝：
+       *   `messages[0].image[0]: You have uploaded an unsupported image...`
+       * 探测因此把「图坏了」误判成「模型不支持视觉」→ 写回 `supportsVision=false`
+       * → 引擎列表不显示绿色眼睛徽章、所有按该标志做的门禁（漫画分析、多模态特征提取）全部降级。
+       * 实测（真实引擎 `deepseek-flash` @ api.deepseek.com）：
+       *   原常量 400；合法 1×1 也 400（该供应商不接受 1px）；8×8 起 200。
+       * 故取 32×32，既小到可内联，又不会因尺寸被拒。
+       */
+      const VISION_PROBE_PNG = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABXSURBVFhH7c6xDcAwDANBjeJRMlo2d/orwlINH/hGoI2fG3if82vCvY4PxAeacK8NaEADxoMm3GuiAQ1owH6AB/FDTbjXBjSgAfsBHjThXhMNaEAD1gM+m6G2pqxDSwEAAAAASUVORK5CYII=';
 
-      const url = `${config.baseUrl.replace(/\/+$/, '')}/v1/chat/completions`;
+      const url = buildChatCompletionsUrl(config.baseUrl);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (config.apiKeyTransmission !== 'body') {
         headers['Authorization'] = `Bearer ${config.apiKey}`;
@@ -592,10 +618,10 @@ export class AIService {
           role: 'user',
           content: [
             { type: 'text', text: 'Describe this image in one word.' },
-            { type: 'image_url', image_url: { url: `data:image/png;base64,${TRANSPARENT_PNG_1X1}` } },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${VISION_PROBE_PNG}` } },
           ],
         }],
-        max_tokens: 5,
+        max_tokens: 16,
       };
       if (config.apiKeyTransmission === 'body') {
         body['api_key'] = config.apiKey;
@@ -658,7 +684,7 @@ export class AIService {
     modelName: string;
   }): Promise<boolean> {
     try {
-      const url = `${config.baseUrl.replace(/\/+$/, '')}/v1/chat/completions`;
+      const url = buildChatCompletionsUrl(config.baseUrl);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (config.apiKeyTransmission !== 'body') {
         headers['Authorization'] = `Bearer ${config.apiKey}`;

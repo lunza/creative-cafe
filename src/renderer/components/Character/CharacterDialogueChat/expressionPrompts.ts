@@ -1,6 +1,8 @@
 /**
- * 【Phase 3 / L1 - conversation-mode-optimization-report】PromptBuilder 拆分——表情约束与 NL 表情提示（buildExpressionPrompt / parseExpressionFromContent / EMOTION_NL_PROMPT_MAP / NLExpressionPromptOptions / buildNLExpressionPrompt）。
+ * 【Phase 3 / L1 - conversation-mode-optimization-report】PromptBuilder 拆分——表情约束与 NL 表情提示（buildExpressionPrompt / parseExpressionFromContent / EMOTION_NL_PROMPT_MAP / resolveEmotionNlPhrase）。
  * 原 PromptBuilder.ts 行段（1-based，逐字搬迁）：L326-L450 L1813-L1945。
+ *
+ * [2026-10-23] 删除 buildNLExpressionPrompt（见文件末尾删除留痕）。
  */
 import { EMOTION_PRESETS } from './emotionPromptMaps';
 
@@ -137,13 +139,20 @@ export function parseExpressionFromContent(content: string): { emotion: string |
 
 // ==================== NL（自然语言）表情生成：情绪 → NL 提示词映射 ====================
 // Spec: integrate-nl-driven-sd-models / Task 4
-// 用于 NL 驱动 SD 模型（qwen-image / qwen-image-edit / flux2）的表情生成，
-// 与上方 `buildExpressionGenerationPrompt`（SDXL tag 风格）为两套独立机制。
+// 用于自然语言驱动的图片模型的表情描述，与上方 `buildExpressionGenerationPrompt`
+// （SDXL tag 风格）为两套独立机制。
 
 /**
  * 31 种预置情绪 → 自然语言描述映射（Spec: integrate-nl-driven-sd-models / Task 4.1）。
  *
- * 用于 NL 驱动 SD 模型：以自然语言句子描述表情，替代 SDXL 的 tag 风格提示词。
+ * 用途：
+ *  - 自定义情绪的 nlPrompt 与之对齐（自定义情绪生成时以这些描述为风格基准）；
+ *  - 情绪 NL 短语展示与兜底（见下方 resolveEmotionNlPhrase）。
+ *
+ * ⚠️ [2026-10-23] 该表**不再**参与 Qwen-Image 2.1 的提示词构建：
+ * Qwen 路径使用 `qwenPromptBuilder.ts` 的 `describeEmotion()`（中文神态描写），
+ * 原因见文件末尾的删除留痕。本表是英文短语，只作为数据源保留。
+ *
  * 键名严格对齐 `EMOTION_PRESETS` 的 31 个 key。
  */
 export const EMOTION_NL_PROMPT_MAP: Record<string, string> = {
@@ -181,90 +190,40 @@ export const EMOTION_NL_PROMPT_MAP: Record<string, string> = {
 };
 
 /**
- * NL 表情生成提示词构建选项（Spec: integrate-nl-driven-sd-models / Task 4.2）。
- *
- * @param nlPromptTemplate - NL 提示词模板（含 {traits} / {emotion} 占位符）
- * @param customNegativePrompt - 用户自定义负面提示词
- * @param customLabel - 自定义情绪的标签（用于兜底生成 NL 描述）
- * @param characterTraits - 角色视觉特征描述数组（自然语言，如 ['blue eyes', 'long black hair']）
- * @param modelType - SD 模型类型，影响提示词风格（qwen-image-edit 使用编辑指令风格）
+ * 解析情绪的 NL 描述（供自定义情绪编辑、兜底文案等展示场景使用）。
+ * [2026-10-23] 新增：把原 buildNLExpressionPrompt 内的优先级逻辑抽出来复用。
+ * 优先级：customNlPrompt > EMOTION_NL_PROMPT_MAP[key] > customLabel 兜底 > neutral。
  */
-export interface NLExpressionPromptOptions {
-  nlPromptTemplate?: string;
-  customNegativePrompt?: string;
-  customLabel?: string;
-  customNlPrompt?: string;
-  characterTraits?: Array<{ text: string; weight?: number }>;
-  modelType?: 'sdxl' | 'qwen-image' | 'qwen-image-edit' | 'flux2';
+export function resolveEmotionNlPhrase(
+  emotionKey: string,
+  options?: { customNlPrompt?: string; customLabel?: string },
+): string {
+  return (options?.customNlPrompt && options.customNlPrompt.trim())
+    || EMOTION_NL_PROMPT_MAP[emotionKey]
+    || (options?.customLabel ? `${options.customLabel.toLowerCase()} expression` : 'a neutral expression');
 }
 
 /**
- * 构建 NL（自然语言）驱动的表情生成提示词（Spec: integrate-nl-driven-sd-models / Task 4.2）。
+ * [2026-10-23] 已删除 buildNLExpressionPrompt 与 NLExpressionPromptOptions。
  *
- * 与 `buildExpressionGenerationPrompt`（SDXL tag 风格）对称，本函数生成自然语言句子风格的
- * 提示词，适用于 qwen-image / qwen-image-edit / flux2 等 NL 驱动 SD 模型。
+ * 删除原因（Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75 / 废弃代码自检）：
+ * 该函数是「在英文标签模板外层包一句 The character has {emotion}」的旧方案，
+ * 本质仍是标签模板占位符替换（{traits} 拼成 with a, b, c；{emotion} 取 NL 描述）。
+ * Qwen-Image 2.1 的真实自然语言路径已由 `qwenPromptBuilder.ts` 的
+ * `buildQwenAssetPrompt` 承担（完整中文描述，不复用模板占位符）。
  *
- * 提示词组合规则：
- *   - 默认模板：`"A portrait of a character. {traits} The character has {emotion}, looking at the viewer. High quality, detailed."`
- *   - `{traits}` 替换为自然语言特征描述（如 "with blue eyes and long black hair"）
- *   - `{emotion}` 替换为 `EMOTION_NL_PROMPT_MAP[emotionKey]`
- *   - 预置情绪：从 `EMOTION_NL_PROMPT_MAP` 取 NL 描述
- *   - 自定义情绪（key 不在 MAP 中）：以 customLabel 兜底，组成 `${customLabel} expression`
+ * 删除前确认零调用方（检索范围 *.ts / *.tsx / 测试与脚本全类型）：
+ *   - AssetGenerateModal 原两处调用已改走引擎分支（qwen 分支不再使用本函数）；
+ *   - PersonaImageGenerateModal 从未调用它（只读取 nlPromptTemplate 文本文本）；
+ *   - 无任何 __tests__ 用例覆盖。
+ * 保留它会让「Qwen 的自然语言提示词由谁构建」出现两套互相矛盾的实现（NFR-3 禁止）。
  *
- * 【重点标记 - qwen-image-edit 编辑指令风格】
- * 当 modelType 为 `qwen-image-edit` 时，提示词重构为编辑指令风格：
- *   `"Change the character's expression to {emotion}. Maintain the character's identity, facial features, hairstyle, and clothing."`
- * 因为 qwen-image-edit 是 img2img 编辑模型，需要明确的编辑指令而非描述性提示词。
+ * 删除前的实现摘要（供追溯）：
+ *   模板：A portrait of a character. {traits} The character has {emotion}, looking at the viewer.
+ *   - {traits} 拼成 with a, b, c（仅取 .text，丢弃权重）
+ *   - {emotion} 取 EMOTION_NL_PROMPT_MAP[key]（与上方 resolveEmotionNlPhrase 一致）
+ *   - 用户设置 nlPromptTemplate 时整体替换模板
  *
- * @param emotionKey - 情绪键名（EMOTION_PRESETS 的 key 或用户自定义 key）
- * @param options - 可选配置（见 NLExpressionPromptOptions）
- * @returns `{ prompt: string; negativePrompt: string }`
+ * 保留但仍在使用：`EMOTION_NL_PROMPT_MAP`（自定义情绪 nlPrompt 的数据来源与兜底对齐）、
+ * `resolveEmotionNlPhrase`（情绪 NL 短语展示）。
  */
-export function buildNLExpressionPrompt(
-  emotionKey: string,
-  options?: NLExpressionPromptOptions
-): { prompt: string; negativePrompt: string } {
-  const modelType = options?.modelType ?? 'qwen-image-edit';
-  // 情绪 NL 提示词解析（Spec: enhance-custom-emotion-system）：
-  // 优先级：customNlPrompt > EMOTION_NL_PROMPT_MAP[key] > customLabel 兜底 > neutral
-  const emotionNl = (options?.customNlPrompt && options.customNlPrompt.trim())
-    || EMOTION_NL_PROMPT_MAP[emotionKey]
-    || (options?.customLabel ? `${options.customLabel.toLowerCase()} expression` : 'a neutral expression');
-
-  // 【Spec: add-sdxl-prompt-weight-support / Task 3】characterTraits 升级为
-  // Array<{ text: string; weight?: number }>，此处仅取 .text 拼接（NL 模型不适用权重语法）。
-  const traitsStr = (options?.characterTraits || [])
-    .map(t => t.text.trim())
-    .filter(Boolean)
-    .join(', ');
-  const traitsDescription = traitsStr ? `with ${traitsStr}` : '';
-
-  const template = options?.nlPromptTemplate
-    || 'A portrait of a character. {traits} The character has {emotion}, looking at the viewer. High quality, detailed.';
-
-  let prompt = template;
-  // Replace {traits}
-  if (prompt.includes('{traits}')) {
-    prompt = prompt.replace(/\{traits\}/g, traitsDescription);
-  } else if (traitsDescription) {
-    // If no placeholder, prepend traits description
-    prompt = `${traitsDescription}. ${prompt}`;
-  }
-  // Replace {emotion}
-  if (prompt.includes('{emotion}')) {
-    prompt = prompt.replace(/\{emotion\}/g, emotionNl);
-  } else {
-    // If no placeholder, append emotion
-    prompt = `${prompt} The character has ${emotionNl}.`;
-  }
-
-  // For qwen-image-edit, use edit instruction style
-  if (modelType === 'qwen-image-edit') {
-    prompt = `Change the character's expression to ${emotionNl}. Maintain the character's identity, facial features, hairstyle, and clothing. ${traitsDescription ? `The character has ${traitsDescription}.` : ''}`.trim();
-  }
-
-  const negativePrompt = options?.customNegativePrompt
-    || 'blurry, low quality, distorted, deformed, disfigured, bad anatomy, watermark, text';
-
-  return { prompt, negativePrompt };
-}

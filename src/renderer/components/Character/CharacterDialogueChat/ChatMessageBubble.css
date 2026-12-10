@@ -210,8 +210,13 @@
   justify-content: center;
 }
 .chat-msg-avatar.is-user {
-  border: 2px solid var(--color-primary, #6366f1);
-  background: linear-gradient(135deg, var(--color-primary, #6366f1) 0%, var(--accent-purple, #8b5cf6) 100%);
+  border: 2px solid var(--pal-solid, var(--color-primary, #6366f1));
+  /* [2026-10-25] 头像底色与用户气泡统一走白字安全的 --pal-solid*（此前 sage/sepia/slate 白字仅 2-3:1） */
+  background: linear-gradient(
+    135deg,
+    var(--pal-solid, var(--color-primary, #6366f1)) 0%,
+    var(--pal-solid-2, var(--accent-purple, #8b5cf6)) 100%
+  );
 }
 .chat-msg-avatar.is-assistant {
   border: 2px solid var(--accent-purple, #8b5cf6);
@@ -266,6 +271,20 @@
   padding: 1px 6px;
   border-radius: 8px;
   font-weight: 500;
+}
+
+/* [2026-12-08] 自驱标记：与序号徽章区分（琥珀色，提示这条不是回复用户） */
+.chat-msg-self-drive-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .chat-msg-bubble {
@@ -429,6 +448,8 @@
   vertical-align: text-bottom;
 }
 
+/* [2026-10-25] 用户气泡内的次要文字（时间戳等）改用气泡前景色半透明，
+   原先继承 --chat-action-text（主题次要文字色），落在实心气泡上几乎看不见。 */
 .chat-msg-timestamp {
   position: absolute;
   bottom: 4px;
@@ -441,6 +462,10 @@
   user-select: none;
 }
 .chat-msg-timestamp.visible { opacity: 1; }
+
+.chat-msg-bubble.is-user .chat-msg-timestamp {
+  color: rgba(255, 255, 255, 0.72);
+}
 
 .chat-msg-version-info {
   display: flex;
@@ -788,6 +813,33 @@
   color: var(--color-warning, #f59e0b);
   font-weight: 600;
   margin-left: 2px;
+}
+
+/*
+ * [2026-10-23] Qwen-Image 2.1 自然语言快照面板
+ * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（AC-6）
+ * 该引擎的「提示词」是一段可读的描述文本而非标签列表，因此用段落排版而非 Tag 流式布局。
+ */
+.chat-msg-image-tag-description {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-secondary, #94a3b8);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-base, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-msg-image-tag-description-empty {
+  color: var(--text-tertiary, #6b7280);
+  font-style: italic;
+}
+
+.chat-msg-image-tag-description-negative {
+  color: var(--text-tertiary, #6b7280);
 }
 
 /* AI 已移除标签分区（Spec: add-ai-trait-optimization-for-image-gen） */

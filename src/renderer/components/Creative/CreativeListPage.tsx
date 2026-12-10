@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Table, Button, Space, Typography, message, Popconfirm, Modal, Form, Input, Breadcrumb } from 'antd';
+import { Table, Button, Space, Typography, message, Popconfirm, Form, Input, Breadcrumb } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   EditOutlined,
   DeleteOutlined,

@@ -44,6 +44,8 @@ export type ChatAction =
   | { type: 'CLEAR_MESSAGES' }
   | { type: 'CLEAR_ERROR' }
   | { type: 'UPDATE_MESSAGES'; messages: ChatMessage[] }
+  /** [2026-12-07] 更新本轮知识库检索命中条数（生成占位文案用；null = 清空） */
+  | { type: 'SET_KNOWLEDGE_HITS'; targetMessageId: string; count: number | null }
   | { type: 'SET_TOKEN_USAGE'; usage: { used: number; total: number } | null };
 
 // ==================== 初始状态 ====================
@@ -128,6 +130,17 @@ export function chatReducer(state: ChatReducerState, action: ChatAction): ChatRe
     case 'UPDATE_MESSAGES':
       // 仅更新消息列表（不改变 loading/streaming/error）
       return { ...state, messages: action.messages };
+
+    case 'SET_KNOWLEDGE_HITS':
+      // [2026-12-07] 本轮知识库命中数：只更新生成占位文案，不影响消息内容
+      return {
+        ...state,
+        messages: state.messages.map(msg =>
+          msg.id === action.targetMessageId
+            ? { ...msg, knowledgeHits: action.count && action.count > 0 ? action.count : undefined }
+            : msg
+        ),
+      };
 
     case 'SET_TOKEN_USAGE':
       // Token 用量更新（为 Task 11 预留）

@@ -66,7 +66,13 @@ export interface TraitOptimizationResult {
   error?: string;
 }
 
-export type TraitPromptPhase = 'tag-generating' | 'tag-auditing' | 'image-generating';
+/**
+ * 图片生成阶段。
+ * [2026-10-23] 新增 'scene-rewriting'：Qwen-Image 2.1 自然语言路径专用
+ * （把对话上下文改写成画面描述，替代标签路径的 tag-generating / tag-auditing）。
+ * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 9）
+ */
+export type TraitPromptPhase = 'tag-generating' | 'tag-auditing' | 'image-generating' | 'scene-rewriting';
 
 export interface SdCheckStatusResult {
   available: boolean;
@@ -226,6 +232,17 @@ export const ai = {
     conversationContext: string;
   }): Promise<TraitOptimizationResult> => api().ai.optimizeTraitsForContext(args),
   /**
+   * [2026-10-23] 对话上下文 → Qwen-Image 2.1 自然语言画面描述。
+   * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8）
+   * 与 generateTraitPrompts 互斥：引擎为 qwen-image-2.1 时使用本方法。
+   */
+  rewriteSceneAsNaturalLanguage: (args: {
+    conversationContext: string;
+    characterName?: string;
+    emotionLabel?: string;
+  }): Promise<{ success: boolean; scene?: string; error?: string }> =>
+    api().ai.rewriteSceneAsNaturalLanguage(args),
+  /**
    * 订阅图片生成阶段进度事件（Spec: enhance-conversation-image-bubble / Task 9.7）。
    * 【Phase 1 / H4】preload 已改为返回 unsubscribe 函数，调用方在 cleanup 中直接调用，
    * 取代原先 offTraitPromptProgress() 一次性 removeAllListeners 的非标准模式。
@@ -249,7 +266,19 @@ export const ai = {
 
 /** sd 命名空间：SD WebUI 图片生成 */
 export const sd = {
-  checkStatus: (endpoint: string): Promise<SdCheckStatusResult> =>
+  // [2026-11-13] MiniMax-H3 / Anima 接入（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3/4.4）：
+  // 入参扩为「字符串 endpoint（旧引擎路径，行为不变）| 引擎感知对象」。对象形时主进程按 modelType
+  // 探测对应后端（minimax-h3 → ComfyUI /system_stats；anima → Forge 模型列表校验 checkpoint）。
+  checkStatus: (
+    endpoint:
+      | string
+      | {
+          endpoint?: string;
+          modelType?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
+          animaCheckpoint?: string;
+          minimaxComfyUrl?: string;
+        },
+  ): Promise<SdCheckStatusResult> =>
     api().sd.checkStatus(endpoint),
   generateTxt2Img: (args: {
     endpoint: string;
@@ -258,6 +287,20 @@ export const sd = {
     /** SDGenerationOptions 为 interface（无隐式索引签名），不能赋给 Record<string, unknown>，故放宽为 object */
     options: object;
   }): Promise<SdGenerateResult> => api().sd.generateTxt2Img(args),
+  /**
+   * [2026-11-14] 参考图通道（对话模式接入参考图）：
+   * 仅自然语言可编辑引擎（qwen-image-2.1 / minimax-h3）有效；主进程按 modelType 分流
+   * ——qwen 走 ImageStitch，minimax 走 ComfyUI 编辑工作流（Edit <Picture N>）。
+   * SDXL / Anima 不支持，调用方须先用 isNaturalLanguageEngine 判定。
+   */
+  generateQwenWithReferences: (args: {
+    endpoint: string;
+    prompt: string;
+    negativePrompt?: string;
+    references: Array<{ base64: string; role?: 'avatar' | 'asset' | 'manual'; label?: string }>;
+    referenceEnabled?: boolean;
+    options?: object;
+  }): Promise<SdGenerateResult> => api().sd.generateQwenWithReferences(args),
 };
 
 /** asset 命名空间：素材保存/删除 */
@@ -305,6 +348,24 @@ export const memory = {
     api().memory.stopOrganizing(chatId),
   restoreTableFromSnapshot: (chatId: string, versionLinkId: string): Promise<IpcSuccessResult> =>
     api().memory.restoreTableFromSnapshot(chatId, versionLinkId),
+  /** [2026-12-07] 清空对话：记忆表格 + 叙事记忆一起清空 */
+  clearConversation: (chatId: string): Promise<{ tableCleared: boolean; narrativeCleared: boolean; errors: string[] }> =>
+    api().memory.clearConversation(chatId),
+  // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆
+  narrative: {
+    getContext: (chatId: string, opts?: { maxContextTokens?: number; budgetTokens?: number }) =>
+      api().memory.narrative.getContext(chatId, opts),
+    ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number }) =>
+      api().memory.narrative.ingest(chatId, turn, text, level, options),
+    rollback: (chatId: string, cutoffTurn: number) =>
+      api().memory.narrative.rollback(chatId, cutoffTurn),
+    list: (chatId: string) => api().memory.narrative.list(chatId),
+    updateEvent: (chatId: string, seq: number, summary: string) =>
+      api().memory.narrative.updateEvent(chatId, seq, summary),
+    deleteEvent: (chatId: string, seq: number) => api().memory.narrative.deleteEvent(chatId, seq),
+    clear: (chatId: string) => api().memory.narrative.clear(chatId),
+    migrateFromTable: (chatId: string) => api().memory.narrative.migrateFromTable(chatId),
+  },
 };
 
 /** chatHistory 命名空间：对话历史 RAG 检索与向量化 */
@@ -374,6 +435,11 @@ export const characterState = {
     opts: { versionLinkId?: string; targetTimestamp?: number }
   ): Promise<{ success: boolean; values?: Record<string, number>; error?: string }> =>
     api().characterState.restoreFromVersion(chatId, opts),
+};
+
+/** check 命名空间：随机点数鉴定（主进程产出 1-100 点数） */
+export const check = {
+  roll: (): Promise<{ success: boolean; value?: number; error?: string }> => api().check.roll(),
 };
 
 /** context 命名空间：知识库检索 */

@@ -45,6 +45,11 @@ import {
   validateAndNormalizeSessionConfig,
   type LanSessionConfig,
 } from './sessionConfigStore';
+// Spec: improve-mobile-chat-memory-parity —— 移动端叙事记忆预览与卷回回退
+import { narrativeMemoryStore } from '../memory/NarrativeMemoryStore';
+import { clearConversationMemory } from '../memory/conversationMemoryCleaner';
+import { resolveMemoryMode, computeNarrativeCutoffTurn } from './characterMemorySettings';
+import { formatLanAddressHint } from './lanAddress';
 
 const DEFAULT_PORT = 8787;
 let server: http.Server | null = null;
@@ -271,8 +276,27 @@ async function handleClearChat(res: http.ServerResponse, characterId: string): P
     sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
     return;
   }
+
+  // [2026-12-07] 清空对话需同步清空对话范围记忆（用户报障：记忆表格没有跟随清空）。
+  // 必须在删除聊天文件前读取 characterCardName（记忆 chatId 与桌面端同源）。
+  const savedChat = await chatStorageService.getTestChat(filePath, filePath);
+  const chatId = savedChat?.characterCardName
+    || (await characterService.readCharacter(filePath))?.data?.name
+    || characterId;
+
   await chatStorageService.deleteTestChat(filePath, filePath);
-  sendJson(res, 200, { success: true });
+
+  let memoryCleared: { tableCleared: boolean; narrativeCleared: boolean; errors: string[] } | null = null;
+  try {
+    memoryCleared = clearConversationMemory(chatId);
+    console.log(
+      `[LanApi] Clear chat memory: chatId=${chatId}, table=${memoryCleared.tableCleared}, narrative=${memoryCleared.narrativeCleared}`
+    );
+  } catch (error) {
+    console.warn('[LanApi] 清空对话记忆失败（忽略，不阻断清空）:', error);
+  }
+
+  sendJson(res, 200, { success: true, ...(memoryCleared ? { memoryCleared } : {}) });
 }
 
 /**
@@ -337,7 +361,27 @@ async function handleRollbackChat(
   });
 
   console.log(`[LanApi] Rolled back chat for ${characterId}: removed ${removedCount} messages`);
-  sendJson(res, 200, { success: true, content, removedCount });
+
+  // [Spec: improve-mobile-chat-memory-parity] 卷回时同步回退叙事记忆，
+  // cutoffTurn 语义与桌面端一致：剩余 user 消息数 + 1（保留开场事件）。
+  let memoryRollback:
+    | { deletedEvents: number; restoredFacts: number; removedFacts: number; deletedArcs: number }
+    | null = null;
+  try {
+    const config = await sessionConfigStore.load(filePath);
+    if (resolveMemoryMode(config) === 'narrative') {
+      const cutoffTurn = computeNarrativeCutoffTurn(updatedMessages, updatedMessages.length);
+      const chatId = savedChat?.characterCardName || characterId;
+      memoryRollback = narrativeMemoryStore.rollbackToTurn(chatId, cutoffTurn);
+      console.log(
+        `[LanApi] 叙事记忆回退: chatId=${chatId}, cutoffTurn=${cutoffTurn}, events-${memoryRollback.deletedEvents}, facts~${memoryRollback.restoredFacts}/-${memoryRollback.removedFacts}, arcs-${memoryRollback.deletedArcs}`
+      );
+    }
+  } catch (error) {
+    console.warn('[LanApi] 叙事记忆回退失败（忽略，不阻塞卷回）:', error);
+  }
+
+  sendJson(res, 200, { success: true, content, removedCount, ...(memoryRollback ? { memoryRollback } : {}) });
 }
 
 async function handleSendMessage(req: http.IncomingMessage, res: http.ServerResponse, characterId: string): Promise<void> {
@@ -371,7 +415,20 @@ async function handleSendMessage(req: http.IncomingMessage, res: http.ServerResp
     if (aborted()) { clearInterval(heartbeat); return; }
     res.write(': ping\n\n'); // SSE 注释行心跳，防止中间层断开
   }, 15000);
-  req.on('close', () => clearInterval(heartbeat));
+
+  // [2026-10-22] 停止生成（Spec: refactor-mobile-bedside-chat-ux / Task 6）：
+  // 客户端关闭 SSE 连接后（res close，此时 writableEnded=false）中止上游 AI 请求，
+  // 本轮 user/assistant 均不落盘。
+  // 注意：不能用 req.on('close') —— 实测 Node 在请求体读完（request end）后立刻触发，
+  // 会把每一轮正常生成都误中止（见 docs/FIX_RECORDS.md 2026-10-22 条目）。
+  const stopController = new AbortController();
+  let settled = false;
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    if (!settled && !res.writableEnded) {
+      try { stopController.abort(); } catch { /* 已中止 */ }
+    }
+  });
 
   await runDialogueTurn(filePath, content, {
     onChunk: delta => { if (!aborted()) sseEvent(res, 'chunk', { delta }); },
@@ -380,6 +437,7 @@ async function handleSendMessage(req: http.IncomingMessage, res: http.ServerResp
     onTable: table => { if (!aborted()) sseEvent(res, 'table', table); },
     onOptions: options => { if (!aborted()) sseEvent(res, 'options', { options }); },
     onDone: result => {
+      settled = true;
       clearInterval(heartbeat);
       if (!aborted()) {
         sseEvent(res, 'done', result);
@@ -387,13 +445,14 @@ async function handleSendMessage(req: http.IncomingMessage, res: http.ServerResp
       }
     },
     onError: err => {
+      settled = true;
       clearInterval(heartbeat);
       if (!aborted()) {
         sseEvent(res, 'error', err);
         res.end();
       }
     },
-  });
+  }, stopController.signal);
 }
 
 // ==================== 会话配置与人设（Spec: fix-android-chat-feature-parity / Task 1） ====================
@@ -445,6 +504,13 @@ async function handlePutSessionConfig(
     ...(normalized.customParameters !== undefined ? { customParameters: normalized.customParameters } : {}),
     ...(normalized.boundKnowledgeBaseIds !== undefined ? { boundKnowledgeBaseIds: normalized.boundKnowledgeBaseIds } : {}),
     ...(normalized.memoryTableEnabled !== undefined ? { memoryTableEnabled: normalized.memoryTableEnabled } : {}),
+    // [Spec: improve-mobile-chat-memory-parity] 记忆模式写入时同步旧表格开关，保证桌面端旧逻辑一致
+    ...(normalized.memoryMode !== undefined
+      ? { memoryMode: normalized.memoryMode, memoryTableEnabled: normalized.memoryMode === 'table' }
+      : {}),
+    ...(normalized.memoryTableAutoOrganize !== undefined ? { memoryTableAutoOrganize: normalized.memoryTableAutoOrganize } : {}),
+    ...(normalized.memoryWriteLevel !== undefined ? { memoryWriteLevel: normalized.memoryWriteLevel } : {}),
+    ...(normalized.memoryCompactEveryTurns !== undefined ? { memoryCompactEveryTurns: normalized.memoryCompactEveryTurns } : {}),
     ...(normalized.customStopSequencesEnabled !== undefined ? { customStopSequencesEnabled: normalized.customStopSequencesEnabled } : {}),
     ...(normalized.customStopSequences !== undefined ? { customStopSequences: normalized.customStopSequences } : {}),
     // 【Phase 4 / L9 - conversation-mode-optimization-report】Token 管理字段级合并
@@ -557,6 +623,44 @@ async function handleGetMemoryTable(res: http.ServerResponse, characterId: strin
   } catch (error) {
     // 表格文件不存在/损坏：返回启用态空结构（客户端展示空态）
     sendJson(res, 200, { enabled: true, sheets: [], headers: {}, data: {}, sheetDescriptions: {} });
+  }
+}
+
+// ==================== 叙事记忆（Spec: improve-mobile-chat-memory-parity） ====================
+
+/**
+ * GET /api/chats/:id/memory-narrative
+ * 只读预览：返回当前会话的事件时间线 / 摘要 / 事实档案 / 统计。
+ * 记忆键（chatId）与桌面端一致：角色卡名，回退角色卡 id。
+ */
+async function handleGetMemoryNarrative(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+
+  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const chatId = saved?.characterCardName || characterId;
+  const config = await sessionConfigStore.load(filePath);
+  const memoryMode = resolveMemoryMode(config);
+
+  try {
+    const snapshot = narrativeMemoryStore.snapshot(chatId);
+    const stats = narrativeMemoryStore.stats(chatId);
+    sendJson(res, 200, { success: true, chatId, memoryMode, ...snapshot, stats });
+  } catch (error) {
+    sendJson(res, 200, {
+      success: false,
+      chatId,
+      memoryMode,
+      events: [],
+      facts: [],
+      arcs: [],
+      meta: {},
+      stats: { events: 0, facts: 0, arcs: 0, maxSeq: 0, lastArcSeq: 0 },
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -926,6 +1030,7 @@ async function dispatch(req: http.IncomingMessage, res: http.ServerResponse): Pr
       if (segments.length === 4 && segments[3] === 'session-config' && method === 'GET') return await handleGetSessionConfig(res, characterId);
       if (segments.length === 4 && segments[3] === 'session-config' && method === 'PUT') return await handlePutSessionConfig(req, res, characterId);
       if (segments.length === 4 && segments[3] === 'memory-table' && method === 'GET') return await handleGetMemoryTable(res, characterId);
+      if (segments.length === 4 && segments[3] === 'memory-narrative' && method === 'GET') return await handleGetMemoryNarrative(res, characterId);
       // /api/chats/:characterId/messages/:messageId/image（图片生成）
       if (segments.length === 6 && segments[3] === 'messages' && segments[5] === 'image' && method === 'POST') {
         return await handleGenerateImage(req, res, characterId, segments[4]);
@@ -977,7 +1082,11 @@ export function startLanApiServer(): void {
     });
 
     server.listen(port, '0.0.0.0', () => {
-      console.log(`[LanApi] LAN API 服务已启动: http://0.0.0.0:${port} （仅供局域网使用，请勿暴露公网）`);
+      // [2026-12-07] 不再打印 0.0.0.0（那是「监听所有网卡」的占位地址，手机照抄就连不上），
+      // 改为列出本机真实局域网 IP。
+      const lanHint = formatLanAddressHint(port);
+      console.log(`[LanApi] LAN API 服务已启动（监听所有网卡，端口 ${port}）`);
+      console.log(`[LanApi] 手机端请填写：${lanHint} （仅供局域网使用，请勿暴露公网）`);
     });
   } catch (error) {
     console.error('[LanApi] 启动失败:', error);

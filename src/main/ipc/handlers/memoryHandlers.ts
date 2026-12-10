@@ -22,6 +22,8 @@ import { registerMemoryTemplateHandlers } from './memory/memoryTemplateHandlers'
 import { registerMemoryTableHandlers } from './memory/memoryTableHandlers';
 import { registerMemorySessionHandlers } from './memory/memorySessionHandlers';
 import { registerMemoryExternalHandlers } from './memory/memoryExternalHandlers';
+// Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆 IPC
+import { registerNarrativeMemoryHandlers } from './memory/narrativeMemoryHandlers';
 
 export function registerMemoryHandlers() {
   // 初始化时从设置中加载聊天记录路径
@@ -52,6 +54,8 @@ export function registerMemoryHandlers() {
   registerMemoryTableHandlers();
   registerMemorySessionHandlers();
   registerMemoryExternalHandlers();
+  // Spec: refactor-memory-table-to-narrative-timeline / Task 5
+  registerNarrativeMemoryHandlers();
 
   console.log('记忆插件 IPC 处理器已注册');
 }

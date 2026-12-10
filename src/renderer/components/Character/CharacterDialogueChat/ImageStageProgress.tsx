@@ -14,19 +14,46 @@ import React, { useEffect, useState } from 'react';
 import { CheckOutlined, LoadingOutlined } from '@ant-design/icons';
 import type { TraitPromptPhase } from '../../../services/characterChatService';
 import { getPhaseEstimateSeconds } from './imagePhaseTracker';
+// [2026-11-13] 四引擎接线（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
+// 自然语言阶段判断走 isNaturalLanguageEngine（Qwen ∪ MiniMax 共用「画面描述 → 图片生成」两段）
+import { isNaturalLanguageEngine } from './imageEngine';
 
-const STAGES: { key: TraitPromptPhase; label: string }[] = [
+/**
+ * 标签路径的阶段流水线（SDXL）。
+ * 三段都是「标签」语义：生成 tag → L0-L5 审计 tag → 按 tag 出图。
+ */
+const TAG_STAGES: { key: TraitPromptPhase; label: string }[] = [
   { key: 'tag-generating', label: '标签生成' },
   { key: 'tag-auditing', label: '标签审计' },
+  { key: 'image-generating', label: '图片生成' },
+];
+
+/**
+ * [2026-10-23] 自然语言路径的阶段流水线（Qwen-Image 2.1）。
+ *
+ * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 9 / AC-6）
+ * 该引擎不生成也不审计标签，若继续显示「标签生成 / 标签审计」就是在 Qwen 形态下
+ * 残留标签式交互（AC-10 明确禁止）。改为「画面描述 → 图片生成」两段。
+ */
+const NATURAL_LANGUAGE_STAGES: { key: TraitPromptPhase; label: string }[] = [
+  { key: 'scene-rewriting', label: '画面描述' },
   { key: 'image-generating', label: '图片生成' },
 ];
 
 interface ImageStageProgressProps {
   /** 当前生成阶段（status='generating' 时有效；'error'/undefined 时组件不会被渲染） */
   phase?: TraitPromptPhase | 'error';
+  /**
+   * [2026-10-23] 当前生成引擎，决定展示哪套阶段文案。
+   * 缺省 'sdxl'：保持改造前的「标签生成 → 标签审计 → 图片生成」不变（AC-8）。
+   */
+  engine?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
 }
 
-const ImageStageProgress: React.FC<ImageStageProgressProps> = ({ phase }) => {
+const ImageStageProgress: React.FC<ImageStageProgressProps> = ({ phase, engine = 'sdxl' }) => {
+  // [2026-10-23] 按引擎选择阶段列表；同时把旧的标签阶段映射到自然语言阶段，
+  // 避免主进程推送的存量 tag-generating 事件在新形态下让进度条「无活跃阶段」。
+  const STAGES = isNaturalLanguageEngine(engine) ? NATURAL_LANGUAGE_STAGES : TAG_STAGES;
   // 实时已耗秒数：阶段激活时每秒 tick 一次
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {

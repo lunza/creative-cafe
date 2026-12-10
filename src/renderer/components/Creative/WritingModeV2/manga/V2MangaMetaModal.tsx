@@ -16,7 +16,9 @@
  *  - 生成中按钮切换为「停止生成」（manga:cancel('generateCharacterInfo')）
  */
 import React, { useEffect, useRef, useState } from 'react';
-import { Modal, Form, Input, Select, Radio, Button, Tooltip, Image, theme, message } from 'antd';
+import { Form, Input, Select, Radio, Button, Tooltip, Image, theme, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import { DeleteOutlined, PictureOutlined, ThunderboltOutlined, LoadingOutlined } from '@ant-design/icons';
 import type { MangaMetaInfo, MangaPageSummary } from '../../../../../shared/types/writing-v2.types';
 import { getWritingV2API } from '../../../../services/writingV2Service';

@@ -24,6 +24,21 @@ function buildAIRequestOptions(
   };
 }
 
+/**
+ * 首轮一次性 AI 调用（开场白 / 初始值）的超时解析。
+ *
+ * 这两处此前硬编码 60s，但本地 27B 级模型生成 400-700 字开场白的实测耗时
+ * 常达 70~120s（ai-handler 日志 status=200 但 total 超 60s），导致实际成功的
+ * 请求被渲染层误判为超时 → 「开场白自动生成失败」。改为跟随引擎「请求超时」
+ * （request_timeout，默认 300s），0/缺省时回落到全仓默认值。
+ */
+export function resolveEngineRequestTimeoutMs(engine: object | undefined): number {
+  const configured = Number((engine as { request_timeout?: unknown } | undefined)?.request_timeout);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_ENGINE_PARAMS.requestTimeout;
+}
+
 export async function sendCharacterAIRequest(
   engine: AIEngine,
   systemPrompt: string,

@@ -1,7 +1,7 @@
 import { ipcMain } from 'electron';
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { getProjectRoot, app } from '../../utils/appPath';
+import { getProjectRoot, isDevRuntime } from '../../utils/appPath';
 
 /**
  * 文档读取 IPC 处理器
@@ -24,7 +24,9 @@ export function docsHandlers() {
       // 解析 docs 目录路径
       let docsDir: string;
       try {
-        if (app && typeof app.isPackaged === 'boolean' && app.isPackaged) {
+        // [2026-10-24] 改用 isDevRuntime()：`app.isPackaged` 在 `electron .` 开发模式下实测为 true，
+        // 会把 dev 的 docs 误解析到 resourcesPath（不存在）→ 文档资源加载失败。
+        if (!isDevRuntime()) {
           docsDir = path.join(process.resourcesPath, 'docs');
         } else {
           docsDir = path.join(getProjectRoot(), 'docs');

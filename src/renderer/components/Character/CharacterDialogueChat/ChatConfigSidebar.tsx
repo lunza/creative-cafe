@@ -65,6 +65,13 @@ const ChatConfigSidebar: React.FC<ChatConfigSidebarProps> = ({ chat, characterIn
       memoryTableOrganizeMode={chat.memoryTableOrganizeMode}
       memoryTableTemplateId={chat.memoryTableTemplateId}
       memoryTableTemplateName={chat.memoryTableTemplateName}
+      // Spec: refactor-memory-table-to-narrative-timeline
+      memoryMode={chat.memoryMode}
+      memoryWriteLevel={chat.memoryWriteLevel}
+      memoryCompactEveryTurns={chat.memoryCompactEveryTurns}
+      onMemoryModeChange={chat.handleMemoryModeChange}
+      onMemoryWriteLevelChange={chat.handleMemoryWriteLevelChange}
+      onMemoryCompactEveryTurnsChange={chat.handleMemoryCompactEveryTurnsChange}
       tokenManagementConfig={chat.tokenManagementConfig}
       customStopSequencesEnabled={characterConfig?.customStopSequencesEnabled ?? false}
       customStopSequences={characterConfig?.customStopSequences}

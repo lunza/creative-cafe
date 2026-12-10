@@ -160,6 +160,69 @@ class AssetService {
     );
   }
 
+  // ==================== [2026-10-24] 角色卡素材生成设置（固定 seed） ====================
+  //
+  // 用户需求：「目前 seed 值对于角色素材图片的生成影响甚远……挑选合适的保存到本角色卡
+  // 素材管理中，来固定画风，未配置 seed 值则随机 -1」。
+  //
+  // 存储位置：`{assetRoot}/{hash}/generation-settings.json`（在 assetType 目录之外，
+  // 与 general / illustration 等素材类型无关 —— 同一角色卡的画风 seed 是全局偏好）。
+  // 语义：`seed: -1` = 随机（Forge 语义），非负整数 = 固定。
+
+  private async getGenerationSettingsPath(characterCardId: string): Promise<string> {
+    const dir = path.join(this.assetRootDir, this.sanitizeCardId(characterCardId));
+    if (!fsSync.existsSync(dir)) {
+      await fs.mkdir(dir, { recursive: true });
+    }
+    return path.join(dir, 'generation-settings.json');
+  }
+
+  /**
+   * 读取该角色卡的素材生成设置。文件不存在 / 内容损坏一律返回 `{ seed: -1 }`（随机）。
+   */
+  async getGenerationSettings(characterCardId: string): Promise<{ seed: number }> {
+    try {
+      if (!characterCardId) return { seed: -1 };
+      const file = await this.getGenerationSettingsPath(characterCardId);
+      const raw = await fs.readFile(file, 'utf8');
+      const parsed = JSON.parse(raw) as { seed?: unknown };
+      const seed = Number(parsed?.seed);
+      if (Number.isFinite(seed) && seed >= -1) return { seed: Math.trunc(seed) };
+    } catch {
+      // 视为未配置
+    }
+    return { seed: -1 };
+  }
+
+  /**
+   * 保存该角色卡的素材生成设置（目前只有 seed）。
+   * `seed` 传 -1 或非法值 → 落盘为 -1（随机）。
+   */
+  async saveGenerationSettings(
+    characterCardId: string,
+    settings: { seed?: number }
+  ): Promise<{ success: boolean; error?: string }> {
+    try {
+      if (!characterCardId) return { success: false, error: 'characterCardId 不能为空' };
+      const rawSeed = Number(settings?.seed);
+      const seed = Number.isFinite(rawSeed) && rawSeed >= -1 ? Math.trunc(rawSeed) : -1;
+      const file = await this.getGenerationSettingsPath(characterCardId);
+      await fs.writeFile(
+        file,
+        JSON.stringify({ version: 1, seed, updatedAt: new Date().toISOString() }, null, 2),
+        'utf8'
+      );
+      console.log('[AssetService] saveGenerationSettings:', { characterCardId, seed, file });
+      return { success: true };
+    } catch (error) {
+      console.error('[AssetService] saveGenerationSettings failed:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
+  }
+
   /**
    * 构造一个空白的默认 manifest。
    */

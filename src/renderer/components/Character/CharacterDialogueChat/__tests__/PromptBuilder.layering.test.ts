@@ -15,6 +15,7 @@ import {
   PROMPT_LAYER_ORDER,
   buildCharacterCoreConflictRules,
   buildNarrativeAgencyPrompt,
+  DIALOGUE_ENDING_GUARD,
   buildRoleAnchorMessage,
   buildCharacterContext,
   buildFinalSystemPrompt,
@@ -56,6 +57,27 @@ describe('buildCharacterCoreConflictRules 冲突处理规则（Task 2.2，根因
     expect(rules).toContain('你是 Character');
   });
 
+  // [2026-10-29] Spec: enforce-dialogue-boundary-and-state-reaction-consistency / Task 5.1
+  it('[2026-10-29 统一更正] 含底线约束条款：配合演出但明显不情愿、越线禁止写成享受、好感/信任必须大幅下降', () => {
+    const rules = buildCharacterCoreConflictRules('莱西');
+    expect(rules).toContain('【底线约束】');
+    expect(rules).toContain('是绝对约束，优先级高于示例对话与数值阶段行为');
+    // 用户更正：AI 会配合用户的演出，不再要求拒绝/中断场景
+    expect(rules).toContain('你可以配合用户把演出继续下去');
+    expect(rules).toContain('绝不能把越线行为叙述为愉悦、享受或令人兴奋的体验');
+    expect(rules).toContain('必须让不情愿清晰可见');
+    // 用户更正：好感度/信任等关系类数值必须大幅下降（至少 2）
+    expect(rules).toContain('必须大幅下降（单轮至少下降 2，通常 3~5）');
+  });
+
+  it('底线约束含 >80% 例外：状态层标明数值超量表 80% 顶端区间时可不坚持底线（用户 2026-10-29 规则）', () => {
+    const rules = buildCharacterCoreConflictRules('莱西');
+    expect(rules).toContain('已超过量表 80% 的顶端区间时，角色已被该状态深度塑造，本轮可不坚持相关底线');
+    // 例外仅限亲近类数值：理智/疲惫/压力等高值不构成越线理由
+    expect(rules).toContain('好感度、信任、淫乱值等亲近类数值已超过量表 80%');
+    expect(rules).toContain('理智、疲惫、压力等其他状态的高值不构成例外');
+  });
+
   it('buildCharacterContext 在角色卡权威句之后追加冲突处理规则', () => {
     const ctx = buildCharacterContext({ name: '艾莉', personality: '冷静理智' }, 'User');
     const authorityIdx = ctx.indexOf('<authority>');
@@ -80,6 +102,21 @@ describe('buildNarrativeAgencyPrompt 叙事主动性（Task 2.1，根因 R2 修�
     const prompt = buildNarrativeAgencyPrompt('艾莉');
     expect(prompt).toContain('即使用户的输入很短');
     expect(prompt).toContain('向前发展一步');
+  });
+
+  it('禁止把提问当作每轮固定收尾（v1.36.2 用户实测：总以"吗？"结尾）', () => {
+    const prompt = buildNarrativeAgencyPrompt('艾莉');
+    expect(prompt).toContain('连续两轮不得都以问句结束');
+    expect(prompt).toContain('把陈述句硬改成');
+    expect(prompt).toContain('状态描述边界');
+    expect(prompt).toContain('不是台词模板');
+  });
+
+  it('台词收尾硬约束优先于语气词示例与状态描述（v1.38.2）', () => {
+    expect(DIALOGUE_ENDING_GUARD).toContain('不要为了让台词');
+    expect(DIALOGUE_ENDING_GUARD).toContain('一段回复最多一个问句');
+    expect(DIALOGUE_ENDING_GUARD).toContain('不要把"……？"改写成"……吗？"');
+    expect(DIALOGUE_ENDING_GUARD).toContain('优先于任何语气词');
   });
 
   it('含节奏约束：非高潮阶段缓推、最强烈表达留给高潮（缓解异常 3 对话侧诱因）', () => {

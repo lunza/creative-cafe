@@ -27,7 +27,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 // 【Spec: add-sdxl-prompt-weight-support / Task 8】Popover / InputNumber / Slider 用于权重编辑器
-import { Modal, Button, Input, message, Spin, Empty, Tooltip, Tabs, Tag, Collapse, Select, Dropdown, Popover, InputNumber, Slider } from 'antd';
+import { Button, Input, message, Spin, Empty, Tooltip, Tabs, Tag, Collapse, Select, Dropdown, Popover, InputNumber, Slider, Alert } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import {
   UploadOutlined,
   DeleteOutlined,
@@ -55,7 +57,12 @@ import {
 import type { CategorizedTrait, CharacterTraitItem, TraitCategory } from '@shared/types';
 import { EMOTION_PRESETS } from './PromptBuilder';
 import ImageCropperModal from './ImageCropperModal';
+// [2026-10-23] 手动上传载荷构建（立绘/一般图像不裁剪的单一真源）
+import { buildManualAssetUpload, type ManualUploadAssetType } from './assetUploadPayload';
 import AssetGenerateModal from './AssetGenerateModal';
+// [2026-10-23] 引擎判定单一真源（与 AssetGenerateModal / 对话出图共用）
+import { isNaturalLanguageEngine, normalizeImageEngine, describeImageEngine, describeImageEngineParadigm, type ImageEngineType } from './imageEngine';
+import { loadSdWebuiConfig } from '@shared/utils/sdConfigLoader';
 import LoraSelectModal from './LoraSelectModal';
 import RagQualityReport from './RagQualityReport';
 import CharacterStyleLearningPanel from './CharacterStyleLearningPanel';
@@ -241,6 +248,8 @@ interface ExpressionTabContentProps {
   avatarPath?: string;
   /** 批量生成 30 预置情绪入口（Task 11 接入 AssetGenerateModal） */
   onBatchGenerate?: () => void;
+  /** [2026-10-23] 批量生成按钮文案（按引擎切换） */
+  batchGenerateLabel?: string;
   /** 单张情绪生成入口（Task 11 接入 AssetGenerateModal） */
   onSingleGenerate?: (emotionKey: string, label: string) => void;
 }
@@ -263,6 +272,7 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
   characterName,
   avatarPath,
   onBatchGenerate,
+  batchGenerateLabel,
   onSingleGenerate,
 }) => {
   // ====== Store 订阅 ======
@@ -930,8 +940,9 @@ const ExpressionTabContent: React.FC<ExpressionTabContentProps> = ({
           onClick={handleBatchGenerate}
           disabled={!hasCharacter}
           style={{ marginLeft: 8 }}
+          title={batchGenerateLabel}
         >
-          AI 生成全部表情
+          {batchGenerateLabel}
         </Button>
       </div>
 
@@ -1417,13 +1428,20 @@ const AssetVirtualGrid: React.FC<AssetVirtualGridProps> = ({ assetIds, renderCar
 
 interface AssetGridTabContentProps {
   characterCardId: string;
-  assetType: AssetType;
+  /**
+   * [2026-10-23] 收窄为 `ManualUploadAssetType`（'illustration' | 'general'）：
+   * 本组件只服务这两个 Tab，且上传**不裁剪**（见 assetUploadPayload）。
+   * 用宽类型会造成「三视图/表情也能传进来但走错流程」的错觉，故在类型层面排除。
+   */
+  assetType: ManualUploadAssetType;
   /** Tab 显示名称（如「角色立绘」「一般图像」），用于空状态文案与提示 */
   tabLabel: string;
   /** assetId 前缀（如 'ill' / 'gen'），用于生成唯一 id */
   idPrefix: string;
   /** AI 生成入口（Task 11 接入 AssetGenerateModal） */
   onAIGenerate?: () => void;
+  /** [2026-10-23] AI 生成按钮文案（按引擎切换：标签控制 / 自然语言描述） */
+  aiGenerateLabel?: string;
   /**
    * 角色卡图片替换回调（仅 illustration Tab 使用）。
    * 用户点击「设为角色卡图片」并确认后，通过此回调通知父组件（CharacterEditModal）
@@ -1439,7 +1457,9 @@ interface AssetGridTabContentProps {
  * 用于「角色立绘」「一般图像」两个 Tab。
  * - 素材网格：从 assetStore.manifests[assetType] 读取 assets，展示缩略图
  *   （从 imageCache[assetType][assetId] 读取 data URL）
- * - 上传按钮：file input → FileReader → ImageCropperModal → assetStore.saveAsset
+ * - 上传按钮：file input → FileReader → assetStore.saveAsset
+ *   **不裁剪、不缩放**（[2026-10-23] 用户要求：保留原始构图与分辨率，
+ *   因为这两个 Tab 的图片会作为 Qwen 原生参考图 / SDXL 角色参照使用）
  *   - assetId 生成：`{idPrefix}_{Date.now()}_{random}`
  * - 删除按钮：Modal.confirm → assetStore.deleteAsset
  * - AI 生成按钮：placeholder（Task 11 接入 AssetGenerateModal）
@@ -1453,6 +1473,7 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
   tabLabel,
   idPrefix,
   onAIGenerate,
+  aiGenerateLabel,
   onCardImageReplaced,
 }) => {
   // TODO(perf): 整体订阅，待拆分为 selector（6 字段，>5 暂缓）
@@ -1468,9 +1489,10 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
   // store.error 单独订阅，用于渲染 inline 错误横幅
   const storeError = useAssetStore((s) => s.error);
 
-  // ====== 裁剪弹窗状态 ======
-  const [cropperOpen, setCropperOpen] = useState<boolean>(false);
-  const [cropperImageSrc, setCropperImageSrc] = useState<string | null>(null);
+  // ====== [2026-10-23] 裁剪弹窗状态已移除 ======
+  // 立绘 / 一般图像上传不再裁剪（保留原始构图与分辨率，见 saveUploadedImage 注释）。
+  // 表情（ExpressionTabContent）与三视图（ThreeViewTabContent）仍保留各自的裁剪流程：
+  // 它们对 1:1 方形有实际需求（头像是方形槽位 / 三视图要求同尺寸对照）。
 
   // ====== 全尺寸预览状态（Task 3：缩略图 hover 眼睛图标预览） ======
   // 支持上一张/下一张导航：previewIndex 跟踪当前预览位置，-1 = 关闭
@@ -1552,12 +1574,6 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [characterCardId, assetType, assetIdsKey]);
 
-  // ====== 重置裁剪状态 ======
-  const resetCropperState = useCallback(() => {
-    setCropperOpen(false);
-    setCropperImageSrc(null);
-  }, []);
-
   // ====== 上传流程 ======
   const handleUploadClick = useCallback(() => {
     if (fileInputRef.current) {
@@ -1565,6 +1581,53 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
       fileInputRef.current.click();
     }
   }, []);
+
+  /**
+   * 保存一张手动上传的素材（**不裁剪、不缩放、不转码**）。
+   *
+   * [2026-10-23] 用户要求：「手动上传一般图像和角色立绘时，改为不进行裁剪，
+   * 此条同时适用于素材管理，以及 qwen 和 sdxl 系列的图片参考。」
+   *
+   * 改造前这里是 `FileReader → ImageCropperModal → saveAsset`，裁剪弹窗有两个副作用：
+   *  1. `aspect={1}` 强制**方形裁剪** —— 全身立绘被裁掉头/脚，构图信息直接丢失；
+   *  2. `MAX_LONG_SIDE = 512` 把长边**压缩到 512px** —— 而 Qwen 参考图编码用的是
+   *     `QWEN21_REFERENCE_MAX_DIM = 1024`，等于参考图长期只有一半分辨率（细节白丢）。
+   *
+   * 这两点对本 Tab 的两个素材类型（illustration 立绘 / general 一般图像）都是纯损失：
+   * 它们不是头像，不需要方形；而且要作为 Qwen 原生参考图 / SDXL 角色参照使用，
+   * 保留原始构图与分辨率才有意义。
+   *
+   * 因此现在直接使用 FileReader 产出的原始 data URL —— PNG 字节原样落盘，
+   * 由 `assetService.saveAsset` 直接 `fs.writeFile`，不做任何像素处理。
+   */
+  const saveUploadedImage = useCallback(
+    async (dataUrl: string) => {
+      if (!characterCardId) return;
+      // [2026-10-23] 载荷构建抽到 assetUploadPayload（契约：dataUrl 逐字透传，不裁剪/不缩放）
+      const payload = buildManualAssetUpload({
+        characterCardId,
+        assetType,
+        idPrefix,
+        dataUrl,
+      });
+      if ('error' in payload) {
+        message.error(payload.error);
+        return;
+      }
+      const result = await saveAsset({
+        characterCardId,
+        assetType,
+        assetId: payload.assetId,
+        imageBase64: payload.imageBase64,
+      });
+      if (result.success) {
+        message.success(`${tabLabel}已保存（保留原始尺寸与构图）`);
+      } else {
+        message.error(result.error || `保存${tabLabel}失败`);
+      }
+    },
+    [characterCardId, assetType, idPrefix, tabLabel, saveAsset],
+  );
 
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1574,45 +1637,16 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = reader.result as string;
-        setCropperImageSrc(dataUrl);
-        setCropperOpen(true);
+        // 不经过裁剪弹窗，原图直接入库
+        void saveUploadedImage(dataUrl);
       };
       reader.onerror = () => {
         message.error('读取图片文件失败');
-        resetCropperState();
       };
       reader.readAsDataURL(file);
     },
-    [resetCropperState],
+    [saveUploadedImage],
   );
-
-  const handleCropperConfirm = useCallback(
-    async (croppedDataUrl: string) => {
-      if (!characterCardId) {
-        resetCropperState();
-        return;
-      }
-      // 生成唯一 assetId：前缀 + 时间戳 + 随机数
-      const assetId = `${idPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const result = await saveAsset({
-        characterCardId,
-        assetType,
-        assetId,
-        imageBase64: croppedDataUrl,
-      });
-      if (result.success) {
-        message.success(`${tabLabel}已保存`);
-      } else {
-        message.error(result.error || `保存${tabLabel}失败`);
-      }
-      resetCropperState();
-    },
-    [characterCardId, assetType, idPrefix, tabLabel, saveAsset, resetCropperState],
-  );
-
-  const handleCropperCancel = useCallback(() => {
-    resetCropperState();
-  }, [resetCropperState]);
 
   // ====== 删除流程 ======
   const handleDeleteAsset = useCallback(
@@ -1813,7 +1847,7 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
           onClick={handleAIGenerate}
           disabled={!hasCharacter}
         >
-          AI 生成{tabLabel}
+          {aiGenerateLabel ?? `AI 生成${tabLabel}`}
         </Button>
       </div>
 
@@ -1881,13 +1915,7 @@ const AssetGridTabContent: React.FC<AssetGridTabContentProps> = ({
         onChange={handleFileInputChange}
       />
 
-      {/* 图片裁剪弹窗 */}
-      <ImageCropperModal
-        open={cropperOpen}
-        imageSrc={cropperImageSrc}
-        onConfirm={handleCropperConfirm}
-        onCancel={handleCropperCancel}
-      />
+      {/* [2026-10-23] 已移除裁剪弹窗：立绘 / 一般图像上传保留原始构图与分辨率 */}
 
       {/* 全尺寸预览弹窗（支持上一张/下一张导航） */}
       <ImagePreviewModal
@@ -1905,6 +1933,8 @@ interface ThreeViewTabContentProps {
   characterCardId: string;
   /** AI 生成入口，参数为槽位（Task 11 接入 AssetGenerateModal） */
   onAIGenerate?: (slot: ThreeViewSlot) => void;
+  /** [2026-10-23] 三视图视角说明：Qwen 下不靠标签，改用自然语言描述角度（仅用于提示文案） */
+  aiGenerateLabel?: string;
 }
 
 /**
@@ -1919,6 +1949,7 @@ interface ThreeViewTabContentProps {
 const ThreeViewTabContent: React.FC<ThreeViewTabContentProps> = ({
   characterCardId,
   onAIGenerate,
+  aiGenerateLabel,
 }) => {
   const imageCache = useAssetStore(s => s.imageCache);
   const loading = useAssetStore(s => s.loading);
@@ -2189,7 +2220,7 @@ const ThreeViewTabContent: React.FC<ThreeViewTabContentProps> = ({
             onClick={() => handleAIGenerate(slot)}
             disabled={!hasCharacter}
           >
-            AI 生成
+            {aiGenerateLabel ?? 'AI 生成'}
           </Button>
           {hasImage && (
             <Button
@@ -2500,6 +2531,25 @@ const CharacterTraitTabContent: React.FC<{
     deleteCombination,
   } = useCharacterTraitStore();
   // TODO(perf): 整体订阅，待拆分为 selector（25+ 字段，>5 暂缓）
+
+  // ====== [2026-10-23] 当前生成引擎（决定特征 Tab 的身份：数据源 vs 提示词语法） ======
+  // Spec: qwen-image-2-1-… / AC-10 / NFR-4
+  // 标签（golden_hair / tall / athletic）是**角色外观的客观数据**，两种引擎都需要；
+  // 但 SDXL 把它当提示词语法直接用，Qwen 侧要把它翻译成自然语言描述。因此同一份数据
+  // 在 Qwen 下的主展示应是「外观描述」而非标签 chips + 标签库质检。
+  const [traitEngine, setTraitEngine] = useState<ImageEngineType>('sdxl');
+  useEffect(() => {
+    let cancelled = false;
+    loadSdWebuiConfig().then((cfg) => {
+      if (cancelled) return;
+      // [2026-11-13] 四值引擎直存（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
+      // 横幅可显示真实引擎名；范式判断统一走 isNaturalLanguageEngine（下方 traitUseQwen）
+      setTraitEngine(normalizeImageEngine(cfg.modelType));
+    }).catch(() => { /* 读配置失败保持 sdxl（改造前行为） */ });
+    return () => { cancelled = true; };
+  }, [characterCardId]);
+  // [2026-11-13] 自然语言范式 = Qwen ∪ MiniMax-H3（Spec: integrate-minimax-h3-and-anima-image-models）
+  const traitUseQwen = isNaturalLanguageEngine(traitEngine);
 
   // ====== 检测当前 AI 引擎是否支持视觉（图片识别） ======
   const setting = useSettingStore(s => s.setting);
@@ -2880,6 +2930,13 @@ const CharacterTraitTabContent: React.FC<{
         personality: characterPersonality,
         scenario: characterScenario,
         includeImage: supportsVision,
+        // 【重点标记 - 2026-10-23 修复：引擎参数此前从未传递】
+        // 主进程 `generateCharacterTraits` 早已支持 `imageEngine` 并按引擎切换提取策略，
+        // 但渲染层**一直没传**，导致 Qwen 专属逻辑从未生效（等同于死分支）。
+        // Qwen 模式下的要求：**不提取角色特征**（外观取自参考图），只提取衣物与饰品。
+        // [2026-11-13] IPC 契约仍为二值（characterTraitAIService 只认 sdxl/qwen-image-2.1）：
+        // MiniMax-H3 与 Qwen 同属自然语言范式（外观取自描述/参考图），随 traitUseQwen 归入 'qwen-image-2.1' 分支
+        imageEngine: traitUseQwen ? 'qwen-image-2.1' : 'sdxl',
       });
 
       if (result?.success && Array.isArray(result.traits)) {
@@ -4065,7 +4122,9 @@ const CharacterTraitTabContent: React.FC<{
       >
         <div style={{ flex: '1 1 240px', minWidth: 0 }}>
           <div style={{ color: 'var(--text-primary, #e2e8f0)', fontSize: 13 }}>
-            管理角色的视觉特征 tag，AI 生成图片时会自动携带这些特征以保持一致性。
+            {traitUseQwen
+              ? '管理角色的视觉特征。Qwen-Image 2.1 使用自然语言生成，这些特征会被翻译成中文描述写入画面提示词。'
+              : '管理角色的视觉特征 tag，AI 生成图片时会自动携带这些特征以保持一致性。'}
           </div>
           <div style={{ color: 'var(--text-secondary, #94a3b8)', fontSize: 11, marginTop: 2 }}>
             已添加 {traits.length} 个特征，已启用 {enabledCount}/{traits.length}。修改后请点击「保存」持久化。
@@ -4174,7 +4233,10 @@ const CharacterTraitTabContent: React.FC<{
       )}
 
       {/* RAG 质检报告（AI 生成特征后展示） */}
-      {ragDebug && (
+      {/* [2026-10-23] Qwen-Image 2.1 下不渲染：RAG 质检校验的是「标签是否在 Danbooru 标签库中」，
+          属于标签机制专属产物；自然语言路径不依赖标签库，展示它只会误导用户
+          （Spec: qwen-image-2-1-… / AC-10）。标签数据本身仍保留在下方列表中。 */}
+      {ragDebug && !traitUseQwen && (
         <RagQualityReport
           ragDebug={ragDebug}
           visible={ragReportVisible}
@@ -4183,6 +4245,15 @@ const CharacterTraitTabContent: React.FC<{
           onManualReplace={handleManualReplace}
           onRevertManualReplace={handleRevertManualReplace}
           onRevertAiFallback={handleRevertAiFallback}
+        />
+      )}
+      {ragDebug && traitUseQwen && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="标签库质检（RAG）已略过"
+          description="Qwen-Image 2.1 使用自然语言控制，不依赖 Danbooru 标签库，因此不再校验标签是否在库中。下方标签仅作为角色外观数据，会被翻译成中文描述写入提示词。"
         />
       )}
 
@@ -4294,17 +4365,24 @@ const CharacterTraitTabContent: React.FC<{
           {/* 角色外观描述（SubTask 5.6：保留原 UI 行为，AI 生成特征时自动提取，可手动编辑） */}
           <div style={{ marginTop: 16 }}>
             <div style={{
-              color: 'var(--text-secondary, #94a3b8)',
-              fontSize: 12,
+              color: traitUseQwen
+                ? 'var(--text-primary, #e2e8f0)'
+                : 'var(--text-secondary, #94a3b8)',
+              fontSize: traitUseQwen ? 13 : 12,
+              fontWeight: traitUseQwen ? 600 : 'normal',
               marginBottom: 6,
             }}>
-              角色外观描述（AI 生成特征时自动提取，可手动编辑）：
+              {traitUseQwen
+                ? '角色外观描述（Qwen-Image 2.1 直接使用这段自然语言描述生成画面，可手动编辑）：'
+                : '角色外观描述（AI 生成特征时自动提取，可手动编辑）：'}
             </div>
             <Input.TextArea
               value={editingDescription}
               onChange={(e) => setEditingDescription(e.target.value)}
-              autoSize={{ minRows: 2, maxRows: 5 }}
-              placeholder="点击「AI 生成特征」后，此处将自动填入角色的外观描述。也可手动输入。"
+              autoSize={{ minRows: traitUseQwen ? 4 : 2, maxRows: traitUseQwen ? 8 : 5 }}
+              placeholder={traitUseQwen
+                ? '点击「AI 生成特征」后此处自动填入外观描述；也可用自己的话直接写，例如：一位身材高挑的兽人女性，金色长发束成长马尾……'
+                : '点击「AI 生成特征」后，此处将自动填入角色的外观描述。也可手动输入。'}
               style={{
                 background: 'var(--chat-bubble-assistant-bg, rgba(30, 30, 46, 0.5))',
                 color: 'var(--text-primary, #e2e8f0)',
@@ -4456,6 +4534,22 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
   const loadAssets = useAssetStore((s) => s.loadAssets);
   const loadTraits = useCharacterTraitStore((s) => s.loadTraits);
 
+  // ====== [2026-10-23] 当前生成引擎（主页面可见，Spec: qwen-image-2-1-… / NFR-4） ======
+  // 素材管理主页面的所有 Tab 都要反映引擎：生成入口文案、能力说明、批量生成按钮
+  // 都随引擎切换。引擎真源与 AssetGenerateModal / 对话出图共用 imageEngine.ts。
+  const [assetEngine, setAssetEngine] = useState<ImageEngineType>('sdxl');
+  useEffect(() => {
+    let cancelled = false;
+    loadSdWebuiConfig().then((cfg) => {
+      if (cancelled) return;
+      // [2026-11-13] 四值引擎直存（同上）：MiniMax-H3 属自然语言范式，横幅显示真实引擎名
+      setAssetEngine(normalizeImageEngine(cfg.modelType));
+    }).catch(() => { /* 读配置失败保持默认 sdxl，与改造前行为一致 */ });
+    return () => { cancelled = true; };
+  }, [open]);
+  // [2026-11-13] 自然语言范式 = Qwen ∪ MiniMax-H3（Spec: integrate-minimax-h3-and-anima-image-models）
+  const assetUseQwen = isNaturalLanguageEngine(assetEngine);
+
   // ====== AssetGenerateModal 状态（Task 11 接入） ======
   const [generateModalOpen, setGenerateModalOpen] = useState(false);
   const [generateMode, setGenerateMode] = useState<
@@ -4496,6 +4590,10 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
     }
   }, [open, characterCardId, loadExpressions, loadAssets, loadTraits]);
 
+  // [2026-10-23] 各素材 Tab 的「AI 生成」入口按引擎切换文案（Spec: qwen-image-2-1-… / NFR-4）：
+  // 让用户在**点开弹窗之前**就能看出当前是自然语言还是标签范式。
+  const aiGenerateLabel = assetUseQwen ? 'AI 生成（自然语言描述）' : 'AI 生成（标签控制）';
+
   // ====== Tab 配置 ======
   const tabItems = [
     {
@@ -4507,6 +4605,9 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
           characterName={characterName}
           avatarPath={avatarPath}
           onBatchGenerate={() => openGenerateModal('batch-expression')}
+          batchGenerateLabel={
+            assetUseQwen ? 'AI 生成全部表情（自然语言描述）' : 'AI 生成全部表情（标签控制）'
+          }
           onSingleGenerate={(emotionKey, label) =>
             openGenerateModal('single-expression', {
               targetEmotionKey: emotionKey,
@@ -4526,6 +4627,7 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
           tabLabel="角色立绘"
           idPrefix="ill"
           onAIGenerate={() => openGenerateModal('illustration')}
+          aiGenerateLabel={aiGenerateLabel}
           onCardImageReplaced={onCardImageReplaced}
         />
       ),
@@ -4540,6 +4642,7 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
           tabLabel="一般图像"
           idPrefix="gen"
           onAIGenerate={() => openGenerateModal('general')}
+          aiGenerateLabel={aiGenerateLabel}
         />
       ),
     },
@@ -4550,6 +4653,7 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
         <ThreeViewTabContent
           characterCardId={characterCardId}
           onAIGenerate={(slot) => openGenerateModal('three-view', { targetSlot: slot })}
+          aiGenerateLabel={aiGenerateLabel}
         />
       ),
     },
@@ -4590,6 +4694,30 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
     />
   );
 
+  // ====== [2026-10-23] 引擎横幅（素材管理主页面可见，Spec: qwen-image-2-1-… / NFR-4） ======
+  // 用户进入素材管理页时必须一眼看出当前引擎及其控制范式，否则「切换引擎后页面没变化」
+  // 会被误判为功能失效。此前该页面完全无引擎感知，只有点开 AI 生成弹窗才体现差异。
+  const engineBanner = (
+    <Alert
+      type={assetUseQwen ? 'success' : 'info'}
+      showIcon
+      style={{ marginBottom: 12 }}
+      message={
+        <span>
+          当前生成引擎：<strong>{describeImageEngine(assetEngine)}</strong>
+          <Tag color={assetUseQwen ? 'purple' : 'blue'} style={{ marginLeft: 8 }}>
+            {describeImageEngineParadigm(assetEngine)}
+          </Tag>
+        </span>
+      }
+      description={
+        assetUseQwen
+          ? '素材与表情使用自然语言生成：AI 会把角色特征、情绪与构图组织成一段完整描述，不再生成或审计 Danbooru 标签；生成弹窗中没有视角镜头等标签控件。'
+          : '素材与表情使用标签控制生成：AI 会生成并审计 Danbooru 标签，支持标签权重与视角镜头选择。'
+      }
+    />
+  );
+
   // AssetGenerateModal（Task 11 接入，所有素材/表情 AI 生成入口共用）
   // 无论 inline 与否都需要渲染：它自身是 Modal，会 portal 到 document.body，
   // 由 generateModalOpen 控制显隐，放在哪个父容器都不影响其弹层定位。
@@ -4599,6 +4727,9 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
       characterCardId={characterCardId}
       characterCardPath={characterCardId}
       characterName={characterName}
+      // [2026-10-23] 透传角色性格 / 描述：Qwen 表情会把它们压缩成提示词末尾的神态基调
+      characterPersonality={characterPersonality}
+      characterDescription={characterDescription}
       mode={generateMode}
       targetEmotionKey={generateTargetEmotionKey}
       targetEmotionLabel={generateTargetEmotionLabel}
@@ -4618,6 +4749,7 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
   if (inline) {
     return (
       <div style={{ width: '100%' }}>
+        {engineBanner}
         {tabsElement}
         {generateModalElement}
       </div>
@@ -4645,6 +4777,7 @@ const AssetManagerModal: React.FC<AssetManagerModalProps> = ({
         </Button>,
       ]}
     >
+      {engineBanner}
       {tabsElement}
       {generateModalElement}
     </Modal>

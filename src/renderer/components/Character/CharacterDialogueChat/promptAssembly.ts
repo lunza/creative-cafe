@@ -241,9 +241,9 @@ export async function buildFinalSystemPrompt(
   // 追加记忆表格数据（区域编号：原 2 → 3，因 Task 7.5 在 1 与 2 之间插入了"本会话相关历史片段"）
   if (memoryTableData && memoryTableData.trim()) {
     console.log('  - memoryTableData 非空, 开始追加...');
-    // 记忆表格行（如"角色A-警官-主角"）被 AI 当成台词素材搬进回复时产生机械感——用 readonly 边界约束为一致性参考
+    // 记忆行（如"角色A-警官-主角"）被 AI 当成台词素材搬进回复时产生机械感——用 readonly 边界约束为一致性参考
     result += `\n\n<reference_materials readonly type="memory">`;
-    result += `\n（以下为已记录的记忆表格，只读参考——不要逐字引用或复述表格行，用它保证角色关系与事实的一致性）`;
+    result += `\n（以下为已记录的记忆，只读参考——不要逐字引用或复述记忆条目，用它保证角色关系、事实与时间的一致性；若含【当前剧情时间】，本轮必须从该时间点延续）`;
     result += `\n${memoryTableData}`;
     result += `\n</reference_materials>`;
     console.log('  - 记忆表格数据已追加, 最终长度:', result.length);
@@ -286,7 +286,12 @@ export async function buildSystemPrompt(
    * 由 hooks.ts::requestAIResponse 步骤 A2 调用 chatHistory.retrieve 获取，
    * 仅在对话历史 > 20 轮时传入（短对话跳过 RAG 检索）。
    */
-  chatHistoryItems?: Array<{ content: string; score: number; timestamp: number }>
+  chatHistoryItems?: Array<{ content: string; score: number; timestamp: number }>,
+  /**
+   * [2026-12-08] 角色自驱任务指令（Spec: add-character-self-drive）。
+   * 非空时追加在 system prompt 最末尾：本轮不是回复用户，而是按时间轴自主叙述。
+   */
+  selfDriveInstruction?: string
 ): Promise<string> {
   // 第四步：根据任务类型构建基础提示词
   const systemPrompt = promptType === 'continuation'
@@ -294,5 +299,11 @@ export async function buildSystemPrompt(
     : await buildDialoguePrompt(characterInfo, selectedPersona, organizeMode);
 
   // 第六步：将向量上下文和记忆表格数据追加到提示词末尾
-  return await buildFinalSystemPrompt(systemPrompt, vectorContextItems, memoryTableData, organizeMode, tableStructure, chatHistoryItems);
+  const finalPrompt = await buildFinalSystemPrompt(systemPrompt, vectorContextItems, memoryTableData, organizeMode, tableStructure, chatHistoryItems);
+
+  // 第七步（可选）：自驱指令放在最末尾，优先级最高（覆盖「回复用户」的默认任务说明）
+  if (selfDriveInstruction && selfDriveInstruction.trim()) {
+    return finalPrompt + selfDriveInstruction;
+  }
+  return finalPrompt;
 }

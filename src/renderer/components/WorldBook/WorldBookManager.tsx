@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useCallback, useState } from 'react';
-import { Card, Table, Button, Space, Modal, Form, message, Popconfirm, Select, Tag } from 'antd';
+import { Card, Table, Button, Space, Form, message, Popconfirm, Select, Tag } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   PlusOutlined,
   DeleteOutlined,
@@ -66,11 +68,17 @@ interface WorldBook {
 const WorldBookManager: React.FC = () => {
   const worldBooks = useWorldBookStore(s => s.worldBooks);
   const loading = useWorldBookStore(s => s.loading);
-  const fetchWorldBooks = useWorldBookStore(s => s.fetchWorldBooks);
+  const fetchWorldBooksRaw = useWorldBookStore(s => s.fetchWorldBooks);
+  const invalidateWorldBooks = useWorldBookStore(s => s.invalidateWorldBooks);
+  // [2026-11-10] 同 CharacterManager：本组件内 fetchWorldBooks() 均发生在增删改之后，
+  // 先失效缓存再取，保证列表与磁盘一致（AI 操作路径也复用这个包装）。
+  const fetchWorldBooks = useCallback((options?: { force?: boolean }) => {
+    invalidateWorldBooks();
+    return fetchWorldBooksRaw(options);
+  }, [invalidateWorldBooks, fetchWorldBooksRaw]);
   const clearCurrentWorldBook = useWorldBookStore(s => s.clearCurrentWorldBook);
   const appTheme = useUIStore(s => s.theme);
   const setting = useSettingStore(s => s.setting);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   const addLog = useLogStore(s => s.addLog);
 
   // ===== Hook 接入：表单状态 + AI 操作 =====
@@ -234,9 +242,7 @@ const WorldBookManager: React.FC = () => {
   }, [setCurrentAuditField, setCurrentAuditText, setAuditRequirements, setIsAuditModalOpen, addLog]);
 
   // ===== 顶层 useEffect =====
-  useEffect(() => {
-    fetchSetting();
-  }, [fetchSetting]);
+  // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
 
   useEffect(() => {
     const getWorldBookDir = async () => {
@@ -895,7 +901,7 @@ const WorldBookManager: React.FC = () => {
           onCopyPath={handleCopyPath}
         />
         <Space>
-          <Button icon={<ReloadOutlined />} onClick={fetchWorldBooks}>
+          <Button icon={<ReloadOutlined />} onClick={() => void fetchWorldBooks()}>
             刷新
           </Button>
           <Button icon={<UploadOutlined />} onClick={handleImportWorldBook}>

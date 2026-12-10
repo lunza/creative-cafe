@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { perfRouteStart } from '../utils/perfTrace';
 
 // L-6/S-7：test-vector/test-markdown 已随 TestPage 删除；保留 'document-vector'
 // 兼容存量 localStorage（旧键回退到 Dashboard，不会崩溃）
@@ -36,7 +37,11 @@ export const useUIStore = create<UIState>()(
       compactMode: false,
       creativeTab: 'creative',
       creativeView: 'list',
-      setActiveTab: (tab) => { set({ activeTab: tab, creativeView: 'list' }); },
+      setActiveTab: (tab) => {
+        // [2026-11-10] 切页性能起点 = 用户点击菜单的真实时刻
+        perfRouteStart(tab);
+        set({ activeTab: tab, creativeView: 'list' });
+      },
       setTheme: (theme) => set({ theme }),
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setSidebarCollapsed: (collapsed) => set({ sidebarCollapsed: collapsed }),

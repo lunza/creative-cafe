@@ -20,6 +20,7 @@ import {
   HUMANIZER_GENERATION_RULES,
   HUMANIZER_TEXTGEN_RULES,
   HUMANIZER_DIALOGUE_RULES,
+  HUMANIZER_RULES_CORE,
   HUMANIZER_RP_WARNLIST,
   HUMANIZER_FULL_GUIDE,
 } from '../humanizerPolish';
@@ -163,16 +164,42 @@ describe('withHumanizerDialogueRules（RP 对话流，Spec: enforce-forbidden-wo
     expect(HUMANIZER_DIALOGUE_RULES).not.toContain('不改变 JSON 结构');
   });
 
-  it('完整接入不简写：RP 词表 + 完整 27 模式指南', () => {
-    expect(HUMANIZER_DIALOGUE_RULES).toContain(HUMANIZER_RP_WARNLIST);
-    expect(HUMANIZER_DIALOGUE_RULES).toContain(HUMANIZER_FULL_GUIDE);
-    // 代表性内容抽查（防蒸馏退化的双保险，27 模式编号在 FULL_GUIDE 测试组全覆盖）
-    expect(HUMANIZER_DIALOGUE_RULES).toContain('冰冷的');
-    expect(HUMANIZER_DIALOGUE_RULES).toContain('#27 ');
+  it('[2026-12-05] 对话规则不得再示范"陈述句加吗"（#30 正例回归）', () => {
+    // 根因：规则 #30 的 ✓ 正例把「多收一张门票？」改成「多收一张门票吗？」，
+    // 模型优先模仿正例，导致每轮台词被机械加"吗"。正例应只演示动作绑定，不改问句形态。
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain('门票吗');
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('多收一张门票？');
+    // #33（多用语气词）仍在对话场景剔除
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain('#33 人物对话多用语气词');
   });
 
-  it('规模下限断言（≥3500 字符，防蒸馏退化——v1/v2 蒸馏版两次被打回的教训）', () => {
-    expect(HUMANIZER_DIALOGUE_RULES.length).toBeGreaterThanOrEqual(3500);
+  it('[2026-10-25] 对话只注入 RP 词表 + 对话适用中文规则，不注入 27 模式指南', () => {
+    expect(HUMANIZER_DIALOGUE_RULES).toContain(HUMANIZER_RP_WARNLIST);
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('#29 ');
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('#40 ');
+    // 27 模式指南仅保留给润色/世界书/小说/角色卡生成场景
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain(HUMANIZER_FULL_GUIDE);
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain('【去AI味完整指南');
+  });
+
+  it('[2026-10-25] #28 补口语助词 / #33 多用语气词不适用于 RP（以示例消息为准）', () => {
+    // 匹配完整规则标题（#28/#33 的编号仍会出现在"不适用"说明里，故不能用 `#28 ` 前缀断言）
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain('#28 多用口语助词');
+    expect(HUMANIZER_DIALOGUE_RULES).not.toContain('#33 人物对话多用语气词');
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('台词用不用语气词/助词');
+    // 其他场景（润色/世界书/小说/角色卡生成）仍是全量 #28-#40
+    expect(HUMANIZER_RULES_CORE).toContain('#28 ');
+    expect(HUMANIZER_RULES_CORE).toContain('#33 ');
+  });
+
+  it('[2026-10-25] 示例优先声明：示例/画像中的既有表达不受词表约束', () => {
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('适用边界｜示例优先');
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('一律保留原样');
+    expect(HUMANIZER_DIALOGUE_RULES).toContain('以示例为准');
+  });
+
+  it('规模下限断言（≥5000 字符，RP 词表 + #28-#40 不简写）', () => {
+    expect(HUMANIZER_DIALOGUE_RULES.length).toBeGreaterThanOrEqual(5000);
   });
 
   it('注入后尾部拼接格式正确（换行分隔，原 prompt 无尾部空格泄漏）', () => {

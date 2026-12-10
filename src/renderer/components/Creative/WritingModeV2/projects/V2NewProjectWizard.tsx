@@ -1,20 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import {
-  Modal,
-  Steps,
-  Form,
-  Input,
-  Select,
-  InputNumber,
-  Slider,
-  Button,
-  Card,
-  Descriptions,
-  message,
-  Alert,
-  Space,
-  theme,
-} from 'antd';
+import { Steps, Form, Input, Select, InputNumber, Slider, Button, Card, Descriptions, message, Alert, Space, theme } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import { NovelType, NarrativePerspective, WritingStyle } from '../../../../../shared/types/writing-v2.types';
 import {
   V2_NOVEL_TYPE_OPTIONS,

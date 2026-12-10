@@ -24,6 +24,22 @@ export interface ChatMessage {
   /** AI 推荐选项（辅助模式开启时，AI 回复中解析出的 3 个推荐选项） */
   suggestedOptions?: string[];
   /**
+   * [2026-12-07] 本轮知识库检索命中条数（仅用于生成占位文案「查询到 X 条知识库，Generating...」，
+   * 不参与对话上下文与持久化语义）。
+   */
+  knowledgeHits?: number;
+  /**
+   * [2026-12-08] 角色自驱（时间轴推进）标记（Spec: add-character-self-drive）。
+   * 存在时表示该条 assistant 消息由「自驱」生成：不回复用户，而是叙述指定时长内的行动；
+   * 气泡显示「自驱 · 6 小时」标签。
+   */
+  selfDrive?: {
+    hours: number;
+    fromStoryTime?: string;
+    segmentIndex?: number;
+    segmentTotal?: number;
+  };
+  /**
    * AI 思考过程全文（Spec: reasoning-content-display-for-llamacpp / Task 2）。
    *
    * 来自推理后端流式响应的 `delta.reasoning_content` 独立字段（llama-server
@@ -90,6 +106,17 @@ export interface ImageHistoryItem {
    * 用于追溯本次生成调用的 LoRA 组合，便于复现。
    */
   usedLoras?: Array<{ name: string; weight: number }>;
+  /**
+   * [2026-10-23] 该历史项生成时使用的生成引擎。
+   * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（AC-6 / NFR-4）
+   *
+   * - 'qwen-image-2.1' / 'minimax-h3'：自然语言控制，提示词是一段完整描述（usedPrompt 即描述全文）
+   * - 'sdxl' / 'anima'：标签控制，usedTags 为标签列表
+   * 旧数据缺失该字段时按 'sdxl' 处理（改造前只有标签路径）。
+   * [2026-11-13] 扩为四值（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
+   * 历史快照记录真实引擎名；范式判断一律走 imageEngine.ts 的 isNaturalLanguageEngine，勿再逐值比较。
+   */
+  engine?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
   /**
    * AI 标签优化删除的标签列表（Spec: add-ai-trait-optimization-for-image-gen）。
    *
@@ -446,6 +473,18 @@ export interface CharacterSessionConfig {
   memoryTableOrganizeMode?: 'sync' | 'async';
   memoryTableTemplateId?: string;
   memoryTableTemplateName?: string;
+  /**
+   * 记忆模式（Spec: refactor-memory-table-to-narrative-timeline）
+   * - narrative：叙事记忆（事件时间线 + 事实档案 + 分层摘要），默认推荐
+   * - table：旧记忆表格（保留兼容）
+   * - off：关闭记忆
+   * 未设置时按旧字段回落：memoryTableEnabled ? 'table' : 'off'
+   */
+  memoryMode?: 'narrative' | 'table' | 'off';
+  /** 叙事记忆写入档位：lite（仅事件，弱模型）/ structured（事件 + 事实档案） */
+  memoryWriteLevel?: 'lite' | 'structured';
+  /** 叙事记忆摘要间隔：每隔多少轮把更早的事件压成摘要（默认 10） */
+  memoryCompactEveryTurns?: number;
   tokenManagementEnabled?: boolean;
   maxContextTokens?: number;
   reservedForResponse?: number;

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { Button, Tooltip, Select, message } from 'antd';
-import { SendOutlined, StopOutlined, ClearOutlined, RobotOutlined, LoadingOutlined, HighlightOutlined } from '@ant-design/icons';
+import { SendOutlined, StopOutlined, ClearOutlined, RobotOutlined, LoadingOutlined, HighlightOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { SlashCommandAutoComplete, slashCommandRegistry, registerBuiltinCommands, setSlashCommandCallbacks } from '../../Common/SlashCommand';
 import type { SlashCommand } from '../../Common/SlashCommand';
 import { QuickActionsMenu } from '../../Common/QuickActions';
@@ -32,6 +32,9 @@ interface ChatInputBarProps {
   onContinue?: () => void;
   onClear?: () => void;
   onReset?: () => void;
+  onRollDice?: () => void;
+  /** [2026-12-08] 角色自驱（时间轴推进）入口 */
+  onSelfDrive?: () => void;
   quickActionItems?: {
     dialogueActions?: QuickActionItem[];
     contentActions?: QuickActionItem[];
@@ -64,6 +67,8 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
   onContinue,
   onClear,
   onReset,
+  onRollDice,
+  onSelfDrive,
   quickActionItems,
   tokenUsage,
   onCompressContext,
@@ -87,6 +92,8 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
       onPolish: () => { onPolishInput?.(input); },
       onAIReply: () => { onGenerateUserReply?.(input.trim() || undefined); },
       onClear: () => { onClear?.(); },
+      onRollDice: () => { onRollDice?.(); },
+
       onModelChange: (model: string) => { message.info(`模型切换功能开发中: ${model}`); },
       onHelp: () => {
         const cmds = slashCommandRegistry.getAll();
@@ -95,7 +102,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
       },
     });
     registerBuiltinCommands();
-  }, [onReset, onRetry, onContinue, onPolishInput, onGenerateUserReply, onClear, input]);
+  }, [onReset, onRetry, onContinue, onPolishInput, onGenerateUserReply, onClear, onRollDice, input]);
 
   // 斜杠命令过滤列表
   const slashCommands = useMemo(() => {
@@ -362,6 +369,28 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
         </Tooltip>
       ) : (
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', alignSelf: 'center', flexShrink: 0 }}>
+          {/* [2026-12-08] 角色自驱：让 AI 按时间轴自主叙述一段时间内的行动（不回复用户） */}
+          <Tooltip title="角色自驱：推进时间，让角色自主叙述接下来一段时间的行动">
+            <Button
+              type="primary"
+              icon={<ClockCircleOutlined />}
+              onClick={onSelfDrive}
+              disabled={disabled || isStreaming || isOrganizing || isGeneratingUserReply || isPolishingInput}
+              size="large"
+              style={{
+                borderRadius: '50%',
+                width: '44px',
+                height: '44px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+                border: 'none',
+                boxShadow: '0 4px 12px rgba(245, 158, 11, 0.4)',
+                transition: 'all 0.2s ease',
+              }}
+            />
+          </Tooltip>
           {/* 人称选择器（Spec: add-person-attribute-to-ai-reply / Task 3.3） */}
           {/* 位于 AI回复按钮左侧，控制生成回复的叙事视角（第一/第二/第三人称） */}
           <Select

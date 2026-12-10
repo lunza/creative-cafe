@@ -16,8 +16,8 @@ import {
 } from 'antd';
 import { EyeOutlined, PlayCircleOutlined } from '@ant-design/icons';
 import type { PromptTemplate } from '../../../shared/types/promptTemplate.types';
-// Spec: settings-feature-optimization-report / N6, M-17（统一封装）
-import { getSettingAPI } from '../../services/settingServiceClient';
+import { useSettingStore } from '../../stores/settingStore';
+import type { AppSetting as AppSettingType } from '../../types/setting';
 
 const { Text } = Typography;
 
@@ -51,24 +51,19 @@ interface PromptAPI {
 const getPromptAPI = (): PromptAPI =>
   (window.electronAPI as unknown as { prompt: PromptAPI }).prompt;
 
-const loadEngineSystemPrompt = async (): Promise<string> => {
-  try {
-    const result = await getSettingAPI()?.load() ?? { success: false, error: 'setting API 不可用' };
-    if (result.success && result.setting) {
-      const engines = result.setting.aiEngines || [];
-      const activeEngineId = result.setting.activeEngineId;
-      const activeEngine = engines.find((e: any) => e.id === activeEngineId);
-      return activeEngine?.system_prompt?.trim() || '';
-    }
-  } catch {}
-  return '';
+// 【页面进入性能】改为复用 settingStore 的全局设置，不再每个组件各发一次 setting:load
+const getEngineSystemPrompt = (setting: AppSettingType | null): string => {
+  const engines = setting?.aiEngines || [];
+  const activeEngine = engines.find((e: any) => e.id === setting?.activeEngineId);
+  return activeEngine?.system_prompt?.trim() || '';
 };
 
 const PromptPreview: React.FC<PromptPreviewProps> = ({ template }) => {
+  const setting = useSettingStore(s => s.setting);
   const [engineSystemPrompt, setEngineSystemPrompt] = useState('');
   useEffect(() => {
-    loadEngineSystemPrompt().then(setEngineSystemPrompt);
-  }, [template.id]);
+    setEngineSystemPrompt(getEngineSystemPrompt(setting));
+  }, [setting]);
 
   // 默认变量值（来自模板 defaultValue），仅在切换模块时重新计算
   const defaultVars = useMemo<Record<string, string>>(() => {

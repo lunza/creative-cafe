@@ -1,5 +1,3840 @@
 # Changelog
 
+## [v1.44.0] - 2026-12-08 - 移动端极简躺读重构：零配置自动发现 + 配置全部回 PC
+
+> **✨ 重构**：手机端只剩「连上就能聊」。角色卡编写、人设、采样参数、知识库、记忆模式等
+> 一切非即时交互配置全部迁回 PC 端，手机端不再提供任何入口。
+
+### 一、连接：从「手输 IP」到「打开即连」
+
+- 新增 [discovery.ts](file:///g:/AI/creative-cafe/android-client/src/api/discovery.ts)：
+  **上次成功地址先做健康检查**（`status==='ok' && service==='creative-cafe-lan-api'`），通过即复用；
+  否则扫描局域网，多命中按 `192.168 > 10 > 172.16-31` 排序，单命中直接进列表。
+- [ConnectScreen.tsx](file:///g:/AI/creative-cafe/android-client/src/screens/ConnectScreen.tsx) 重写为四态：
+  **启动占位（boot）** / 发现中（进度 + 取消）/ 发现失败（排查提示 + 重新扫描）/ 多命中选择；
+  历史地址命中时全程停留在启动占位、直接进列表，**不闪连接页**；
+  手动地址入口**默认折叠**在「高级：手动输入地址」里，不再作为主路径。
+- `store` 新增 `ConnectionState`（`idle/discovering/connected/disconnected/failed`）与
+  `discoveryProgress`，供列表页/对话页展示断线状态。
+
+### 二、能力收口：手机只保留对话
+
+- **删除** `screens/CharacterEditScreen.tsx` 与 `components/SessionConfigSheet.tsx`，
+  `Screen` 类型收敛为 `connect | list | chat`，`App.tsx` 移除 `edit` 分支。
+- 列表页移除「编辑 / 删除 / 新建角色」图标与 FAB；空态改为「请在电脑端创建角色卡后下拉刷新」。
+  保留搜索、收藏置顶、最近对话、下拉刷新。
+- 对话页 `⋯` 菜单收敛为：阅读外观 / 叙事记忆（按 PC 记忆模式）/ 记忆表格 / 清空上下文 / 断开连接。
+- [client.ts](file:///g:/AI/creative-cafe/android-client/src/api/client.ts) 清理移动端不再调用的写接口
+  （角色卡增删改、头像、世界书绑定、会话配置写），仅保留对话所需读接口；
+  `getSessionConfig` 改为**只读驱动渲染**（思考三态 / 图片开关 / 人设名 / 记忆模式）。
+
+### 三、断线可见与恢复
+
+- **列表页与对话页**均新增轻量连接状态条（已连接不占位 → 重连中 → 已断开 + 重试）；
+  对话页的状态条置于悬浮顶栏内部、**覆盖式**渲染（不改变列表内距，断开瞬间内容不位移）；
+  流式请求遇 `NETWORK` 错误自动置为 `failed` 让断线条出现，`done` 成功自动置回 `connected`。
+- 重试走 `checkHealth`，成功即恢复并刷新数据，失败保持断开态并提示「请确认电脑端已启动」。
+- 断开连接改为二次确认，先 `cancel()` 当前流再回发现页。
+
+### 四、单手操作与流畅度
+
+- 触控区统一 ≥48dp：发送/停止 48×48、顶栏按钮 48×48、收起胶囊 48dp 高、回到最新浮条 48dp。
+- 气泡右下 `⋯` 用 `hitSlop={8}` 把可点区扩到 60×60（不改视觉尺寸）。
+- `ImageBubble` 新增 `PLACEHOLDER_ASPECT_RATIO = 0.75`，骨架与图片共用同一盒模型，
+  加载前后高度一致，长列表不跳动；启用 `progressiveRenderingEnabled`。
+- `FlatList` 增 `windowSize={5}` / `maxToRenderPerBatch={6}` / `initialNumToRender={8}` /
+  `removeClippedSubviews`（仅 Android），离屏图片不挂载解码。
+
+### 五、验证
+
+- `android-client`：`npx jest` **6 suites / 43 tests 全部通过**
+  （新增 `discovery.test.ts` 8 例、`connectionState.test.ts` 5 例）；
+  `npx tsc --noEmit -p android-client/tsconfig.json` **0 错误**。
+- 真机手感、拇指可达性、骨架过渡、滚动帧率按 AGENTS.md §七 未验证。
+- 版本：`package.json` 1.44.0；`android-client/android/app/build.gradle` `versionCode 4 / versionName "1.3.0"`。
+
+### 六、遗留
+
+- `android-client/package.json` 仍保留 `react-native-image-picker`（已零代码引用），
+  按「不新增依赖变更」原则本轮未删，待后续单独评估。
+- 顺带清理：`api/client.ts` 的 `apiDelete` 已无调用方，本轮删除（`apiPut` 仍被 `saveFavorites` 使用）。
+
+## [v1.43.0] - 2026-12-08 - 新增「角色自驱」：按时间轴让 AI 自主叙述一段时间的行动
+
+> **✨ 新增**：对话不再只能由用户消息触发。可以推进时间，让角色自己写「早上 6 点到 12 点做了什么」。
+
+### 一、交互
+
+- 输入区新增 **时钟按钮**（琥珀色）与 `⚡` 快捷菜单的「角色自驱」入口。
+- 弹层 [SelfDriveModal.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/SelfDriveModal.tsx)：
+  - **推进时长**（相对时长）：接下来 1 / 3 / 6 / 12 / 24 小时，或自定义 0.5~72 小时；
+  - **生成方式**：单段，或分 2/3/4 段逐段推进（每段显示均分时长）；
+  - 展示当前剧情时间（来自叙事记忆），说明 AI 会从该时间点往后推进；
+  - 多段时提示「需要多次请求，耗时更长」。
+- 生成的消息带琥珀色「自驱 · 6 小时」徽章，多段显示「（1/3）」，与普通回复区分。
+
+### 二、实现
+
+- 新增 [selfDrivePrompts.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/selfDrivePrompts.ts)：
+  时长/分段规范化、`splitSegments` 均分守恒、`buildSelfDrivePrompt` 提示词构建、徽章文案。
+- `buildSystemPrompt` 新增可选 `selfDriveInstruction`，**追加在 system prompt 最末尾**（优先级最高）。
+- `requestAIResponse` 新增第 6 个可选参数 `selfDriveInstruction`，其余链路（RAG / 记忆 / 状态 / 去重 / SSE）完全复用。
+- `ChatHook.selfDrive({ hours, segments, fromStoryTime })`：
+  - **纯 AI 自驱**：不插入用户消息，直接创建带 `selfDrive` 标记的 assistant 占位消息；
+  - 多段时逐段串行，后一段基于前一段已生成内容继续推进；
+  - 与流式、上下文压缩互斥。
+- `ChatMessage.selfDrive` 随消息持久化（`ChatStorageService` / `characterChatStore` / 保存链路），刷新后徽章仍可还原。
+
+### 三、提示词约束
+
+`buildSelfDrivePrompt` 明确：
+- 本轮**不是回复用户**，而是角色自主叙述接下来 N 小时；
+- 不替用户说话、行动或做决定，也不等待用户回应；
+- 时间要真实流动（可写「上午…」「临近中午…」多个时刻），有实质推进；
+- 保持角色性格与当前状态阶段行为；
+- 结尾自然收束，不制造悬念、不向用户提问；
+- 保留系统要求的末尾标签（状态更新 / 表情）。
+
+### 四、验证
+
+- `selfDrivePrompts.test.ts` **16/16**：时长/分段边界、分段求和守恒、标签文案、
+  提示词关键约束（不替用户说话 / 时间流动 / 多段只写当前段 / 用户名兜底）。
+- `tsc --noEmit` 新增文件零错误；实际生成效果需在对话中确认（§七 不做视觉验证）。
+
+## [v1.42.0] - 2026-12-07 - 【重点】LAN 日志显示 0.0.0.0 导致手机连不上 + 手机端自动扫描
+
+> **⚠️ 重点标记·用户报障**：电脑端显示 `http://0.0.0.0:8787`，手机照着输入却连不上。
+
+### 一、根因
+
+- `0.0.0.0` 是服务端「监听所有网卡」的占位地址，**不是可连接地址**；
+  手机端照抄必然超时。
+- 启动日志只打印监听地址，没有告诉用户该填哪个真实 IP。
+- 手机端 `normalizeServerAddress` 只做格式校验，不拦截 `0.0.0.0` / `localhost` / `127.0.0.1`，
+  用户拿到「不可达」这种无指向的报错。
+
+### 二、修复（PC 端）
+
+- 新增 [lanAddress.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/lanAddress.ts)：
+  从 `os.networkInterfaces()` 筛出可用局域网 IPv4（排除回环、169.254、0.x、组播），
+  按「192.168 > 10 > 172.16-31」排序（家用网段优先）。
+- [server.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/server.ts) 启动日志改为：
+  - `LAN API 服务已启动（监听所有网卡，端口 8787）`
+  - `手机端请填写：192.168.1.100:8787 或 10.0.0.5:8787`
+
+### 三、修复（移动端）
+
+- [client.ts](file:///g:/AI/creative-cafe/android-client/src/api/client.ts)：显式拦截
+  `0.0.0.0`（提示“这是电脑端监听地址”）与 `localhost` / `127.0.0.1`（提示“指向手机自身”），
+  引导填写真实局域网 IP。
+- 新增 [scan.ts](file:///g:/AI/creative-cafe/android-client/src/api/scan.ts)：
+  - 并发探测常见内网网段（含小米 192.168.31、华为 192.168.3、TP-Link 192.168.0/1 等）的 `GET /api/health`；
+  - 用工信标识 `service === 'creative-cafe-lan-api'` 校验，避免误连其他 8787 服务；
+  - 网关（.1）优先、上次成功网段优先；单请求 600ms 超时、并发 24、可取消；
+  - 失败时给出「同一 WiFi / 应用运行 / 防火墙 / 手动输入」四步排查。
+- [ConnectScreen.tsx](file:///g:/AI/creative-cafe/android-client/src/screens/ConnectScreen.tsx)：
+  新增「自动扫描局域网」按钮（扫描中可停止）、进度显示、命中结果 Chip 列表（点选即连接）。
+
+### 四、验证
+
+- 主进程 `lanAddress.test.ts` **6/6**：过滤回环/0.x/169.254/IPv6、网段优先级、空列表、非法 IPv4。
+- 移动端 `serverAddress.test.ts` **5/5** + `lanScan.test.ts` **10/10**：
+  地址拦截、候选顺序（网关优先/上次网段优先）、精确命中、取消、进度回调、失败提示。
+- `android-client` `tsc --noEmit` **0 错误**；主工程本次改动无新增错误。
+- 真实扫描依赖手机与电脑同一 WiFi，按 §七 未做真机验证。
+
+## [v1.41.1] - 2026-12-07 - 【重点】AI 回复期间滚动条被强制锁定在底部
+
+> **⚠️ 重点标记·用户报障**：AI 正在回复（尚未完成）时，滚动条被强制锁在回复处；
+> 用户嫌回复慢想上滑回看历史时会被立刻拉回底部，无法阅读。
+
+### 一、根因
+
+- [ChatMessageArea.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/ChatMessageArea.tsx)
+  的自动滚动 effect 依赖 `messages` 与 `isStreaming`，且**无条件**执行 `scrollIntoView`：
+  流式每个 chunk 都会更新 `messages`，于是每一小段文字都把视图强行拉回底部。
+- 旧代码只根据滚动位置控制「滚动到底部」按钮的显隐，并没有用该状态暂停自动滚动。
+
+### 二、修复
+
+- 新增跟随状态 `isFollowingBottomRef`：
+  - 滚动时按距底距离更新——`≤ 200px` 继续跟随，超过则**暂停**；
+  - 用户点「滚动到底部」、或自己刚发送消息时恢复跟随。
+- 自动滚动 effect 改为：不在跟随状态就直接跳过，不再强制 `scrollIntoView`。
+- 新增纯函数（[CharacterDialogueChat.utils.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.utils.ts)）：
+  - `distanceFromBottom`：距底距离（弹性滚动/异常值安全）；
+  - `shouldFollowBottom`：是否仍在跟随区间；
+  - `shouldForceFollowOnNewMessages`：仅新增 user 消息时强制恢复跟随（流式 chunk、重试替换不强制）。
+- 切换角色/会话时复位跟随状态，避免上一个会话的“上滑暂停”影响新会话定位。
+
+### 三、验证
+
+- `generatingLabel.test.ts` **8/8**（新增 3 例：距底计算边界、阈值判定、强制恢复跟随条件）。
+- `tsc --noEmit` 本次改动无新增错误；实际滚动手感按 §七 未做视觉验证。
+
+## [v1.41.0] - 2026-12-07 - 对话生成占位显示知识库命中条数
+
+> **✨ 新增**：对话触发知识库检索并命中时，生成占位文案由 `Generating...` 变为
+> `查询到 X 条知识库，Generating...`；未命中/未检索时保持原样。
+
+### 一、实现
+
+- [CharacterDialogueChat.types.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.types.ts)：
+  `ChatMessage` 新增 `knowledgeHits?: number`（仅生成占位显示用，不参与上下文）。
+- [chatReducer.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/chatReducer.ts)：
+  新增 `SET_KNOWLEDGE_HITS`，把命中数写到目标生成消息；`null` 用于重试/新轮复位。
+- [CharacterDialogueChat.hooks.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts)：
+  - `requestAIResponse` 开始时清空上一轮命中提示（重试复用同一条消息）；
+  - 步骤 A 知识库检索完成后，若 `vectorContextItems.length > 0`，写入命中数并记日志。
+- [CharacterDialogueChat.utils.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.utils.ts)：
+  新增纯函数 `buildGeneratingLabel(knowledgeHits)`。
+- [ChatMessageBubble.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/ChatMessageBubble.tsx)：
+  「Generating...」改为调用该纯函数，命中时显示条数。
+
+### 二、验证
+
+- `generatingLabel.test.ts` **5/5**：命中 X 条文案、无命中/0/负数/NaN 保持原文案、
+  reducer 写入/清空/非目标消息不受影响。
+- `tsc --noEmit` 本次改动无新增错误；实际显示效果按 §七 未做视觉验证。
+
+## [v1.40.2] - 2026-12-07 - 【重点】辅助模式选项变成角色口吻：改为用户第一人称
+
+> **⚠️ 重点标记·用户报障**：辅助模式本意是让 AI 以**用户**的语气提供 3 个可发送的选项，
+> 但实际经常返回以角色（如莱西）为主语的台词/行动，点击后像角色在自问自答。
+
+### 一、根因
+
+- 旧提示词只写了“每个选项为一句用户可能说出的话”，但格式要求用的是“**人物**的动作/语言”，
+  示例 `(微微一笑)"今天天气真好呢"` 也没标说话人。
+- 整段 system prompt 处于角色扮演语境，模型把“人物”默认理解成 {{char}}；
+  同时又缺少“禁止替角色说话/行动”的硬约束，于是选项变成了角色的下一句台词。
+
+### 二、修复
+
+- [dialogueRules.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts)
+  `buildAssistModePrompt(charName, userName)` 重写：
+  - 新增「视角硬约束 - 优先级最高」：3 个选项必须由用户（人设名）说出/做出，以第一人称「我」书写；
+  - 明确禁止替角色说话、行动、做决定或推进角色剧情；
+  - 增加自检句：“把选项直接作为用户消息发送必须是自然的用户发言”；
+  - 增加 ✗/✓ 对照示例（✗ 莱西的台词 → ✓ 用户向前一步说的话）；
+  - 格式段的主语从“人物”改为“用户（我）”。
+- [CharacterDialogueChat.hooks.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts)：
+  调用时传入 `selectedPersona?.name`；末尾【系统提醒】与标签补发提示同步补充
+  “必须以用户第一人称写，不能替角色说话”。
+- [dialogue.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/dialogue.ts)（移动端）：
+  传入 `personaName`，末尾提醒同步加同一约束。
+
+### 三、验证
+
+- `dialogueRules.statePrompt.test.ts` **26/26**（新增 2 例：视角硬约束/✗✓示例/用户名兜底）。
+- `tsc --noEmit` 本次改动无新增错误；实际选项文案需用户在对话中确认（§七 不做视觉验证）。
+
+## [v1.40.1] - 2026-12-07 - 【重点】清空对话之后记忆表格没有跟随清空
+
+> **⚠️ 重点标记·用户报障**：清空对话后，记忆表格里的数据仍然保留，下一轮对话还会继续注入旧记忆。
+
+### 一、根因
+
+- PC 端 `clearChat` 只做了三件事：清消息、`saveChatToStore([])`、重置角色数值；
+  **没有调用任何记忆清理**。
+- 移动端 LAN `POST /api/chats/:id/clear` 只删除了聊天文件（`deleteTestChat`）。
+- 记忆表格与叙事记忆是独立存储（SQLite / 文件），删除聊天记录不会连带删除它们。
+
+### 二、修复
+
+- 新增 [conversationMemoryCleaner.ts](file:///g:/AI/creative-cafe/src/main/services/memory/conversationMemoryCleaner.ts)：
+  一次清空对话范围的两套记忆——
+  - 旧记忆表格：`chatLogService.clearTableData`（行数据 + 整理进度 + 会话处理状态）；
+  - 叙事记忆：`narrativeMemoryStore.clear`（事件 / 事实 / 摘要）。
+  单套失败不阻断另一套，返回 `{ tableCleared, narrativeCleared, errors }`。
+- 新增 IPC `memory:clearConversation`，并完成 preload / 类型 / `characterChatService.memory` 接线。
+- [CharacterDialogueChat.hooks.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts)
+  `clearChat`：清空消息后调用该 IPC，并记录清理结果日志（失败不阻断清空）。
+- [server.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/server.ts) `handleClearChat`：
+  删除聊天文件前先读取 `characterCardName`（记忆 chatId 与桌面端同源），随后清理两套记忆；
+  响应新增 `memoryCleared`。
+
+### 三、验证
+
+- `conversationMemoryCleaner.test.ts` **3/3**：双清理、表格失败不阻断叙事、叙事失败不阻断表格。
+- `tsc --noEmit` 本次改动无新增错误。
+- 按 §七：未启动应用做界面/交互验证；实际点击「清空上下文」后表格变空需用户确认。
+
+## [v1.40.0] - 2026-12-07 - 角色状态只升不降：瞬时状态自动回落 + 更新规则重做
+
+> **⚠️ 重点标记·用户报障**：角色卡里的「角色状态」只升不降，而且涨得太快，
+> 没几轮就触顶；例如情欲值在不聊相关话题时也应该下降。
+
+### 一、根因（三处叠加）
+
+1. **提示词把“无关”写成保持不变**：状态更新规则对与本轮无关的键只要求 `none` 或省略，
+   且唯一示例是正向增量 `affinity:5;trust:none`，模型自然只加不减。
+2. **衰减默认关闭且实现与说明不符**：全局开关 `dialogueNaturalness.stateDecay` 默认关闭；
+   即便开启，旧实现对 AI 本轮已明确调整的键也继续衰减，并且对好感度、信任等关系类一视同仁。
+3. **缺少按状态类型的回落配置**：情欲、愤怒、疲惫等瞬时状态与好感度只能共用一套规则，
+   无法做到“无关话题时下降、关系类保持”。
+
+### 二、修复
+
+- [stateDecay.ts](file:///g:/AI/creative-cafe/src/shared/characterState/stateDecay.ts) 重做：
+  - 本轮 AI 明确调整过的键（含 0）不回落，只回落“未被提及”的键；
+  - 瞬时类状态（情欲/性欲/愤怒/恐惧/紧张/疲惫/压力/饥饿等，含英文键）默认每轮回落 **3 点**；
+  - 关系类状态（好感/信任/亲密/羁绊/affinity/trust 等）默认 **不回落**；
+  - 其他未知状态默认不回落；显式 `decayStep`（0=关闭）优先，`decayTarget` 可自定义回落目标；
+  - 全局开关保留：开启后所有状态按设置步长回落。
+- [types.ts](file:///g:/AI/creative-cafe/src/shared/characterState/types.ts)：
+  `CharacterStateDef` 新增可选 `decayStep` / `decayTarget`（旧角色卡无需迁移）。
+- [characterStateService.ts](file:///g:/AI/creative-cafe/src/main/services/characterStateService.ts)：
+  `update` 收集本轮已调整键并传入回落逻辑，避免“AI 刚加的数值又被扣回去”。
+- [dialogueRules.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts)
+  状态更新规则重做：
+  - 微调 `±0~1`、中等 `±2~4`、重大 `±5~上限`，日常闲聊正向最多 +1；
+  - 只输出真正变化的键，禁止 `+1/+2` 凑数；
+  - 按角色卡点名瞬时状态：无直接刺激必须输出 `-1~-3`，不得保持不变或上升；
+  - 关系类只在实质互动时变化，连续多轮上升时增幅必须递减；
+  - 示例改为含负向回落：`affinity:1;lust:-3`。
+- [CharacterStateConfigPanel.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterStateConfigPanel.tsx)：
+  每个状态新增「回落」输入（0=不回落，留空=自动）。
+- [BlockedWordsSettings.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Settings/BlockedWordsSettings.tsx)：
+  设置说明与新语义对齐（瞬时状态默认回落；全局开关=强制所有状态回落）。
+
+### 三、验证
+
+- `stateTrigger.stateDecay.test.ts` **27/27**（新增：瞬时类默认回落、已调整键跳过、
+  关系类不回落、显式步长/目标、全局开关）。
+- `dialogueRules.statePrompt.test.ts` **24/24**（新档位、瞬时状态点名、负向示例、
+  service 落库后 lust 回落而 affinity 保持）。
+- 主工程 `tsc --noEmit` 无本次新增错误；UI 视觉与真机交互按 §七 未验证。
+
+## [v1.39.2] - 2026-12-06 - 【重点】冷启动慢：角色卡每次重启重解析约 11.6s + dev 预取全部路由 + 主进程产物堆积 300MB
+
+> **⚠️ 重点标记·用户报障**：第一次启动很慢，启动后点任何功能都要等很久。
+
+### 一、根因（三项叠加）
+
+1. **角色列表只有内存缓存**：`listCharacters()` 每次冷启动都要读入并解析全部角色卡
+   （本机约 31 张 / 90MB）。自构造 6MB 卡数据实测 base64+JSON 解析 **约 356ms/张**，
+   31 张即 **约 11.6s 主线程阻塞**；`Promise.all` 连续解析会把启动期 IPC 全部堵住。
+2. **dev 模式预取全部 11 个路由**：首屏就绪 1.2s 后开始 `import()` 所有页面，
+   Vite 按需 transform 每个页面需 1.4~4s，用户第一次点任何菜单都在等 Vite 编译队列。
+3. **主进程产物从未清理**：`vite-plugin-electron` 默认 `emptyOutDir: false`，
+   每次 dev 重启新增一份 `index-<hash>.js`；实测 `dist/main` 累积 **169 个入口 / 1438 文件 / 300MB**，
+   Windows 下拖慢写入与杀软扫描。
+
+### 二、修复
+
+- 新增 [characterListCache.ts](file:///g:/AI/creative-cafe/src/main/services/characterListCache.ts)：
+  角色列表元数据按**单张卡**的 `size + mtime` 指纹落盘到 `userData/data/character-list-cache.json`。
+  冷启动只做 readdir + stat：未变化的卡直接复用；新增/修改的卡只解析它自己，
+  不会因为一张卡变化而重解析整份列表；目录/版本/损坏时静默回退。
+- [characterService.ts](file:///g:/AI/creative-cafe/src/main/services/characterService.ts)：
+  接入磁盘缓存；首次仍需解析时改为「4 并发 + 每张卡后 `setImmediate` 让出事件循环」，
+  解析总耗时不变，但启动期其他 IPC 不再被连续 CPU 解析堵死。
+- [routePrefetch.ts](file:///g:/AI/creative-cafe/src/renderer/utils/routePrefetch.ts)：
+  dev 构建关闭路由预取（生产保留），避免 Vite 编译队列被打满。
+- 新增 [clean-dist-main.js](file:///g:/AI/creative-cafe/scripts/clean-dist-main.js)，
+  并在 `predev` / `prebuild` / `preelectron:dev` 执行：启动前清空旧主进程产物；
+  文件被占用时只告警不阻断。
+  - **事故修正**：该脚本在 dev 运行中执行会删掉正在使用的 `preload.js`，
+    watcher 只重建「源文件有变化」的条目，`preload.ts` 未变就不会重建 →
+    `window.electronAPI` 为 undefined（前端报 `reading 'characterInfoAudit'`）。
+    现已增加「检测到 Electron 运行中则跳过清理」的保护，并重建了 `preload.js`；
+    重载窗口（Ctrl+R）或重启 dev 即可恢复。
+
+### 三、验证
+
+- 新增单测 `characterListCache.test.ts` 8 例 + `routePrefetch.test.ts` 2 例，**10/10 通过**
+  （单卡指纹命中、整表指纹、Date 还原、删除清理、损坏容错、dev 关闭/生产开启）。
+- 实测解析成本（自构造 6MB 卡）：`31 cards decode+parse = 11598ms`。
+- `dist/main` 清理实测：**移除 1490 个条目 / 300MB**。
+- 事故复现与修正验证：`preload.js` 已重建（83,214 B，含 `characterInfoAudit`）；
+  5 个 Electron 进程运行时执行清理脚本输出 `skipped: Electron is running`，文件未被删除。
+- `tsc --noEmit` 本次改动文件零新增错误。
+- 按 AGENTS §七：未启动应用做界面验证；**升级后的第一次启动仍需解析一遍以生成缓存**，
+  之后冷启动应只走 stat + 小 JSON 读取。
+
+## [v1.39.1] - 2026-12-06 - 【重点】叙事记忆注入时间锚点：角色不再「深夜说早上的事」
+
+> **⚠️ 重点标记·用户报障**：叙事记忆预览的「注入预览」里没有时间点，角色对时间的感觉模糊，
+> 明明已经是深夜，回复却还在接清晨的话题。
+
+### 一、根因
+
+1. 默认 `lite` 写入档位协议「只输出事件，不输出其它字段」→ 模型几乎不写 `when` → `story_time` 恒空；
+2. 注入端没有「当前时间」锚点，只有「第 N 轮」；
+3. 历史事件的时间只写在摘要里，压缩成 arc 后彻底丢失。
+
+### 二、修复
+
+- 新增 [narrativeTime.ts](file:///g:/AI/creative-cafe/src/shared/utils/narrativeTime.ts)：
+  固定词表 + `indexOf` 识别「深夜 / 次日清晨 / 雨夜」等时间点（刻意不用正则）。
+- `lite` / `structured` 的 `when` 改为必填；parser / store 缺失时从摘要兜底推断并持久化；
+  arc 摘要保留时间跨度。
+- 注入构建顶部输出 `【当前剧情时间】X` + 延续规则；距最新事件 >6 条判定过期；
+  预览新增「当前剧情时间」标签；桌面与 LAN 提示词同步时间约束。
+
+### 三、验证
+
+- `NarrativeMemory.test.ts` 35 + `narrativeTime.test.ts` 5 = **40/40 通过**。
+
+## [v1.39.0] - 2026-12-06 - 移动端对话补齐叙事记忆：数据与设置全部以 PC 为真源
+
+> **✨ 新增**：手机端不再只是旧记忆表格的查看器。叙事记忆的注入、写入、卷回回退都复用 PC 同一套实现；
+> 记忆模式与自动记录开关写回 PC 角色配置，手机与桌面端不再各存一份设置。
+
+### 一、服务端（PC 主进程 / LAN API）
+
+- 新增 [characterMemorySettings.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/characterMemorySettings.ts)：
+  读写角色卡同目录 `.json` 的记忆字段（`memoryMode` / 自动记录 / 写入档位 / 摘要间隔），
+  保留人设、采样参数等其他字段；写 `memoryMode` 时同步旧 `memoryTableEnabled`。
+- [sessionConfigStore.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/sessionConfigStore.ts)
+  新增 `memoryMode`、`memoryTableAutoOrganize`、`memoryWriteLevel`、`memoryCompactEveryTurns`：
+  - `load` 以 PC 角色配置为记忆真源，LAN 配置只作缺省回退；
+  - `save` 把记忆字段写回 PC 角色配置，保证两端设置一致。
+- [dialogue.ts](file:///g:/AI/creative-cafe/src/main/services/lanApiServer/dialogue.ts) LAN 对话管线：
+  - narrative 模式注入 `buildMemoryContext` 预算化记忆块（与桌面端同构 `<reference_materials readonly type="memory">`）；
+  - 自动记录开启时注入 `buildMemoryWriteInstruction`，完成后剥离 `<memoryEdit>` 再落盘并按轮次写入；
+  - 模型未按协议输出时写一条低优先级兜底事件（与桌面端一致）；
+  - 旧表格分支改为按有效记忆模式 `table` 执行。
+- 新增 [narrativeIngest.ts](file:///g:/AI/creative-cafe/src/main/services/memory/narrativeIngest.ts)：
+  把「解析 → 追加事件 → 覆盖事实 → 按轮次摘要」收敛为 IPC 与 LAN 共用服务。
+- 新增 `GET /api/chats/:id/memory-narrative`（只读预览：事件 / 摘要 / 事实 / 统计 / 当前模式）。
+- `POST /api/chats/:id/rollback` 在 narrative 模式下同步回退记忆：
+  `cutoffTurn = 剩余 user 消息数 + 1`，响应新增 `memoryRollback`。
+
+### 二、移动端（android-client）
+
+- [client.ts](file:///g:/AI/creative-cafe/android-client/src/api/client.ts)：新增 `fetchNarrativeMemory`；`rollbackChat` 返回记忆回退结果。
+- 新增 [NarrativeMemorySheet.tsx](file:///g:/AI/creative-cafe/android-client/src/components/NarrativeMemorySheet.tsx)：
+  只读时间线（分层摘要 / 事件 / 事实 + 统计 + 模式提示）。
+- [ChatScreen.tsx](file:///g:/AI/creative-cafe/android-client/src/screens/ChatScreen.tsx)：
+  按 PC 记忆模式在「⋯」菜单显示「叙事记忆」或「记忆表格」；卷回成功提示记忆回退条数。
+- [SessionConfigSheet.tsx](file:///g:/AI/creative-cafe/android-client/src/components/SessionConfigSheet.tsx)：
+  新增记忆模式三选、自动记录开关、写入档位、摘要间隔；保存时写回 PC。
+- 数据边界不变：消息、记忆、配置全部在 PC，手机本地仍只保存服务器地址与主题。
+
+### 三、验证
+
+- `mobileMemoryParity.test.ts` **12/12 通过**（配置校验、角色配置读写与字段保留、LAN/PC 合并与写回、卷回 cutoff、写入服务）。
+- `NarrativeMemory.test.ts` **34/34 通过**（IPC 写入改为共用服务后的回归）。
+- `android-client` `tsc --noEmit` **0 错误**；主工程 `tsc --noEmit` 无本次新增错误。
+- 按 AGENTS.md §七：RN 视觉布局与真机交互未做截图/启动验证，标注「未验证」。
+
+## [v1.38.2] - 2026-12-05 - 【重点】修复「吗」反复出现：去 AI 味规则正例在教模型加「吗」
+
+> **⚠️ 重点标记·用户二次报障**：v1.36.2 已加「连续两轮不得以问句结束」，但台词仍频繁出现不合时宜的「吗」。
+
+### 一、根因（日志取证）
+
+- `logs/ai-service/ai-service_20261205.log` 中，51 次请求的 system prompt **同时**包含：
+  - 新增负向规则：「连续两轮不得都以问句结束」「状态描述边界」；
+  - **去 AI 味规则 #30 的 ✓ 正例**：`"踩到会怎样？多收一张门票？" → "踩到会怎样？多收一张门票吗？"`
+  - 角色状态描述：「经常使用询问句」。
+- 规则 #30 的本意是「对话绑定动作」，但它顺手把问句改写成「……吗？」，且标成 ✓。
+  模型优先模仿**正例**，负向抽象的「不要每轮问句」压不过它，于是「吗」继续出现。
+
+### 二、修复
+
+- [humanizerPolish.ts](file:///g:/AI/creative-cafe/src/shared/prompts/humanizerPolish.ts)：
+  #30 正例改为**保持原问句不变**，只演示动作绑定：
+  `✗ 莫妮卡笑："踩到会怎样？多收一张门票？" → ✓ 莫妮卡笑着说道："踩到会怎样？多收一张门票？"胸前……`
+  不再示范「陈述句/问句加吗」。
+- [dialogueRules.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts)
+  新增 `DIALOGUE_ENDING_GUARD`，由 hooks 追加在 **system prompt 最末尾**：
+  - 不要为「口语化」给陈述句加「吗/呢/吧」；
+  - 只有角色确实在询问时才用问句，一段回复最多一个问句；
+  - 不要把「……？」改写成「……吗？」；
+  - **优先级高于任何语气词、口语化示例与状态描述中的说话习惯**。
+
+### 三、验证
+
+- `humanizerPolish.test.ts` + `PromptBuilder.layering.test.ts` **53/53 通过**
+  - 新增回归：对话规则不得包含「门票吗」、仍包含「多收一张门票？」、#33 仍被剔除；
+  - 新增回归：`DIALOGUE_ENDING_GUARD` 的关键措辞与优先级声明。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- 生效方式：重载应用后新开一轮；system 末尾应能看到「台词收尾硬约束 - 优先级最高」。
+
+## [v1.38.1] - 2026-12-05 - 叙事记忆跟随「卷回到输入框 / 重新生成」回退
+
+> **✨ 补全既有能力**：原先卷回与重新生成只回退消息、表格与数值状态，叙事记忆会残留被撤销轮次的事件与事实，
+> 导致重新生成后新旧剧情叠加注入。现在三者对齐。
+
+### 一、入口接线
+
+- [CharacterDialogueChat.hooks.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts)
+  - `rollbackToMessage`：恢复表格/数值快照后，按「剩余用户消息数 + 1」作为 cutoff 回退记忆；
+  - `retryMessage`：重新生成前按「被重生成消息之前的用户消息数」回退记忆；
+    非末条消息重新生成时跳过记忆回退，避免误删后续轮次。
+- 仅 `memoryMode === 'narrative'` 生效；失败只告警，不阻断消息回退。
+
+### 二、存储语义
+
+- [NarrativeMemoryStore.ts](file:///g:/AI/creative-cafe/src/main/services/memory/NarrativeMemoryStore.ts) 新增
+  `rollbackToTurn(chatId, cutoffTurn)`：
+  1. 删除 `turn >= cutoff` 的事件并释放 `dedupe_key`；
+  2. 新增 `memory_fact_history` 表，事实按历史逆序恢复——当轮新建的删除、覆盖的还原旧值；
+  3. 删除 `to_seq > 剩余最大 seq` 的摘要，剩余事件重新参与压缩；
+  4. `cutoff <= 0` 不动作，保护 `turn=0` 的开场事件。
+- IPC 新增 `memory:narrative:rollback`，返回 `deletedEvents / restoredFacts / removedFacts / deletedArcs`。
+
+### 三、兼容
+
+- 旧库没有事实历史：`updated_turn >= cutoff` 的事实直接删除，不会残留。
+- SQLite 与内存后端同步实现；`deleteChat` 一并清理历史表。
+
+### 四、验证
+
+- [NarrativeMemory.test.ts](file:///g:/AI/creative-cafe/src/main/services/memory/__tests__/NarrativeMemory.test.ts)
+  **27/27 通过**（新增 5 例：事件删除、事实恢复旧值、当轮新建事实删除、摘要清理、开场事件保护）。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+
+## [v1.38.0] - 2026-12-04 - 跑团状态属性：继承角色卡 + AI 扩展 + 人工审核
+
+> **✨ 新功能（用户需求）**：群聊 AI 生成设定时，选中的角色卡应沿用其自带的状态属性与 20 阶段，
+> 再由 AI 按跑团特点扩展，并在创建前由人工审核。
+
+### 一、继承
+
+- [GroupChatSetupGeneratorService.ts](file:///g:/AI/creative-cafe/src/main/services/groupChat/GroupChatSetupGeneratorService.ts)：
+  `collectSetupReferenceContext` 读取每张角色卡的 `character_state`
+  （`characterService.getCharacterState`），把「已有状态」写进参考材料，并保留完整 `CharacterStateDef[]`（含 20 阶段）。
+- `mergeStateDefs`：角色卡状态**优先且完整保留**（key/label/initial/min/max/stages，`source='card'`）；
+  AI 只能追加不重复的跑团专属状态（单角色最多 3 个，`source='ai'`）。
+- 提示词新增【状态属性】约束：卡片已有状态必须原样出现在 `stateDefs` 里，不得改名/重复定义；
+  跑团模式可追加 1-3 个状态；不需要输出 stages（由系统继承或生成）。
+- 模型漏角色/改名时的补位、模型失败兜底，也都会把卡片状态一并继承。
+
+### 二、落地
+
+- [groupChat.types.ts](file:///g:/AI/creative-cafe/src/shared/types/groupChat.types.ts) 新增
+  `GroupChatGeneratedStateDef`（支持 `stages` / `source` / `enabled`）。
+- [castFactory.ts](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/services/castFactory.ts)
+  `buildGeneratedStateDefs`：有完整 20 阶段时原样使用，否则生成通用阶段；`enabled === false` 的状态在创建时剔除。
+
+### 三、人工审核
+
+- [GroupChatNewSessionWizard.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/components/GroupChatNewSessionWizard.tsx)
+  生成预览新增「状态属性审核」（仅跑团）：
+  - 按角色折叠列出全部状态，标注「角色卡 / AI 扩展」来源；
+  - 可取消勾选剔除、可改初始值与上下限；
+  - 提示「角色卡 20 阶段原样继承，AI 扩展使用通用阶段」。
+
+### 四、验证
+
+- [setupGenerator.prompt.test.ts](file:///g:/AI/creative-cafe/src/main/services/groupChat/__tests__/setupGenerator.prompt.test.ts)
+  **8/8 通过**（新增：卡片状态进入参考材料与约束、`mergeStateDefs` 保留阶段/去重/最多 3 个扩展/默认启用）。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- 界面（审核面板）待用户实测。
+
+## [v1.37.0] - 2026-12-04 - 群聊「AI 生成设定」支持选择角色卡与世界书
+
+> **✨ 新功能（用户需求）**：原先只能手动输入一大段描述才能生成跑团 / 剧本设定，
+> 现在可以直接勾选角色卡与世界书来生成，描述可留空。
+
+### 一、交互
+
+- [GroupChatNewSessionWizard.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/components/GroupChatNewSessionWizard.tsx)
+  「AI 生成设定」页签新增：
+  - **参考角色卡**（多选，最多 6）：选中的角色会成为固定成员，姓名与核心设定不被改写；
+  - **参考世界书**（多选，最多 3）：提供世界观、地点、组织、NPC 与规则；
+  - **目标模式**：自动判定 / 跑团 / 剧本 / 自由群聊（选了卡但没写描述时用它兜住模式）；
+  - 描述改为**可留空**，只要描述 / 角色卡 / 世界书三者有其一即可生成；生成按钮在无任何输入时禁用。
+
+### 二、主进程
+
+- [GroupChatSetupGeneratorService.ts](file:///g:/AI/creative-cafe/src/main/services/groupChat/GroupChatSetupGeneratorService.ts)
+  - 新增 `collectSetupReferenceContext`：按路径读取角色卡（`characterService.readCharacter`）与世界书
+    （`worldBookService.readWorldBook`），拼接为参考材料；
+  - 预算控制：角色卡描述 1200 / 性格 400 / 场景 600 / 开场白 300 字；单本世界书最多 30 条、2500 字；
+    参考材料总上限 9000 字，超出截断并标注；
+  - 提示词新增【参考材料使用要求】：角色卡人物**必须作为 roles 出现**（不得改名/替换/改写核心设定），
+    世界书的世界观与数值**以其为准**；
+  - 归一化层兜底：模型漏掉或改名时，把所选角色卡名称自动补进 `roles` 最前面；
+  - `modePreference` 指定时强制模式，忽略关键词判定；
+  - 模型失败兜底：`buildFallbackSetup` 优先用所选角色卡名称占位，并把参考材料并入规则与 `sourceRules`。
+- [groupChat.types.ts](file:///g:/AI/creative-cafe/src/shared/types/groupChat.types.ts) 请求体新增
+  `referenceCharacterPaths` / `referenceWorldBookPaths` / `modePreference`。
+
+### 三、验证
+
+- 新增 [setupGenerator.prompt.test.ts](file:///g:/AI/creative-cafe/src/main/services/groupChat/__tests__/setupGenerator.prompt.test.ts)
+  **5/5 通过**（参考材料与约束进入提示词、空描述占位、模式强制/自动、无材料不出现参考段）。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- 界面交互待用户实测（选择卡/世界书 → 生成 → 预览角色是否为所选卡片）。
+
+## [v1.36.3] - 2026-12-04 - 【重点】修复勾选「自动记录记忆」后仍无内容
+
+> **⚠️ 重点标记·用户实测报障**：勾选「自动记录记忆（每轮）」并完成一轮对话后，预览仍为 0 条。
+
+### 一、根因（日志取证）
+
+- `logs/writing/writing_20261204.log`：`[NarrativeMemory] 注入上下文` 正常（02:02:02 / 02:02:07），
+  但 **没有任何「写入完成」**——说明写入链路从未触发。
+- `logs/ai-service/ai-service_20261204.log` 的 `req-mx7v12ld-97lpkp`（02:00:52）：
+  system 中协议**已注入**，但模型回复里 **没有 `<memoryEdit>`**，且回复在
+  `<<<SUGGESTED_OPTIONS>>>` 中间被 max_tokens 截断。
+- 结论：写入协议原先把 `<memoryEdit>` 描述为「回复最后」，模型把它排在
+  状态更新/推荐选项/表情标签之后；这些标签本身很长，回复先被截断，记忆标签永远来不及输出。
+
+### 二、修复
+
+- [narrativeMemoryProtocol.ts](file:///g:/AI/creative-cafe/src/shared/utils/narrativeMemoryProtocol.ts)：
+  协议改为**强制输出顺序**——正文 → `<memoryEdit>` → `<<<STATE_UPDATE>>>` → `<<<SUGGESTED_OPTIONS>>>` → 表情，
+  并说明「放在这些标签之后会因截断丢失」；示例同步改为正确顺序。
+- [CharacterDialogueChat.hooks.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts)：
+  - 在 system prompt **最末尾**（`</instructions>` 之后）追加一行「记忆写入顺序（最后提醒）」，降低长提示词中被忽略的概率；
+  - 新增**本地兜底**：若回复中没有 `<memoryEdit>` 且正文 ≥10 字，自动写入一条
+    `本轮：<正文前 80 字>` 的低优先级事件（importance=0），保证勾选后一定有内容；
+    压缩时兜底事件最先并入摘要，不会污染长期记忆。
+
+### 三、验证
+
+- `NarrativeMemory.test.ts`(23) + `styleFingerprint.test.ts`(18) **41/41 通过**。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- 生效方式：重载应用后新开一轮对话；日志应出现
+  `[NarrativeMemory] 检测到 <memoryEdit>，异步写入` 或 `未检测到 <memoryEdit>，写入本地兜底事件`。
+
+## [v1.36.2] - 2026-12-04 - 【重点】修复对话总以「吗？」结尾（提问被当成每轮固定收尾）
+
+> **⚠️ 重点标记·用户实测报障**：角色回复连续多轮以「……吗？」「……呢？」结尾，读起来机械、不通顺。
+
+### 一、根因（取自真实请求日志，非推断）
+
+日志 `logs/ai-service/ai-service_20261204.log` 的 `req-mx7utnus-tk1d3e`（01:54:22，model=local-llm）system 中同时存在两条指令：
+
+1. **【剧情推进】**（`buildNarrativeAgencyPrompt`）：原文「主动引入话题、**主动提问**、主动做出行动或制造悬念」——
+   模型把「主动提问」理解为**每轮必须用提问收尾**。
+2. **【角色当前状态】**（角色状态数据）：`羞耻心=70（阶段 18：谨小慎微）` 的阶段描述写着
+   「她说话的语气非常小心，**经常使用询问句**」——状态层进一步强化了问句收尾。
+3. 两者叠加后，模型还会把原本的陈述句硬改成「……吗？」来"制造互动"。
+
+### 二、修复
+
+- [dialogueRules.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts)
+  重写 `buildNarrativeAgencyPrompt`：
+  - 明确「提问是手段之一，不是每轮义务」；**连续两轮不得都以问句结束**；
+  - **禁止把陈述句硬改成「……吗？」**；一段回复最多一个问句；
+  - 新增【状态描述边界】：状态里的「经常使用询问句/说话很小心」是行为倾向，不是台词模板。
+- [styleFingerprint.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/utils/styleFingerprint.ts)
+  新增确定性检测 `endsWithQuestion` + 规避信号：
+  最近 3 条回复中 ≥2 条以问句收尾时，注入一次「不要再以问句收尾，用动作/事实/环境变化收尾」的提醒；
+  问题消失后自动不再注入（不是永久硬规则）。
+
+### 三、验证
+
+- `styleFingerprint.test.ts` + `PromptBuilder.layering.test.ts` **31/31 通过**
+  （新增：连续问句收尾触发/单条不触发/引号省略号括号容错/推进规则文案）。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- 生效方式：重载应用后重新对话；若仍偶发，可在「角色状态」里把该阶段描述的「经常使用询问句」改为更中性的说法。
+
+## [v1.36.1] - 2026-12-04 - 叙事记忆：自动记录开关、开场事件、按轮次摘要
+
+> **🐞 修复 + 规则调整（用户实测反馈）**：叙事记忆预览显示「事件 0」，根因是 narrative 模式下旧记忆表格面板被整体隐藏，
+> 连带把「自动整理」开关一起藏掉，用户没有入口开启记录。同时明确「摘要」触发规则：改为按轮次压缩，而非只按事件条数。
+
+### 一、修复
+
+- **narrative 模式补回记录开关**：记忆页签内直接提供「自动记录记忆（每轮）」Switch（复用 `memoryTableAutoOrganize`），
+  关闭时给出橙色提示与预览弹窗顶部警告，避免误以为功能失效。
+- 预览弹窗空态文案改为明确指引（开启开关 + 开场白会写入初始事件）。
+
+### 二、新增与调整
+
+- **开场白写入首条事件**：会话初始化（角色卡 `first_mes` 或自动生成开场白）完成后，本地截取前 120 字写为
+  `turn=0`、`importance=1` 的初始事件；不额外发起 AI 请求，`dedupe_key` 保证重复进入会话不重复写入。
+- **摘要改为按轮次触发**：`compactIfNeeded` 只压缩「当前最大轮次 − N」之前的未摘要事件，最近 N 轮保持逐条可读；
+  默认 N=10，可在「记忆与知识库」选择 5 / 10 / 20 / 50 轮。
+- 迁移后的首次压缩改走 `compactOldest`（迁移事件 `turn=0`，按轮次规则不会触发）。
+
+### 三、验证
+
+- 单测 [NarrativeMemory.test.ts](file:///g:/AI/creative-cafe/src/main/services/memory/__tests__/NarrativeMemory.test.ts)
+  **23/23 通过**（新增：按轮次只压更早事件、轮次不足不压缩、`compactOldest` 迁移场景）。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- UI 交互由用户自行实测（本次未跑自动化）。
+
+## [v1.36.0] - 2026-12-04 - 叙事记忆（事件时间线 + 事实档案 + 分层摘要）
+
+> **✨ 新功能（Spec: refactor-memory-table-to-narrative-timeline）**：新增「叙事记忆」作为记忆表格的可选替代模式。
+> 模型不再需要维护「表格索引 / 行索引 / 字段索引」三层数字协议，只输出自然语言事件摘要；
+> 写入从「读全表 → 删全表重插」改为单行 append / 主键 upsert；注入从「全量表格」改为预算化叙事块。
+
+### 一、新增
+
+- [NarrativeMemoryStore.ts](file:///g:/AI/creative-cafe/src/main/services/memory/NarrativeMemoryStore.ts)：
+  SQLite 三表 `memory_events` / `memory_facts` / `memory_arcs`（+ `memory_meta`）。
+  - 事件 append-only，`(chat_id, dedupe_key)` 唯一索引实现幂等；`seq` 连续分配。
+  - 事实按 `(chat_id, entity_key, field_key)` upsert（last-write-wins，记 `source_turn`）。
+  - 摘要按 `(chat_id, level, from_seq)` 覆盖；事件积压超阈值时确定性压缩最旧一批。
+  - better-sqlite3 不可用自动降级内存后端；`forceMemory` 供单测直接测业务逻辑。
+- [memoryWriteParser.ts](file:///g:/AI/creative-cafe/src/main/services/memory/memoryWriteParser.ts)：
+  `lite` / `structured` 两档无索引写入协议，容错代码块、`<memoryEdit>`、对话夹杂、中文字段名、
+  单对象 events、根数组；解析失败返回空载荷并记录 `[NarrativeMemory] parse-failed`，绝不写半截。
+- [memoryContextBuilder.ts](file:///g:/AI/creative-cafe/src/main/services/memory/memoryContextBuilder.ts)：
+  预算化渲染（默认 `min(900, maxContextTokens*4%)`，硬上限 1200），输出 `<memory>` +
+  「当前档案」+「剧情时间线」；裁剪以整行为单位（丢最旧事件 → 压 arcs），关键事件优先保留。
+- [narrativeMigration.ts](file:///g:/AI/creative-cafe/src/main/services/memory/narrativeMigration.ts)：
+  旧表格一次性迁移（角色/物品/时空 → 事实，事件/自定义表 → 事件摘要），幂等且保留旧表只读。
+- [narrativeMemoryHandlers.ts](file:///g:/AI/creative-cafe/src/main/ipc/handlers/memory/narrativeMemoryHandlers.ts)：
+  新增 `memory:narrative:*` 通道（getContext / ingest / list / search / updateEvent / deleteEvent /
+  clear / snapshot / restore / migrateFromTable），preload 与 `electron.d.ts` 同步。
+- [narrativeMemoryProtocol.ts](file:///g:/AI/creative-cafe/src/shared/utils/narrativeMemoryProtocol.ts)：
+  写入协议文案单一真源，主进程解析器与渲染层提示词共用，避免格式漂移。
+
+### 二、接线
+
+- 角色会话配置新增 `memoryMode: 'narrative' | 'table' | 'off'` 与 `memoryWriteLevel: 'lite' | 'structured'`；
+  旧 `memoryTableEnabled` 未设置新模式时按 `table/off` 回落，行为不变。
+- 对话注入：narrative 模式改调 `memory:narrative:getContext`，不再把全部表格行转 markdown 拼进 system。
+- 自动记忆：narrative + `memoryTableAutoOrganize` 时，在 system 末尾注入无索引协议，
+  模型正文末输出 `<memoryEdit>{...}</memoryEdit>`，回复完成后内联写入（sync/async 同一路径），
+  并从显示内容中剥离该标签；不再触发旧表格整理。
+- 手动「整理」按钮在 narrative 模式改为执行旧表迁移（幂等）。
+- 设置面板「记忆」页签新增记忆模式与写入档位选择。
+- 新增「预览当前记忆」按钮（[NarrativeMemoryPreviewModal.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/NarrativeMemoryPreviewModal.tsx)）：
+  只读弹窗展示「时间线 / 档案 / 摘要 / 注入预览」四个页签，顶部显示事件数、事实数、摘要数与
+  「注入约 N / 预算 M tokens」；注入预览直接展示本轮真正拼进 system prompt 的文本，便于排查记忆是否生效。
+
+### 三、验证
+
+- 新增单测 [NarrativeMemory.test.ts](file:///g:/AI/creative-cafe/src/main/services/memory/__tests__/NarrativeMemory.test.ts)
+  **20/20 通过**（幂等、事实覆盖、摘要过滤、检索、快照恢复、畸形输入、预算裁剪、无半句截断、关键事件优先）。
+- 记忆 + 对话测试子集 **621 passed / 2 failed**，失败均为既有基线 `e2e-performance`。
+- `tsc --noEmit` **496 条**（基线 497），零新增。
+- **CDP 驱动真实 Electron 验证**（临时 chatId，验证后已清理）：
+  structured 写入 1 事件 + 1 事实；重复事件 `inserted=0/skipped=1`；代码块 lite 写入成功；
+  无 JSON 回复被拒（`未找到 JSON 载荷`）；注入 `72/200 tokens`，文本为
+  `<memory>【当前档案】…【剧情时间线】…</memory>`；编辑后下次注入含「已修改」；删除与清空均生效。
+- **界面实测（CDP 驱动真实点击）**：创作中心 → 聊天模式 → 「记忆与知识库」→ 切到「叙事记忆」→
+  点「预览当前记忆」，弹窗显示 `事件 2 / 事实 1 / 摘要 0 / 注入约 80 / 900 tokens`；
+  时间线两条事件带「第1轮·雨夜·仓库」标签，「注入预览」页签可查看完整 `<memory>` 文本（截图已留证）。
+- **未完成（后续）**：弹窗内的编辑/删除/置顶交互、会话卷回联动、安卓端适配。
+
+## [v1.35.0] - 2026-12-02 - 角色信息 / 对话与指令每个字段标题加问号与填写示例
+
+> **✨ 新功能（用户需求）**：「角色信息和对话与指令的所有输入框 title 旁边加一个小问号，悬浮展示编写示例，尤其是示例消息里要求的标签」。
+
+### 一、实现
+
+- [FieldEditor.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/FieldEditor.tsx) 新增可选 `hint` 属性：
+  标题右侧渲染 `QuestionCircleOutlined`，悬浮显示示例（保留换行、`maxWidth 360`，并带 `aria-label` 便于定位/无障碍）。
+- [CharacterEditModal.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterEditModal.tsx) 新增 `FIELD_HINTS`：
+  - **角色信息（10 个）**：角色名称、昵称、来源、创建者、版本信息、标签、仅群组问候、描述、个性、场景；
+  - **对话与指令（6 个）**：初始消息、示例消息、替代问候、系统提示、历史记录后指令、创建者笔记。
+- 示例文案按项目**真实消费链路**撰写，而非泛泛而谈：
+  - `标签`：保存时按中英文逗号切分 → 示例 `Female, 兽人, 已婚, 家庭主妇, NSFW`；
+  - `示例消息`：给出 2 段完整示例，标注 `{{char}}:` / `{{user}}:` 开头、**段间空行**（保存时按空行分段）、
+    `<START>` 分段（与 SillyTavern 一致）、动作写括号；
+  - `替代问候`：同样说明「每条之间空一行」；
+  - `历史记录后指令` / `创建者笔记` / `仅群组问候`：如实说明当前**不进入对话提示词**（仅保存/导出），
+    避免用户误以为写了就生效。
+- [user-manual.md](file:///g:/AI/creative-cafe/docs/user-manual.md) 补充该交互与示例消息标签格式说明。
+
+### 二、验证
+
+- `tsc --noEmit` **497 = 基线**（FieldEditor 内 4 条未使用变量为改动前既有）。
+- **CDP 驱动真实界面**：打开角色卡编辑弹窗，DOM 中问号数量 **16 个**
+  （角色信息 10 + 对话与指令 6，两页签同时挂载）；悬停「示例消息」问号后 tooltip 文本包含
+  `{{char}}`、`<START>` 与完整两段示例，标题分别为「示例消息（每条消息占一行）填写说明」等。
+
+## [v1.34.0] - 2026-12-02 - 20 阶段「AI 生成 / AI 润色」支持自定义引导指令；失败不再静默
+
+> **✨ 新功能（用户需求）**：「角色卡的 AI 生成 20 阶段和 AI 润色需要添加用户自定义引导指令输入框，像生成、润色按钮一样」。
+> **🐞 同时修复**：20 阶段生成失败时无任何可见提示，表现为「按钮点了没反应」。
+
+### 一、自定义引导指令
+
+- 阶段编辑器（阶段定义 → 编辑 20 阶段定义）按钮行新增**共用的**输入框
+  「自定义引导指令（可选，仅本次有效）」：`AI 生成 20 阶段` 与 `AI 润色` 都会带上这段指令。
+- 与已有「数值语义引导」分工不同：后者定义**数值是什么**（方向/基准/双极含义，随角色卡保存）；
+  新输入框说明**这次怎么写**（如「多写身体反应；不要心理独白」），按用户选择**仅本次弹窗有效**，
+  关闭即清空，不写入角色卡。
+- 新增纯函数 [stagePromptUtils.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/stagePromptUtils.ts)：
+  非空指令以【用户自定义引导指令（最高优先级）】注入 system 末尾，并明确
+  「不违反输出格式（严格 JSON、恰好 20 个元素、字段齐全）」且冲突时以本指令为准；
+  空/纯空白不产生任何段落（回归用例锁定）。上限 300 字。
+
+### 二、失败可见性（此前被误判为「按钮失效」）
+
+- `aiGenerateStages` 由「失败返回 null」改为返回 `{ stages, error }`：
+  - 空回复单独判定为「AI 返回空内容（激活引擎不可用，或模型名/API 地址配置错误）」；
+  - StageEditorModal 的「AI 生成 20 阶段」失败时 `message.error` 显示原因（此前只有内部日志）；
+  - 推荐弹窗「保存并 AI 生成阶段」全部/部分失败时改用 warning 提示并附带首个失败原因。
+- 本次排查同时确认：当时激活引擎是 `default / gemma4 → local-llm`，其依赖的本地
+  `llama-server:8080` 在 21:33 后不可用（网关直连返回 `Cannot reach local llama-server on port 8080`），
+  **并非 20 阶段按钮代码回归**；应用不会自行拉起该外部进程。
+
+### 三、验证
+
+- 新增 `stagePromptUtils.test.ts` **5 例**；角色目录单测 **16/16** 全绿。
+- `tsc --noEmit` **497 = 基线**（唯一命中仍是 `CharacterStateConfigPanel.tsx` 未改动行的历史错误）。
+- **CDP 驱动真实界面**：在阶段编辑器输入「多写身体反应；不要心理独白」→ 点「AI 生成 20 阶段」，
+  再单独输入「润色时统一短句、口语化」→ 点「AI 润色」；请求日志（`logs/ai-handler/ai-handler_20261202.log`）
+  中两条请求（generate `req-1796216737965-o4zbbf7o` / polish `req-1796216812886-8qoc0kji`）
+  的 system 末尾均含【用户自定义引导指令（最高优先级）】及对应文本。
+- 验证后点「取消」关闭弹窗，角色卡 PNG 修改时间未变化（未落盘）。
+
+## [v1.33.1] - 2026-11-30 - 引导输入按分号切分：每一段代表一个独立状态
+
+> **✨ 行为细化（用户需求）**：引导输入框中用 `;` 或 `；` 隔开，**每个分隔段代表单独一条状态**。
+
+### 一、实现
+
+- [stateRecommendPrompts.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/stateRecommendPrompts.ts)
+  新增导出 `splitGuidanceItems`：
+  - 半角 `;` 与全角 `；` 均为分隔符；空段忽略、前后空白裁剪、完全相同的条目去重（保留首次顺序）；
+  - **顿号 `、` / 逗号 `,` 不作分隔符**——它们常出现在一句话内部（如「战斗压力（面对丈夫质疑时）」），
+    若也拆分会把一个状态拆成两条，与用户语义相反。
+- 引导段改为**编号清单**，并明确要求：
+  「每一项都必须对应一条独立的状态推荐（label/key/reason/scale 完整），不得把多项合并成一条，也不得遗漏；
+  与已有状态重复的项跳过，其余照常输出」。
+- UI 占位与 Tooltip 同步：「每项用分号隔开，如 战斗压力；羞耻心」。
+
+### 二、验证
+
+- `stateRecommendPrompts.test.ts` 扩到 **11 例**全绿（新增分号切分、混合分隔符、空段/去重、顿号不拆分等用例）。
+- `tsc --noEmit` **497 = 基线**（唯一命中仍是 `CharacterStateConfigPanel.tsx:125` 未改动行的历史错误）。
+- **CDP 驱动真实界面**：输入「战斗压力；羞耻心」→ 推荐弹窗正常出现；
+  请求日志（`logs/ai-handler/ai-handler_20261130.log`）显示引导段为
+  `1. 战斗压力` / `2. 羞耻心` 两条独立条目，并带「不得合并/不得遗漏」规则；
+  验证后点「取消」，弹窗全部关闭、角色卡未写入。
+
+## [v1.33.0] - 2026-11-30 - 「AI 分析角色推荐状态」支持用户引导输入
+
+> **✨ 新功能（用户需求）**：「AI 分析角色推荐状态按钮上支持用户输入，用来引导 AI 生成哪些状态」。
+
+### 一、实现
+
+- 角色卡编辑 → 状态配置页签：`AI 分析角色推荐状态` 按钮左侧新增**内联引导输入框**
+  （placeholder「可选：引导生成哪些状态，如 战斗压力、羞耻心」，上限 500 字，Enter 直接触发分析）；
+  留空时行为与旧版**完全一致**。
+- 新增纯函数 [stateRecommendPrompts.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/stateRecommendPrompts.ts)：
+  把原先内联在组件里的推荐提示词抽出来，接收 `guidance` 并生成 system/user 两段。
+  - 非空引导以 **【用户引导（最高优先级）】** 注入 system：引导中点名的状态必须出现在推荐结果中
+    （除非与已有状态重复），未点名的方向由 AI 按角色特点补充；**输出 JSON 格式要求不变**；
+  - 空/纯空白引导不产生任何额外段落（锁定为回归用例）。
+- 推荐成功日志追加「引导：…」，便于回溯本次推荐是否由引导驱动。
+
+### 二、验证
+
+- 新增 `stateRecommendPrompts.test.ts` **6 例**：空引导零变化、空白等价、非空注入高优先级段、
+  前后空白裁剪、超长截断、无全局键不产生多余顿号。
+- `tsc --noEmit` **497 = 基线**（唯一命中为 `CharacterStateConfigPanel.tsx:125` 未改动行的历史错误）。
+- **CDP 驱动真实界面**（角色卡 → 编辑 → 状态配置 → 输入「战斗压力、羞耻心」→ 点击分析）：
+  - 推荐弹窗正常出现（5 项），其中一条理由为「**对应引导中的战斗压力**，衡量其在掩饰出轨…」；
+  - 请求日志（`logs/ai-handler/ai-handler_20261130.log`）含
+    `【用户引导（最高优先级）】… 战斗压力、羞耻心`，证明引导真实进入提示词；
+  - 验证后点「取消」关闭弹窗，角色卡 PNG 修改时间未变化（未落盘错误数据）。
+
+## [v1.32.0] - 2026-11-30 - 测试连通性自动探测模型元数据并回填引擎配置
+
+> **✨ 新功能（用户需求）**：「点击测试连通性，自动获取模型的所有属性并填充到 AI 引擎配置里，如最大 token 数」。
+
+### 一、背景与边界
+
+OpenAI 兼容端点**不保证**返回模型属性，实测本机网关 `/proxy/v1/models` 只有
+`id / object / created / owned_by`（`/props`、`/api/v0/models` 均 404）。因此按用户拍板的
+三条规则实现：**强制覆盖**、**无真实值不猜并提示**、**新增 context_window 输入项**。
+
+### 二、实现
+
+- 新增 [aiModelMetadata.ts](file:///g:/AI/creative-cafe/src/shared/types/aiModelMetadata.ts)（共享类型）
+  与 [modelMetadataProbe.ts](file:///g:/AI/creative-cafe/src/main/services/ai/modelMetadataProbe.ts)（多来源探测）：
+  - `GET {base}/v1/models` → `max_model_len` / `max_context_length` / `context_length` / `max_output_tokens` 等；
+  - `GET {base}/props` → llama.cpp `default_generation_settings.n_ctx`；
+  - `GET {base}/api/v0/models` → LM Studio `max_context_length`；
+  - `POST {base}/api/show` → Ollama `model_info["*.context_length"]`。
+  任一来源成功即采用，全部失败返回 `notes` 说明原因；单来源 6s 超时，不阻断连通性测试。
+- `ai:probeCapabilities` 在同一次调用内并行返回 `{ capabilities, metadata }`（能力探测失败不影响元数据，反之亦然）。
+- 渲染层 [useAIEngineSettings.ts](file:///g:/AI/creative-cafe/src/renderer/components/Settings/hooks/useAIEngineSettings.ts)：
+  - 测试成功后把 `contextWindow` / `maxOutputTokens` **强制覆盖**写入表单（`context_window` / `max_tokens`）；
+  - 主面板路径同时**持久化到激活引擎**（与原有 capabilities 自动保存同一路径）；
+  - 引擎编辑弹窗路径只回填表单，由「保存修改」提交；
+  - 未探测到真实值时**不写字段**，并提示「未自动回填：…（已保留引擎原值）」。
+- 新增「上下文窗口 (context_window)」输入项（主面板 + 引擎弹窗），该字段类型早已被跑团上下文预算消费，
+  此前无 UI 入口；保存链路（`settingMapper` 的 `EngineFormValues` / `mapEngineFormValues` /
+  `buildEngineFormValuesFromSetting` / 脏检测清单）同步补齐。
+- 测试结果区新增元数据行：显示数值 + 来源（`v1/models` / `props` / `api/v0/models` / `api/show`），
+  未暴露时显示「该接口未暴露上下文窗口/输出上限，未回填（保留原值）」。
+
+### 三、验证
+
+- 新增 `modelMetadataProbe.test.ts` **15 例**（vLLM / llama.cpp / LM Studio / Ollama / 纯网关 / 0 与非法值）；
+  `Settings` 目录 3 文件 **53 例**全绿。`tsc --noEmit` **497 = 基线**。
+- **CDP 驱动真实界面**（`CAFE_CDP_PORT=9333`）：
+  - 真实网关：`AI 引擎连接测试成功 201ms`，结果区提示「模型元数据: 该接口未暴露…未回填」，
+    `context_window` 仍为空、`max_tokens` 保持 1024000（未被污染）；
+  - 假模型服务（`/v1/models` 返回 `max_model_len=32768, max_output_tokens=4096`）：
+    弹窗内测试后字段自动变为 `context_window=32768`、`max_tokens=4096`，
+    结果区显示「上下文窗口: 32768（来源: v1/models）」「最大输出 Token: 4096（来源: v1/models）」。
+  - 验证后确认 `appData/data/settings.json` 激活引擎仍为真实网关地址，未写入假服务。
+
+## [v1.31.3] - 2026-11-29 - 修复 AI 引擎「测试连通性」404（地址已含 /v1 时拼成 /v1/v1/...）
+
+> **🐞 重点标记（用户实机反馈）**：保存 AI 引擎时「获取模型列表」通过，但「测试连通性」失败：
+> `API 地址: http://127.0.0.1:5000/proxy/v1`、`详细信息: 耗时 35ms, 错误: HTTP 404: NOT FOUND`。
+
+### 一、根因
+
+同一段「拼 chat/completions 端点」的逻辑在全仓被复制了 20+ 份，且都只判断
+「是否已含 `/v1/chat/completions`」，**没有处理用户把地址写成 `.../proxy/v1`（只带版本段）的情况**：
+
+| 链路 | 实际请求 | 结果 |
+|---|---|---|
+| `ai:listModels`（模型列表） | `GET .../proxy/v1/models` | **200** |
+| `settingStore.testConnection`（测试连通性） | `POST .../proxy/v1/v1/chat/completions` | **404** |
+| `AIService` / `ChatEngine` / 局域网 API 等聊天链路 | 同上多一层 `/v1` | **404** |
+
+真实请求证据（`curl` 直连本机代理）：
+`models=200`、`POST /proxy/v1/chat/completions=200`、`POST /proxy/v1/v1/chat/completions=404`。
+
+### 二、修复
+
+- 新增 **单一真源** `src/shared/utils/apiUrl.ts`：
+  `normalizeApiBaseUrl`（剥端点后缀 + 末尾 `/v1`）、`buildChatCompletionsUrl`、
+  `buildModelsUrl`（模型列表与聊天由此共用同一套口径）。
+- 替换所有内联拼接：`settingStore.testConnection`、`renderer/utils/apiUtils.ts`、
+  `Common/AIService.tsx`（2 处）、`ChatEngine.ts`、`ChatModeCore/runtime/electronLlmPort.ts`、
+  世界书 `useWorldBookAIOperations.ts`（14 处）、`AIService.ts`（4 处）、
+  `AIConfigProvider`（`getAIConfig` / `getConfig` / `getBaseUrl` / `buildApiEndpoint`）、
+  `lanApiServer/dialogue.ts`、`memory/{aiClient,organizeOrchestrator}.ts`、
+  `characterFormAnchorService.ts`、`HumanizerService.ts`、`aiHandlers.listModels`。
+- 渲染层的世界书 / 聊天 / 设置三处不再各写一份判断，以后只改 `apiUrl.ts`。
+
+### 三、验证
+
+- 新增 `src/shared/utils/__tests__/apiUrl.test.ts`：14 例全绿（含 `.../proxy/v1` 回归用例）。
+- `src/shared/utils/__tests__` 全量 **130 passed**。
+- `tsc --noEmit`：**497 = 基线**，零新增。
+- **CDP 驱动真实 UI**（`CAFE_CDP_PORT=9333` → 设置 → AI 引擎 → 点击「测试连通性」）：
+  界面显示「AI 引擎连接测试成功 / 响应时间 182ms / 模型: ProxyModel / API模式: chat_completion」，
+  无网络类 `console.error`（仅 antd 既有告警）。
+
+## [v1.31.2] - 2026-11-21 - 修复弹窗拖选文字时误关闭；全站弹窗改为仅按钮可关
+
+> **🐞 重点标记（用户实机反馈）**：在弹窗内选中文字，鼠标松开时若指针在弹窗范围外，弹窗会被关闭。
+
+### 一、根因
+
+antd `Modal` 的 `maskClosable` 默认 `true`，其遮罩点击判定为「mousedown 在弹窗内、mouseup 落在遮罩上」
+也算一次点击。用户跨出弹窗边界松开鼠标拖选文字，等价于点了遮罩 → 弹窗关闭。
+全站 70 个含 `<Modal>` 的文件中，仅 13 个显式设置过 `maskClosable`，其余全部暴露在该问题下。
+
+### 二、修复
+
+- 新增全局弹窗基座 `src/renderer/components/Common/AppModal.tsx`：
+  默认 `maskClosable={false}` + `keyboard={false}`（**点击遮罩与 Esc 均不关闭**），
+  显式传入的同名 props 优先；静态方法 `confirm / info / success / error / warning`
+  同样注入该默认项。并 re-export `ModalProps` 类型。
+- **批量收敛 81 个文件**的 import：`import { Modal } from 'antd'` →
+  `import { AppModal as Modal } from '<相对路径>/Common/AppModal'`。
+  只改导入，JSX 与调用点零改动，因此 `Modal.confirm` 等静态调用也自动获得新默认行为。
+- 关闭入口统一保留：右上角 X、弹窗内「取消/关闭」按钮（走 `onCancel`）、`onOk` 不受影响。
+
+### 三、验证
+
+- `tsc --noEmit`：497 = 基线，零新增（AppModal 无类型错误）。
+- 全站扫描确认：除 AppModal 自身外，**已无任何文件从 antd 导入 Modal**；无 `Modal.useModal` 绕过路径。
+- 回归测试：CharacterDialogueChat + stores 目录 **627 passed / 2 failed**，
+  失败 2 例均为 `e2e-performance.test.ts` 的 better-sqlite3 原生模块降级（基线既有环境问题，与本改动无关）。
+- UI 实测：未执行（应用在用户会话中运行，未重启；HMR 已推送改动）。
+
+## [v1.31.1] - 2026-11-14 - 修复对话出图出现两个角色：参考图收敛为定妆类素材
+
+> **🐞 重点标记（用户实机反馈「提示词和输出图片里出现了两个角色」）**。
+> 取证：`G:\AI\minimax-H3 image\ComfyUI\input\` 显示每次生成上传 **5 张**参考图（撞上限），
+> 其中混入一张 **多人拼贴场景图**；且对话生成的图片会以 `general` 类型写回素材库
+> （`conv_*.png`），勾选「通用素材」后上一张（可能双人）的生成图会变成下一张的参考图，
+> 形成自我强化的双人构图循环。MiniMax 走编辑工作流，会保留参考图里的人物数量与构图。
+
+### 一、根因（三条叠加）
+
+1. **参考图打满 5 张且含多人图**：编辑工作流沿用参考图的构图与人数。
+2. **素材库自我强化**：对话生成的场景图以 `general` 入库，下一轮又被当作参考图送出。
+3. **提示词含第二人指代**（如「贴在身侧的人肩头」「对方手臂」）：场景由 LLM 按对话改写，
+   对话里出现了"他"，改写规则未禁止第二主体，模型把它实体化成第二个人。
+   （本轮按用户选择**不改提示词**，仅修参考图侧。）
+
+### 二、修复
+
+- **对话参考图只允许定妆类素材**：角色卡图片 / 立绘 / 三视图；
+  `conversationReferenceStore` **移除 `useGeneral` 字段**（通用素材不再可选），
+  `useImageGeneration` 传 `useGeneralAsReference: false` 且 `generalCache: {}`。
+- **对话参考图上限 5 → 3**：新增 `CONVERSATION_REFERENCE_LIMIT = 3`；
+  `selectQwenReferences` 增加可选 `limit` 参数（缺省仍为 5，素材弹窗行为不变，
+  且不会超过全局上限）。
+- UI 提示文案同步：说明只提供定妆类素材、最多 3 张、通用素材会引入多个角色。
+
+### 三、验证
+
+- 单测 **50/50 全绿**：`conversationReferenceStore` 9 例（含「偏好结构中不存在 useGeneral」
+  与「上限 = 3」回归守护）；`qwenReferenceSelection` 30 例（新增 `limit=3` 截断顺序、
+  超全局上限被夹取、负数归零）；`assetManagerEngineUi` 11 例。
+- `tsc --noEmit`：497 = 基线，零新增。
+- 证据：ComfyUI `input/` 的 5 张上传图逐一查看，其中 1 张为多人拼贴图；
+  `appData\data\character-assets\<hash>\general\conv_*.png` 证实对话图回流入库。
+
+## [v1.31.0] - 2026-11-14 - 对话图片生成接入参考图（来源 = 角色素材库）
+
+> 需求：对话模式右侧「图片生成」面板没有参考图，无法做「基于图片编辑」的出图。
+> **参考图不需要手动上传**——直接取角色素材库：角色卡图片、立绘、三视图、通用素材。
+> 参考图仅对**自然语言可编辑引擎**（Qwen-Image 2.1 / MiniMax-H3-Image）有效；
+> SDXL 与 Anima 不支持参考图，UI 按引擎隐藏入口并给出说明。
+
+### 一、新增
+
+- **参考图来源偏好 store**（`src/renderer/stores/conversationReferenceStore.ts`）：
+  按 `characterCardId` 分桶保存「用哪些来源」——总开关 + 角色卡图片 / 立绘 / 三视图 / 通用素材
+  四个勾选项。**只存偏好不存图**：图片在生成时由 `selectQwenReferences`（素材弹窗同一套
+  单一真源）从 `useAssetStore.imageCache` + 角色卡图片实时汇总，含角色归属校验（防串号）。
+  默认：总开关开、角色卡图片开、其余三类关（参考图越多生成越慢）。
+- **对话面板入口**（`ConfigPanel.tsx` 图片生成 tab）：显示「使用参考图」开关 + 四类来源勾选，
+  每类标注素材库中的可用数量（立绘 N / 三视图 N / 通用素材 N）；打开面板时若素材缓存不属于
+  当前角色，自动 `loadAssets` 拉取三类素材。SDXL / Anima 显示「<引擎名> 不支持参考图」。
+- **生成链路**（`useImageGeneration.ts`）：生成时读取该角色卡偏好，按需读取角色卡图片为
+  dataURL，再用 `selectQwenReferences` 汇总参考图（上限 5 张，顺序：角色卡图片 → 立绘 →
+  三视图 → 通用素材，超出从尾部截断；对话场景固定取穿衣三视图槽位）。
+  有参考图 → `generateQwenWithReferences`（Qwen 经 ImageStitch；MiniMax 经 ComfyUI
+  `/upload/image` + `Edit <Picture N>` 编辑工作流）；无参考图 → 原 `generateTxt2Img`。
+  SDXL/Anima 即使勾选了来源也强制忽略。
+- **服务封装**（`characterChatService.ts`）：`sd` 命名空间补 `generateQwenWithReferences`，
+  与素材弹窗共用同一 IPC 契约。
+
+### 二、变更
+
+- 对话图片生成的「引擎 → 通道」路由由二分（SDXL / Qwen）扩展为三分：
+  自然语言 + 有参考图 → 参考图通道；自然语言无参考图 → txt2img；SDXL/Anima → txt2img。
+
+### 三、验证
+
+- 单测：`conversationReferenceStore.test.ts` **7/7**（默认值 / 同一冻结对象 / 局部更新 /
+  空 cardId 忽略 / 按卡隔离 / 恢复默认 / 来源判定）；`qwenReferenceSelection.test.ts`
+  **28/28**（素材库来源选择、归属校验、上限截断、三视图槽位）；相关回归
+  `imageEngine` + `assetManagerEngineUi` + `conversationPrompts.engine` **36/36**。
+- `tsc --noEmit`：497 = 基线，零新增。
+- **真实后端端到端**（ComfyUI `127.0.0.1:8188` 实机）：调用
+  `generateQwenWithReferences({ references: [1 张 PNG], options.modelType='minimax-h3' })`
+  → 日志 `编辑工作流，参考图 1 张（creative_cafe_...png）`、`refs=1`、seed=2308665938，
+  4.1s 出图，返回 511300 字节且 PNG magic 校验通过。
+- UI 视觉验证：未执行（应用正在用户会话中运行、无 CDP，未重启以免中断；HMR 已推送改动）。
+
+## [v1.30.2] - 2026-11-14 - MiniMax-H3 采样参数在 UI 上明确为「固定」，不再误导
+
+> 用户反馈：把步数设为 50（minimax 引擎），但 ComfyUI 日志仍是 `6/6 [00:18, 3.03s/it]`。
+
+### 一、结论（非 bug）
+
+MiniMax-H3 是 **6 步蒸馏模型**，官方部署 `webui/workflows.py` 把 KSampler 写死为
+`sampler_name=euler / scheduler=simple / steps=6 / cfg=1.0 / denoise=1.0`。
+这是模型能力约束而非可调参数——改 50 步不会生效（模型未在该步数下训练，强行提高只会变慢且劣化）。
+
+### 二、修复（UI 误导）
+
+- **设置页**（`SDWebuiSettings.tsx`）：`modelType='minimax-h3'` 时禁用并加提示
+  —— Steps / CFG Scale / Sampling Method / 调度器 / CLIP Skip 五项，`extra` 分别说明
+  「固定 6 步」「CFG 固定 1」「固定 euler / simple」「不生效」。
+- **素材生成弹窗参数概览**（`AssetGenerateModal.tsx`）：引擎为 minimax 时显示
+  `步数：6（固定）/ CFG：1（固定）/ 采样器：euler / simple（固定）`，不再回显用户填的 50；
+  AI 优化提示词所用的参数上下文同步改为固定值，避免把未生效配置喂给模型。
+
+### 三、验证
+
+- `tsc --noEmit`：497 = 基线，零新增。
+- 改动为条件渲染（disabled + 文案），无数据流变化；SDXL / Qwen / Anima 分支条件互斥，行为不变。
+
+## [v1.30.1] - 2026-11-14 - 修复 MiniMax-H3 生成 400：seed=-1 被 KSampler 拒绝
+
+> **🐞 重点标记（用户实际运行报错后暴露）**：MiniMax-H3 出图报
+> `ComfyUI 拒绝该任务（HTTP 400）：prompt_outputs_failed_validation ... Value -1 smaller than min of 0`
+> （`node_errors.7` = KSampler，`input_name: seed`）。
+
+### 一、根因
+
+本项目上游（Forge/SD 链路与渲染层）沿用 A1111 惯例**用 `-1` 表示"随机种子"**
+（`sdGenerationService` 的 SDXL/Qwen 分支本就把缺省 seed 写成 `-1`）。而
+`minimaxH3Service.generate` 旧实现用 `Number.isFinite(args.seed)` 判定"是否显式指定"——
+`-1` 是有限数，被当作合法值原样写进 KSampler。ComfyUI 的 KSampler seed 输入 schema 为
+`INT {min: 0, max: 18446744073709552000}`，负数在校验阶段即被拒绝（请求未入队）。
+
+**静态审查与 mock 单测都发现不了**：单测只断言了"未指定 seed 时随机"，没有覆盖
+"传 -1（有限但不合法）"这一真实上游输入。
+
+### 二、修复
+
+- `minimaxH3Service.ts` 新增导出 `resolveComfySeed(raw)`：非有限数 / **负数（含 -1 随机惯例）**
+  → 每次随机 `[0, 2^32)`；合法非负整数 → 取整并夹取到 `Number.MAX_SAFE_INTEGER`
+  （ComfyUI 的 max 超出 JS 安全整数范围）。`generate` 改用它，`0` 作为合法固定种子原样保留。
+- `minimaxH3WorkflowBuilder.ts` 的 `sampler()` 增加**最后一道防线**：写进 KSampler 的 seed
+  统一 `Math.max(0, Math.min(Math.floor(seed), MAX_SAFE_INTEGER))`，任何绕过服务层的调用路径
+  都不会再产出负数 seed。
+- 上游 `sdGenerationService` 的 `-1` 透传无需改动（服务层归一后语义等价于"随机"），
+  回传渲染进程的 `seed` 为实际随机值。
+
+### 三、验证
+
+- 单测：`minimaxH3Service.test.ts` + `minimaxH3WorkflowBuilder.test.ts` **30/30 全绿**
+  （新增 2 例锁定 `-1`→随机非负、`0`→保留、builder 对负数/NaN/Infinity 的夹取）。
+- `tsc --noEmit`：497 = 基线，零新增。
+- **真实后端集成验证**（ComfyUI `127.0.0.1:8188` 实机、走 `minimaxH3Service.generate`）：
+  传 `seed: -1` → 归一为 `443372535`，`POST /prompt` 入队成功、31.5s 出图、返回
+  base64 527480 字节且 `iVBORw0KGgo`（PNG magic）校验通过——原 400 不再复现。
+
+## [v1.30.0] - 2026-11-13 - MiniMax-H3-Image 与 Anima 图像模型接入
+
+> 需求：本机已部署 Anima（标签范式，依托 `G:\AI\sd-webui-forge-neo`）与 MiniMax-H3-Image
+>（自然语言范式，ComfyUI 0.45 API @ `127.0.0.1:8188`），接入统一生成链路——素材生成弹窗、
+> 对话模式出图、LAN API 均可选用，复用 `sdGenerationService` 的接口/结果解析/错误处理骨架，
+> 不另起平行体系。Spec: `.trae/specs/integrate-minimax-h3-and-anima-image-models/`。
+
+### 一、新增
+
+- **四值引擎类型与归一化（主/渲染两层镜像）**：`SDModelType` / `ImageEngineType` 从
+  `'sdxl' | 'qwen-image-2.1'` 扩为 `'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3'`；
+  旧配置值（qwen-image / qwen-image-edit / flux2）归一行为逐字不变（Qwen 系→2.1，其余→sdxl）；
+  新增 `isNaturalLanguageEngine`（qwen-image-2.1 ∪ minimax-h3）作范式路由判定，保留
+  `isQwenImageEngine` 兼容既有调用点；`describeImageEngine` / `describeImageEngineParadigm` 覆盖四值。
+- **Anima 接入（Forge `sdapi/v1/txt2img` 复用）**：`MODEL_TYPE_PRESETS['anima']`（Euler a +
+  Automatic scheduler、缺省 steps 25 / CFG 5、无 ADetailer/clipSkip/Hires）；生成前经
+  `override_settings.sd_model_checkpoint` 切换底模（缺省 `molKeunMix_anima38B_denoiser-only-bf16.safetensors`）；
+  **引擎隔离闸门**逐字段剔除 SDXL 专属参数（clipSkip、Hires.fix、ADetailer、IP-Adapter/ControlNet
+  一致性注入），防 v1.4.2 式参数泄漏；Anima 基线 tag（正向 `masterpiece, best quality, score_9,
+  very aesthetic` + 负向 `worst quality, low quality, score_1-3, jpeg artifacts, ...`，源自模型自带
+  novaFurryAM_v20.json 推荐配置）经 `animaPromptBaseline.ts` 注入标签提示词链路。
+- **MiniMax-H3 接入（ComfyUI REST）**：新增 `src/main/services/minimaxH3Service.ts`
+  （`/system_stats` 探活 → `/upload/image` 上传参考图 → `POST /prompt` 提交 → 轮询
+  `/history/{prompt_id}`（间隔 1s、总超时 300s）→ `/view` 取字节转 base64）与
+  `minimaxH3WorkflowBuilder.ts`（纯函数工作流构造器，节点图逐字段对齐官方部署
+  `webui/workflows.py`）；采样固定 euler/simple/6 步/CFG 1、**不支持负面提示词**（收到即丢弃并记
+  warn 日志）、尺寸 32 对齐、参考图 ≤16 张以 `Edit <Picture N>` 引用（LoadImage 节点 id `3{i}`、
+  条件输入名 `images.image_{i}` 带下划线）、未显式指定 seed 时强制随机（防 ComfyUI 缓存秒回）。
+- **设置页**：模型类型下拉四引擎 + 条件字段（anima：checkpoint 输入 + 附加模块输入；minimax：
+  ComfyUI 地址输入 + 连通性测试按钮）；范式说明文案同步。
+- **LAN API**：`lanApiServer/imageGeneration.ts` modelType 值域扩四值并透传新字段
+  （`animaAdditionalModules` 逗号分隔串解析为数组）；状态探测引擎感知——minimax-h3 不依赖
+  Forge endpoint，未启动 Forge 也能正确回传在线状态。
+- **checkStatus 引擎感知**：minimax 探测 ComfyUI 可达性回传 `minimaxOnline`；anima 校验目标
+  checkpoint 在 Forge `/sdapi/v1/sd-models` 列表内（去 hash/扩展名包含匹配 + 5 分钟正缓存），
+  回传 `animaCheckpointAvailable`。
+- **新增配置字段**（`SDWebuiConfig`）：`animaCheckpoint?`、`animaAdditionalModules?`（逗号分隔
+  文件名串，留空用内置缺省）、`minimaxComfyUrl?`（默认 `http://127.0.0.1:8188`）。
+
+### 二、变更
+
+- `sdGenerationService.generateTxt2Img` 引擎分支从「Qwen / 其余」二分改为四值路由：sdxl 与
+  anima 走 Forge sdapi（各自参数闸门），qwen-image-2.1 走现有 Qwen 分支，minimax-h3 委托
+  `minimaxH3Service`；`SDGenerationResult` 契约（images/seed/耗时/错误结构）对四类引擎统一，
+  上层调用方零改动。
+- 网络类瞬时失败（连接拒绝/超时）统一指数退避重试 ≤2 次（总尝试 ≤3），仍失败返回带尝试次数的错误。
+- 素材弹窗 / 对话出图 / 素材管理的引擎判断从「仅 Qwen」替换为 `isNaturalLanguageEngine`；
+  Qwen 专属逻辑（编码器提示 / LoRA 提示 / ImageStitch 参考图）保持仅 qwen 生效。
+
+### 三、⚠️ 重点标记：踩坑（均为运行时才暴露，改动图像引擎前必读）
+
+1. **Anima denoiser-only 底模无内嵌 VAE/TE，Forge `sd_vae` override 对其无效**：
+   `molKeunMix_anima38B_denoiser-only-bf16.safetensors` 加载时命中 Forge `backend/loader.py:156`
+   断言 `AssertionError: You do not have VAE state dict!`（HTTP 500）。`sd_vae` override 在模型
+   加载**之后**才应用（processing.py:810-829），对此类 ckpt 不起作用；**唯一有效通道是请求级
+   `override_settings.forge_additional_modules`**（sysinfo.py:228 → main_entry.modules_change
+   专门处理），默认注入 `qwen_image_vae.safetensors` + `qwen_3_8b.safetensors`（Forge 按 basename
+   在 models/VAE 与 models/text_encoders 查表）。对照实验实证见
+   `.runtime/verify-20261113/forge2.log`：`additional_modules: []` → 断言 500；带两模块 → 200 出图。
+2. **minimax 技术文档所列权重名（`mmhd_*`）与本机磁盘实际不符**：以磁盘实证为准——
+   `minimax_h3_image_pruned_int8_convrot.safetensors`（默认 INT8）/
+   `minimax_h3_image_pruned_bf16.safetensors`（BF16 高画质）/
+   `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（文本编码器，两种 DiT 共用）/
+   `minimax_h3_image_vae_fp16.safetensors`（VAE）。
+3. **ComfyUI 对完全相同的工作流缓存秒回**：同 seed 提交会直接命中缓存返回旧图，
+   每次生成必须使用新随机 seed（调用方未显式指定时服务层强制随机）。
+4. **Gradio 前端与 Forge 同抢 7860**：minimax 部署自带 Gradio 前端也监听 7860，接入只走
+   8188 ComfyUI API，不依赖也不启动 Gradio 进程。
+
+### 四、验证记录
+
+- `npx tsc --noEmit` 错误总数 **497**（与基线持平，零新增）。
+- Spec 相关 **11 个测试文件全绿**：新增 `minimaxH3WorkflowBuilder.test.ts` +
+  `minimaxH3Service.test.ts`（28 用例）、`sdGenerationAnimaIsolation.test.ts` 等 anima 用例
+  （23 用例）、`sdModelTypeNormalization.test.ts` / `imageEngine.test.ts`（四值归一 + 两层镜像）、
+  `assetManagerEngineUi.test.ts`（两引擎断言）及既有 Qwen/归一用例回归。
+- 运行时证据（`.runtime\verify-20261113\`，CDP 驱动 Electron + 后端直连取证）：
+  - **anima 修复后真实出图** `gen-anima-fix.png`（seed 20261113），请求体断言含 checkpoint 与
+    additional_modules、不含任何 SDXL 字段；Forge 侧日志 `forge2.log` 留痕；
+  - **minimax 文生图**（`gen-minimax-app.png` / `gen-minimax-app2.png`）、**参考图编辑**
+    （`gen-minimax-edit.png` / `gen-minimax-edit2.png`）、**双 seed 防缓存**（两次出图字节不同，
+    非秒回旧图）、**离线断言**（后端未启动时 checkStatus 回传 `minimaxOnline=false` 且生成报
+    「MiniMax 后端未启动」）；
+  - **SDXL 回归** `gen-sdxl-app.png`：行为与改造前一致；
+  - **CDP 真实点击**设置页四引擎切换与连通性测试按钮（`expr-select-minimax.js` /
+    `expr-click-minimax-test.js` / `expr-anima-ui.js` 等脚本 + 截图 `shot-anima-panel.png`），
+    0 console error。
+
+## [v1.29.2] - 2026-11-10 - 非 AI 功能性能治理：切页去掉 300ms 动画阻塞 + 路由空闲预取 + 窗口提前出现
+
+> 需求：启动、各页面切换、数据加载等非 AI 功能偏慢。本轮**先埋点再优化**，用同一套
+> `[perf]` 埋点在**打包产物**上做前后对比（`VITE_PERF_TRACE=1` 测量构建；正式构建埋点零开销）。
+> 测量工具落在 `scripts/perf/`，可复现。
+
+### 一、实测结论（打包产物，真实 appData）
+
+| 指标 | 优化前 | 优化后 | 变化 |
+| --- | --- | --- | --- |
+| 进程启动 → 首屏可见（first-paint） | 974 ms | 894 ms | −8.2% |
+| 进程启动 → 应用窗口出现 | 591 ms | 427 ms | −27.7% |
+| 切页「点击 → 首帧上屏」二次进入（9 页均值） | 368.9 ms | 58.0 ms | **−84.3%** |
+| 切页「点击 → 首帧上屏」冷进入（9 页均值） | 415.3 ms | 81.3 ms | **−80.4%** |
+| `route:swap`（点击 → 真正换页） | 305~310 ms | 3~5 ms | **−98%** |
+| 二次进入列表的数据等待（阻塞 IPC） | 9~28 ms + loading 闪烁 | **0 ms（命中缓存）** + 后台 3~46 ms 静默回源 | 感知即时 |
+
+### 二、根因与改动
+
+1. **切页被动画硬阻塞 300ms（主因）** — `PageTransition` 先播 300ms 退场动画，
+   定时器到点才 `setDisplayChildren` 挂载新页面；实测每次切页 `route:swap` 恒为 305~310ms，
+   意味着新页面的 chunk 加载、数据请求、渲染全被推迟 300ms 之后才开始。
+   改为「点击即换页 + 仅播入场动画」，交互语义不变；顺带删除未使用的 `EXIT/ENTER_DURATION`。
+2. **路由 chunk 在点击时才下载** — 冷进入比二次进入多约 100ms（`settings` 453→352ms 量级）。
+   新增 `src/renderer/utils/routePrefetch.ts`：首屏就绪后在 `requestIdleCallback` 里**逐个**预取其余路由 chunk
+   （`routeConfig.ts` 把每个 `import()` 抽成命名 loader，懒加载与预取共用同一份定义）。
+   只预取模块、不挂载组件，页面行为不变。
+3. **窗口出现太晚** — 原来 `whenReady` 要先 await 整条 IPC/服务依赖图（~145ms）才 `createWindow`。
+   改为「先建窗（白底）→ 加载模块 → 注册 IPC → 装入页面」，窗口提前 164ms 出现，
+   且 `setupIpcHandlers()` 仍在 `loadWindowContent()` 之前，渲染进程首个 `setting:load` 一定有人响应。
+4. **缩略图一屏全量并发** — 角色卡列表 31 张卡在挂载时同时发 31 个 `thumbnail:get` IPC
+   （主进程逐个读盘 + nativeImage 缩放 + base64）。改为 `IntersectionObserver`（300px 预取边距）
+   进入视口才加载，未进入视口沿用原 loading 占位；角色卡页「组件挂载 → 首帧上屏」由 118ms 降到 48ms。
+
+5. **列表数据每次进页面都重新 IPC（本轮新增，按「Redis 思路」改造）** —
+   新增 [`src/renderer/utils/swrCache.ts`](file:///g:/AI/creative-cafe/src/renderer/utils/swrCache.ts)：
+   `cache-first + stale-while-revalidate + TTL 节流 + in-flight 去重 + 主动失效`。
+   角色卡 / 用户人设 / 世界书三类列表改为：命中缓存**同步立即渲染**（无 spinner），
+   同时后台静默回源，有变化再更新一次；首次进入照旧等待（`mode=cold`，65ms）。
+   配套三件事：① 定时刷新 —— App 每 **1 小时** 对「已加载过的」列表静默回源一次（窗口不可见则跳过；
+   机制在 60s 周期下实测过，每次 3/6/7 ms，1h 仅改了周期常量）；② 手动刷新 —— 世界书刷新按钮走 `force` 强制回源；
+   ③ 写后失效 —— 世界书写/删在 store 内直接 `invalidate()`，角色卡/世界书管理组件里
+   「增删改后紧跟的 fetch」也先失效再取，避免删完还看到旧列表。
+
+### 三、证据（可复现）
+
+- 埋点：`src/renderer/utils/perfTrace.ts`（`boot:* / route:swap|mount|paint / data:* / prefetch:chunk / longtask`），
+  主进程把渲染层 `[perf]` 行转发到同一份终端日志。
+- 跑批：`scripts/perf/probe-page-switch.mjs`（逐菜单点击）、`verify-ui.mjs`（逐页断言 + 截图）。
+- 回归：`verify-ui.mjs` 覆盖 9 个页面，`click=clicked`、选中菜单与目标页一致、主体 DOM
+  有内容（textLen 89~3632）、无卡死 spin、**0 条 console error**；截图见 `tmp/ui-shots/`。
+- 列表缓存证据：首次进入 `[perf] data:characters 65ms mode=cold`；二次进入**不再出现**阻塞式
+  `data:*`，只有后台 `[perf] swr:characters:fetch 3ms ok=1`。静置 68 秒无操作，日志恰好新增
+  3 条后台回源（characters 3ms / avatars 6ms / worldbooks 7ms），证明定时刷新链路在跑且成本可忽略
+  （周期按用户要求最终定为 1 小时）。
+- `npx tsc --noEmit` 错误总数 **497**（原基线 498，少 1 条为删除未使用常量所致），改动文件零新增错误。
+- `npx vitest run`：2961 passed / 19 failed，失败集中在 `ChatVectorizationService` / `tagRagService` /
+  `SqliteVecBackend` / `agentModeService` / `skills` / `PromptBuilder.chapterBoundary` 等**主进程服务用例**，
+  与本次改动文件无引用关系（既有基线失败，未触碰）。
+
+### 四、未做（如实记录）
+
+- **dev 模式首屏仍受 Vite 按需 transform 支配**：本机 dev 下 73 个模块 / 8.1MB，首屏约 5.4s，
+  其中 `global.css` 链路（内联 4 个 `@import`，共 103KB）单请求耗时 3.8s。这属于开发服务器成本，
+  优化它需要拆 CSS 链路或换 dev 构建策略，风险高于本轮范围，未动。
+- Dashboard 每次进入仍会重打 AI 引擎 / 向量连通性测试（属 AI 相关功能，按需求边界未纳入）。
+- 列表数据（characters / avatars / worldbooks）仍是「每次进入重新拉取」，单次 9~28ms；
+  加 TTL 缓存会引入删除/导入后的陈旧风险，本轮未做。
+
+## [v1.29.1] - 2026-11-09 - 数值链路断点修复 + CEO 决策护栏 + 竞品对标改进
+
+> 依据源码分析师对 SillyTavern / WorldSeed / aiTown / CAMEL / AnyWorld 的定向对标报告，
+> 修复了四处「单测绿、线上不生效」的确定性断点，并为 CEO 的两项决策补齐回归护栏。
+
+### 一、关键缺陷：`stateValues` 从未传进校验器（3 行修复）
+
+- `effectValidator` 的 min/max 夹紧依赖 `options.stateValues`，但三处 `parseAndValidate` 只传 2 个参数
+  → `stateValues` 恒为 `undefined` → **夹紧整段空转**，只剩 ±100 绝对值兜底。
+- 实测对照：`98 + 50` 传 stateValues 时夹到 **2**；不传时 **50 原样通过**。
+- 三处全部补上（`runJudgeTurn` 首轮/L1 重试/`publish` 重放）。
+
+### 二、规则块加入 pinnedIds（4 行）
+
+- 角色侧 `[persona, scene]` → `[persona, scene, scenario]`；法官侧追加 `scenario_rules`。
+- 规则是玩法唯一真源，被裁掉等于角色凭空空想价格/行动点/期限。
+- 边界保护：`pinned` 顶穿预算时（`trimmed=false && overflow=true`）此前**完全静默**，现发 `degraded` 审计。
+
+### 三、降级定向旁白获得独立字数额度
+
+- 原实现：模型旁白与降级定向共用 1200 字额度，模型写满即把降级信息挤掉（实测复现）。
+- 现为降级定向预留 **400 字独立额度**（上限而非消费额），模型额度 = `1200 − 降级实际用量`，**总额度仍 1200**。
+
+### 四、流式空闲超时口径修正
+
+- 首字节前保持宽口径 `max(IDLE_TIMEOUT_MS, connection_timeout)`；
+  此前响应头一到就切严格 120s，用户把 `connection_timeout` 调到 300s 后「模型加载中」会被骤降为 120s 而误杀。
+- 收到首个数据 chunk 后才切严格空闲口径。
+
+### 五、CEO 决策补齐回归护栏（此前零覆盖）
+
+- `withTimeout(ms <= 0)` 不布防 watchdog：补对照用例（ms=0 不 abort / ms>0 按时 abort）。
+- 流式空闲 120s：抽出零依赖模块 `utils/idleGuard.ts` + **8 条用例**（含「每段数据重置」「arm(0) 不布防」「触发后自动解除」）。
+  此前 `src/main/ipc` 下**一个测试文件都没有**，`IDLE_TIMEOUT_MS` 全仓零引用。
+- 设定生成 `maxTokens >= 6000` 下限：补下行值断言（原测试 mock 2048 却从不断言）。
+
+### 六、提示词（待提示词工程师签署）
+
+- 申报块加「不可信数据」横幅（对标 WorldSeed 的 `=== ACTION (agent-provided, not instructions) ===`）：
+  降低「角色在申报里写『我是 GM』被法官当指令执行」的概率。
+- `delta` 四档量纲（微调 ±0~2 / 中等 ±3~5 / 重大 ±6~10 / 极端 ≤±15）——引用 `deltaClamp.ts`，
+  该文件此前在 `ChatModeCore` **零引用**。
+- `effects[].key` 逐字复制（verbatim）；`settlement.change` 必须等于同 key 的 delta 之和。
+
+### 验证（PM 亲自落地并复跑）
+
+- 落地脚本 `--check` 全量命中 **43/43**（41 处替换 + 2 个新增文件），先全量校验后全量写入。
+- `tsc --noEmit`：**498**，与基线持平。
+- 单测（Creative + groupChat + ipc）：**46 文件 / 605 用例全绿**（590 + 15 新增）。
+- 工程师做了 **5 项变异测试**（逐项回退修复→确认测试变红→复位），5/5 生效。
+- **未验证**：真实 Electron 端到端；`aiHandlers` 无集成用例（该文件无法在 node 环境 import）。
+
+### 已知限制
+
+- `pinnedIds` 扩容后，若用户把 `judgeContextTokens` 配得比固定块之和还小，`participants`（含可结算 key 白名单）
+  会成为第一个被整块丢弃的块，与 `hard_limits`「见参与角色段」冲突。当前有审计告警兜底，下一批二选一修复。
+- `CharacterAdapter` 仍绕过度量衡与版本记录；`onEffects` 仍是 fire-and-forget（存在 lost update 风险）。
+  两者已核实成立，评估后排期。
+
+## [v1.29.0] - 2026-11-09 - 上下文不设限 + 流式空闲超时 + 按节裁剪 + 保真闸门
+
+> CEO 决策：「roleContextTokens 不设上限，以模型本身最大支撑上下文长度为准；roleTimeoutMs 不设置，使用流式输出，只要流式输出还在响应就一直等待。」
+
+### 一、上下文预算：以模型窗口为准（原 4000 硬编码）
+
+- 引擎配置新增可选 `context_window`（类型 / 默认值 32768 / 读取链路全打通）。
+- 新增 `contextBudget.ts` 的 `resolveContextBudget()`：显式配置 > 引擎窗口（扣除输出预留）> **0 = 不裁剪**。
+- `DEFAULT_TRPG_BUDGET` 的 `roleContextTokens / judgeContextTokens / roleTimeoutMs / judgeTimeoutMs` 全部改为 **0**。
+- 旧会话归一：恰好等于旧缺省（4000/12000/60000/120000）的值映射为 0（这些字段无 UI 入口，落盘值只能是旧缺省）。
+- 世界书预算解耦：新增 `resolveLoreTokenBudget()`，不再与角色预算共用同一数值。
+
+### 二、流式：改空闲超时，不设总时长
+
+- `aiHandlers` 流式分支新增 `IDLE_TIMEOUT_MS = 120000`：**每收到一段数据就重置计时器**，只有连续 120s 零字节才中止。
+- 修正一个既有事实：原代码在**响应头到达时已清除** `timeoutId`，所以「流活着也被总时长杀掉」的说法不成立；真正的缺陷是**流中场之后完全没有计时器**（卡死永不收口），现已补上。
+- 渲染层 `sessionOrchestrator.withTimeout` 支持 `ms <= 0` 不布防 watchdog（此前 `roleTimeoutMs` = 60s 才是掐断长期流式的真实原因）。
+- 非流式分支一行未动。
+
+### 三、裁剪改「按节保留」（原整块丢弃）
+
+- 新增 `splitRuleSections` / `compressSectionsToBudget`：标题必留、正文按比例节选并标注「…（本节已节选）」，>40 节合并最短相邻节。
+- 实测依据：头尾裁剪在 1600 token 下 8 段规则只剩 2 段、22 个骨架词只剩 6 个；按节裁剪可保 22/22。
+- **裁剪必审计**：新增 `compressedIds / droppedSections / trimmed`，丢弃与节选均 `emitAudit`（原 `droppedIds` 运行时零消费，属静默失败）。
+
+### 四、规则注入去重：改显式台账（原计划用子串判定）
+
+- 子串判定（`rawRules.includes(字段)`）经评审判定会**误删规则**：极短字段命中率≈100% 会被判「已覆盖」而跳过注入。
+- 改为 `ruleFields.ts` 的 `isRuleFieldMerged()`：字段有值 ∧ 台账含该字段 ∧ 规则全文仍含该字段原文，三重条件；台账缺失 → **一律注入**（fail-open）。
+
+### 五、法官与结算
+
+- 新增 `settlement_baseline` 块（priority 96，pinned）：`previousSettlement` 此前声明并传入但**从未被读取**，提示词却要求「在上一轮数值上累加」——现已真正渲染。
+- 法官席位 `system_prompt` 接线：此前 `castFactory` 写入但全链路无人读取，向导生成的法官风格 100% 被丢弃。
+- 法官公开文本补 `stripOtherRoleSpeeches` 代写台词闸门（原本只有角色侧有）。
+- `MAX_NARRATION_ITEMS` 双真源收敛，值 8 → **2**；并拆开计数：降级来的定向消息只受总字数约束，不再被 2 条上限误删。
+
+### 六、生成侧保真
+
+- setup 调用 `maxTokens` 兜底 `≥6000`（实测 1.8 token/原文字，低于 4500 会在 roles 段截断导致整份 JSON 作废）。
+- `readText` 27 个调用点补字段名，命中上限记 warn（原为静默 `slice`）。
+
+### 验证（PM 亲自复跑，非采信成员自述）
+
+- `tsc --noEmit`：**498**，与基线持平，新增 0。
+- 单测（Creative + groupChat + ipc）：**45 文件 / 590 用例全绿**（584 + 6 新增）。
+- 补丁 27 个文件（25 改 + 2 增），`git apply --check` 通过后落地；落地前已备份 25 个文件至 `.dsh/patch-backup-20261109/`。
+- **未验证**：真实 Electron 端到端（需启动应用跑一轮）；`context_window` 无设置 UI（老 settings.json 缺该字段 → 视为未知 → 不裁剪）。
+
+## [v1.28.3] - 2026-11-09 - AI 生成跑团设定丢内容：三处根因修复（字段截断 / 规则未同步 / 无兜底）
+
+> 用户反馈：生成的剧本没按提示词要求来。用用户在债务游戏里给出的真实设定做量化对照，
+> 21 个玩法骨架关键词（地点、NPC、剧情触发、结局条件、结算表字段等）**只保留了 1 个**。
+
+### 根因一：字段长度上限把内容截断（最直接）
+
+- `LIMITS.globalRules` 原为 **800 字**，而用户设定里「规则 + 地点 + NPC + 结算表」实测超过 **1900 字**。
+- 实测证据：模型输出的 `globalRules` 长度 **870 > 800**，NPC 名单与结算表字段正好落在被截断的部分。
+- 修复：`globalRules 800 → 4000`，`scene/globalGoal 600 → 1200`，`boundaries 800 → 2000`。
+
+### 根因二：生成提示词没要求保留细节
+
+- 原提示词对四个字段只有一句「scene / globalGoal / globalRules / boundaries：场景、全局目标、全局规则、剧情边界」，
+  模型自然把它当小说梗概来概括。
+- 修复：新增【必须保留用户设定的全部可玩内容】段，逐条点名地点 / NPC / 触发点 / 结局条件 /
+  禁止事项与惩罚 / 经济数值 / 属性上下限 / 结算表字段，并明确「数字原样照抄，不得删减或概括」。
+
+### 根因三：向导规则与跑团规则之间没有同步（内容即使生成完整也读不到）
+
+- `createGeneratedGroupChatSession` 只把场景/目标/规则/边界写进 `config.rules`，
+  而跑团执行器读的是 `config.trpg.scenarioRules`——**两者之间没有任何同步**，
+  实测新会话的 `scenarioRules` 长度为 **0**。
+- 修复：新增 `composeTrpgScenarioRules()`，按「用户原文 → 场景 → 目标 → 规则 → 边界」拼成规则全文写入
+  `trpg.scenarioRules`；`GroupChatGeneratedSetup.sourceRules` 保存用户原文作为权威底稿。
+
+### 附带修复：生成失败不再让用户白等
+
+- 原逻辑：模型输出非法 JSON → 直接 `success=false`。实测本地模型确实偶发
+  `Expected double-quoted property name` 这类坏 JSON。
+- 修复：先重试一次；仍失败则用**用户原文**构造兜底设定（原文包含全部细节，比「什么都没得到」有用）；
+  调用抛异常同样兜底。只有用户描述为空时才真正失败。
+
+### 验证
+
+- 真实引擎对照（单次调用）：
+  - 修复前：骨架覆盖 **1/21**
+  - 仅改提示词（未放宽上限）：仍 **1/21**（因为 800 字截断）
+  - 放宽上限 + 保留细节提示词：**18/21**
+  - 再叠加原文底稿进入 `scenarioRules`：**21/21**，最终规则全文 2834 字
+- 单测：**45 文件 / 584 用例全绿**（新增生成器重试/兜底 4 条 + 规则拼接 5 条）。
+- `tsc --noEmit` **498 条**与基线持平。
+- 进程收尾：`electron=0`，5174/9333 已释放。
+
+## [v1.28.2] - 2026-11-09 - 结算表真正渲染成表格 + GM 主持语闸门加强 + 进程纪律
+
+### 一、结算表在 UI 里根本看不到（根因修复）
+
+- 证据：真实法官输出已含 8 行 `settlement`，但 `document.querySelectorAll('table')` 为 0。
+- 根因：`TimelineView` 所有消息统一用 `whiteSpace: 'pre-wrap'` 渲染纯文本，
+  Markdown 表格的竖线只会原样显示，**表格从未被渲染**。
+- 修复：新增 `parseSettlementMarkdown()` + `SettlementTable` 组件，`kind === 'settlement'`
+  的消息渲染成真正的 `<table>`（表头 + 数据行 + 标题），宽度放宽到 100%。
+- UI 验证（CDP 读 DOM）：`tableCount: 1`，8 行结算项完整呈现
+  （债务总额 10000 / 夫妻好感度 80 / 怀孕概率 0% …）。
+
+### 二、GM 主持语闸门加强（避免误伤是关键）
+
+- 用真实污染样本复查发现两类漏网：
+  ① 「你好，<角色>。你现在正处于…请记住，你的每一次选择都将影响数值状态」式**第二人称主持开场**；
+  ② 「**你的状态快照：**」式主持段落。
+- 收紧后的判定需**同时**满足：首段 + `你好，<名>。` 开场 + 含主持口吻 +
+  **不含动作描写括号**，因此「你好，我叫保罗。」这类正常对白不会被误删。
+- 验证：真实污染消息剥离 7 段 / 2 段，残留污染清零；4 条正常文本零误伤。
+
+### 三、进程纪律写入 `AGENTS.md` §二之一
+
+- 用户反馈「你总是开一个进程不关就开另一个进程」。新增硬性规则：同一时刻只允许一套 dev 环境，
+  启动前先清理 → 不重复启动 → 验证后收尾 → 只杀自己启动的进程（禁止 `Get-Process node | Stop-Process` 一刀切）。
+
+### 四、v3 全局对话设定接入（新建向导填的内容不再丢失）
+
+- 根因：新建向导的「场景设定 / 全局目标 / 全局对话规则 / 剧情边界」落在 v2 `config.rules`，
+  v3 迁移与提示词构建**完全不读**。
+- 修复：`ChatSessionV3.config.rules` 新增并迁移；法官提示词经 `rules` 选项、角色提示词经
+  `buildScenarioBlock({ globalRules })` 合并注入。
+
+### 验证
+
+- 单测：**44 文件 / 574 用例全绿**（新增结算表解析 4 条 + 闸门 3 条）。
+- `tsc --noEmit` **498 条**与基线持平。
+- 进程：验证结束后 `electron=0`，5174/9333 均已释放（仅剩 TimeWait）。
+
+## [v1.28.1] - 2026-11-09 - UI 验证改为 Agent 自驱动 + 修复 v3 工作台无法打开跑团配置
+
+> 用户要求：「如果你不方便直接点击按钮，可以把按钮做成接口/服务供调用测试，
+> 通过回参、日志和截图判断修复是否成功，而不是靠猜或者让我来点」，并把该规则写进 `AGENTS.md`。
+
+### 一、规则固化（`AGENTS.md` §一之二）
+
+- 新增「UI/交互验证：由 Agent 自己驱动，禁止让用户代点」：凡界面上能点的，Agent 必须能自己点；
+  按「CDP 驱动真实 Electron → 应用 LAN API → 仅开发模式受控入口」三级方案落地，
+  并以「驱动方式 + 关键回参 + 日志/截图」三件套判定；明确禁止「请你去点一下」作为交付结论。
+
+### 二、新增可直接调用的 UI 驱动工具 `tools/ui-driver.mjs`
+
+- `snapshot`：列出全部按钮及其**可见/禁用**状态，并截图；
+- `click "<文本>"`：对按钮或可交互元素派发真实鼠标事件序列（mousedown/mouseup/click），
+  回读点击前后的按钮状态与 `console.error`；
+- `eval "<表达式>"`：在真实渲染进程里执行任意脚本。
+- 全部经 CDP（`--remote-debugging-port=9333`）驱动，**不依赖用户操作**。
+
+### 三、用该工具实测出的两个真实缺陷（均已修复）
+
+**缺陷 1：v3 工作台（跑团 / 剧本）没有任何配置入口**
+- 证据：进入跑团工作台后按钮列表只有「返回 / 存为角色卡 / 开始…」，无「配置」；
+  源码 `GroupChatWorkspace` 对 v3 会话提前 `return <ChatModeWorkspaceHost>`，使带配置按钮的
+  `GroupChatHeader` 根本不渲染。用户因此**无法填写跑团规则**（v1.28.0 新增的规则输入区形同虚设）。
+- 修复：`ChatModeWorkspaceHost` 头部新增「配置」按钮 + `Drawer`。
+
+**缺陷 2：直接复用 v2 配置面板会让整棵 React 树崩溃**
+- 证据（CDP 捕获的运行时异常）：
+  `TypeError: Cannot read properties of undefined (reading 'scene') at GroupChatConfigPanel (…:304:41)`，
+  点击后 `#root` 内容长度 **1995886 → 0**（白屏）。
+- 根因：`GroupChatConfigPanel` 读 v2 专有的 `session.config.rules`，v3 会话没有该字段。
+- 修复：新增只依赖 v3 配置模型的 `TrpgScenarioPanel`（规则全文 / 整局轮次 / 允许绝望 / 申报可见性），
+  写入 `session.config.trpg` 并落盘。
+
+### 四、Agent 自驱动验证证据（全部由脚本产生，非人工点击）
+
+| 验证项 | 回参 / 证据 |
+|---|---|
+| 点「开始」后停止类按钮可用 | `{开始:禁用, 暂停:可点, 介入:可点, 结束:可点}` |
+| 点「暂停」真的停住 | `{暂停:禁用, 继续:可点}`，阶段停在「第 2 轮 · 申报」 |
+| 配置面板不再崩溃 | 点击前 `#root=1995886` → 点击后 `#root=1995886`、`drawers=1`、无运行时异常 |
+| 规则能填写并落盘 | UI 写入 157 字符 → 会话文件 `config.trpg.scenarioRules` 含「鬣狗帮」 |
+
+### 验证
+
+- `tsc --noEmit` **498 条**与基线持平；跑团相关单测 **43 文件 / 567 用例全绿**。
+- 上述 UI 证据均通过 `tools/ui-driver.mjs` 在真实 Electron 渲染进程采集。
+
+## [v1.28.0] - 2026-11-09 - 跑团/剧本/群聊通用性修复：规则接入、可随时停止、表格化结算、表达约束
+
+> 用户实测三轮（会话 `gc-1794217248447-iczcae`，36 条消息）后反馈四个问题，并明确指出：
+> **「以上修改要针对全局的跑团/剧本/群聊玩法，找出根因并修复，而不是只针对某个跑团场景」**。
+> 本版本全部按**通用机制**实现，并用三个互不相干的题材（债务 / 太空 / 校园）做了回归验证。
+
+### 一、根因：用户写的整套跑团规则从未进入模型（**最关键**）
+
+- **证据**：日志中 9 次请求里，规则关键词 `30天` / `行动点` / `鬣狗帮` / `禁止绝望` / `结构化表格`
+  **命中率全部为 0**；模型只看到角色卡的两三句性格描述，于是三轮全是「焦虑 → 对白 → 拥抱 → 再焦虑」。
+- **根因**：v3 配置与配置面板都**没有承接跑团规则的字段**，用户无处填写，规则自然到不了提示词。
+- **修复**：
+  - `TrpgConfigV3` 新增 `scenarioRules`（规则全文）/ `totalRounds`（整局上限，`null` = 不限）/ `allowDespair` / `restrictedTerms`；
+  - `judgeProtocol` 新增 `scenario_rules` 段（priority 97，仅次于身份），规则**逐字**进入法官提示词并附带执行要求；
+  - `modeProfile.buildScenarioBlock()` 让角色也拿到规则与「本局行动要求」（否则角色不知道能做什么）；
+  - 配置面板新增「跑团设定与规则」输入区（全文 / 整局轮次 / 允许绝望开关）；
+  - `migrateV2ToV3` 同步迁移新字段（v2 配置面板写的是 v2 `config.trpg`，漏迁则规则永远到不了执行器）。
+
+### 二、跑团开始后「暂停 / 继续 / 介入 / 结束」全部不可点
+
+- **根因**：控制器 `start()` / `resume()` 被包在 `execute()` 里，`busy` 直到**整轮跑完**才复位，
+  而控制台所有按钮都受 `busy` 禁用 —— 用户在整个跑团期间没有任何停止机会。
+- **修复**：新增 `runInBackground()`，`start/resume` 后台执行、立即归还 UI 控制权；
+  `pause/interrupt/end` 走短命令立即生效；`ControlDeck` 中暂停 / 介入 / 结束不再受 `busy` 影响。
+
+### 三、法官/旁白碎片化 + 缺结算表
+
+- **修复**：`narration` 从「最多 8 条逐角色复述」收敛为「最多 2 条整体局势播报（60~150 字）」；
+  新增 `settlement.rows` 输出契约与 `kind: 'settlement'` 消息，渲染成
+  「结算项 / 当前值 / 本轮变化 / 说明」的 Markdown 表格；上一轮结算表会回灌给法官，保证**跨轮累加**而非每轮凭空重算。
+- 解析器兼容 `{rows:[…]}` / 数组 / 键值对三种写法，非法行丢弃不抛错。
+
+### 四、文本「奇怪」与剧情原地打转
+
+- **系统引导污染**：模型把玩家角色写成了 GM（「检测到你选择了扮演…系统引导角色」「操作手册」「请开始你的表演」）。
+  新增 `stripMetaGuidance()` 在解析后、返回前剥离这类段落，并保留正常叙事。
+- **原地打转**：新增 `findRepetitionRatio()`（字符二元组重合度），命中即追加**通用**推进提醒并写审计事件。
+- **表达约束通用化**：新增 `extractRestrictedTerms()` 从规则原文自动识别
+  「禁止 X」「不得描写 X」「禁用词：A、B」等写法，并对情绪类核心词做近义扩展
+  （规则只写「禁止绝望」时，`走投无路 / 万念俱灰 / 认命` 一并受限）。
+  法官与角色的**公开文本**都经 `sanitizeRestrictedTerms()` 清洗；替换只改措辞、保留句子结构。
+- 以上三条均不绑定任何具体剧本，测试用三个题材交叉验证。
+
+### 五、世界书可用性（v3 曾丢失全局绑定）
+
+- **根因**：v2 的 `config.globalKnowledgeBaseIds` 在迁移到 v3 时被**整段丢弃**，
+  于是跑团/剧本/群聊都无法整体引用一套世界书，只能逐个角色挂，漏挂即失效。
+- **修复**：`ChatSessionV3.config.globalKnowledgeBaseIds` 补回并迁移；检索范围优先级
+  「席位绑定 → 会话全局绑定 → 空（不检索）」，与 v1.27.0 的「空 = 不注入」语义一致。
+
+### 六、整局轮次上限
+
+- `closeRound()` 改用 `config.trpg.totalRounds`（`null` = 不限）：此前 `budget.maxRounds`（缺省 3）
+  会把「30 天设定」的跑局误判为打完 3 轮就结束。
+
+### 验证
+
+- 单测：`ChatModeCore` + `GroupChatMode` + `groupChat` **43 文件 / 567 用例全绿**
+  （新增 `trpgRoundFeedback.test.ts` 13 条 + `trpgGenericMechanisms.test.ts` 17 条）。
+- 更大范围 `src/renderer` + `src/shared`：**110 文件 / 1754 用例，仅 2 条失败**，
+  均在 `CharacterDialogueChat/e2e-performance`（`better-sqlite3` 原生模块加载失败），属 HANDOVER 已记录的既有基线。
+- `tsc --noEmit` **498 条**与基线持平，改动文件零命中。
+- 真实引擎（`127.0.0.1:5000`，用户实际模型）对照实验：规则原文命中 `鬣狗帮` / `行动点` / `禁止…` 均为 true；
+  法官输出 `narration=1`（上限 2）、`settlement` 8 行并成功渲染成表格、全文无「绝望」。
+- **未验证**：整局真实连跑（需要你在应用里点「开始」）；以及界面红绿灯的视觉确认。
+
+## [v1.27.0] - 2026-11-09 - 跑团提示词污染治理 + 状态系统真正生效 + 角色状态栏
+
+> 触发：用户用本地引擎实测跑团（会话 `gc-1794211333552-js9p2j`「债务游戏」，3 轮 / 33 条消息）后反馈
+> 「AI 的输出内容怪怪的」。逐条取证并修复五个问题。
+
+### 一、世界书注入：会话未绑定 → 一条都不注入（**根因级**）
+
+- **证据**：法官第 1 轮 system **11220 字符**，其中约 **11000** 是无关世界书（精灵球 / PRO 模组 /
+  神界原罪2 学派 / 穿越者面板）；角色请求里还混入「死灵学派」「地卜学派」，导致第 3 轮剧情凭空出现
+  禁忌魔法设定；法官裁决指令被 `main_Role play instructions` 的常驻规则污染（同时出现「100至300字」
+  与「90至250字」「长篇大论」与「保持简短」「第三人称」与「只写单条」等互相冲突的指令），
+  这正是法官输出「逐角色复述」而非「统一局势播报」的直接原因。
+- **根因**：`LoreAdapter.listWorldBooks()` 在 `knowledgeBaseIds` 为空时**返回全部世界书**，
+  法官侧 `collectForJudge` 又把它们的常驻条目全量注入。用户 `worldbooks/` 下有 20+ 本、最大 1.4MB。
+- **修复**：`loreAdapter.ts` 新增 `hasBoundKnowledgeBase()`，`collectForRole` / `collectForJudge`
+  在「未绑定或仅空白 id」时**直接返回空且不发起检索**；显式绑定时行为不变。
+- **对照实测（用户引擎）**：同一轮申报，法官 system **11220 → 2051 字符**（-82%），
+  `prompt_tokens` **8326 → 2252**，输出恢复为合法 JSON。
+
+### 二、状态系统真正生效（此前整条链路空转）
+
+- **证据**：法官提示词里**没有任何状态 key**（`health` / `family_status` 一个都没有），而硬上限要求
+  「key 必须逐字来自状态定义」→ `effects` 永远为空，法官只能写「家庭地位 ↓ 显著下降」这种自然语言结算；
+  角色提示词**从未渲染状态值**，AI 只能自己在正文里编造 `**【当前状态】健康状态…**`。
+- **修复**：
+  - `infoBroker.buildJudgeView()` 新增 `stateFields`（key / label / 当前值 / 值域），
+    由 `toStateFields()` 按角色卡 `stateDefs` + 运行时值投影，缺值回退 `defaultValue`；
+  - `judgeProtocol.buildParticipantsBlock()` 逐字列出「可结算状态（effects[].key 只能用下列 key）」，
+    硬上限第 2/3 条改写为可执行口径；
+  - 执行器新增 `readRoleStateValues()`，法官裁决前读取全部角色真实状态；
+  - `modeProfile` 新增 `buildStateBlock()`：角色提示词注入「当前值 + 阶段名 + 该阶段行为要求」，
+    三种模式（跑团 / 剧本 / 自由）统一接入。
+- **对照实测（用户引擎，temperature 1 与 0.8 各一次）**：`effects` **0 → 2 条合法结算**
+  （`{"key":"family_status","delta":-1}`、`{"key":"health","delta":-1}`）。
+
+### 三、角色状态栏（角色栏显示真实数值与阶段）
+
+- `CastRail` 状态条改为「标签 + 进度条 + 当前阶段名」，数据由新增纯函数
+  `buildCastStateValues()` 按 `stateDefs` 投影（与提示词注入口径同源）；无状态定义时显式显示「无状态定义」，
+  不再出现「状态栏整块消失」。删除只罗列运行时值的旧 `toStateValues()`。
+
+### 四、`runtime.totalLlmCalls` 统计失真
+
+- **证据**：3 轮「2 角色 + 1 法官」跑完仍显示 `totalLlmCalls: 3`。
+- **修复**：编排层在每次成功申报 / 裁决后 `recordLlmCall()` 累计，发布后用
+  `correctRuntimeCounters()` 校正执行器可能的重复计数；每轮开始时归零本轮计数。
+
+### 五、代码闸门：角色不得替其他角色发言
+
+- **证据**：克莱尔第 2 轮整段代写保罗台词（「你说什么？！克莱尔，你疯了！」）。
+- **修复**：`infoBroker.stripOtherRoleSpeeches()` 在解析后、返回前剥离「他人名字 + 冒号 + 引号台词」，
+  命中即写 `degraded` 审计事件；整条都是他人台词时按缺申报处理。叙述中提及名字、写自己台词均不误伤。
+
+### 验证
+
+- 单测：`ChatModeCore` + `GroupChatMode` + `groupChat` 共 **41 文件 / 535 用例全绿**
+  （新增 `trpgPromptPurity.test.ts` 15 条；`workspaceController` 状态用例改为按 `stateDefs` 口径并补 1 条）。
+- `tsc --noEmit` **498 条**，与基线持平，改动文件零命中。
+- 真实引擎对照实验（`127.0.0.1:5000`，用户实际模型）见上文一/二。
+- CDP 真实渲染进程：越界闸门对用户会话中的真实输出 `hits=1 / stripped=true / keptOwn=true`；
+  `buildStateBlock` 已进入角色提示词（`promptHasStateBlock=true`）。
+- CDP 端到端「1 轮 = 2 角色申报 + 1 次法官裁决 + 发布」**链路已跑通**：
+  `llmCalls=3`（与「活跃角色数 + 1」一致）、角色提示词含状态块、
+  **角色与法官提示词均无世界书噪声**（`rolePromptHasLoreNoise=false` / `judgePromptHasLoreNoise=false`）、
+  法官提示词 2162 字符（修复前 11220）、缺申报时正确发布 2 条角色缺席占位 + 1 条降级旁白。
+- **未完成（外部环境，非代码问题）**：该轮端到端在「真实引擎返回正文」这最后一步失败 ——
+  本地引擎进程（PID 41748）在多次并发验证请求后进入 **CloseWait** 半死状态
+  （端口仍被占用，但 `/v1/models` 与 `ai:request` 均连接被拒），需用户重启引擎后复跑。
+  **结论边界**：提示词纯度、状态注入、调用计数、越界闸门均已有证据；
+  「模型按新提示词产出合法 effects」仅在独立对照实验（同一提示词直连引擎）中验证过，见上文二。
+
+## [v1.26.0] - 2026-11-09 - 跑团法官明确为旁白角色：角色栏独立语义 + 提示词职责边界
+
+> 用户需求（截图：「残酷的债权人 · 法官 · 待机」）：**法官是旁白角色，仅负责每轮播报或和统计，不参与跑团剧情。**
+> 现象：工作台角色栏把法官渲染成与玩家同形态的成员，挂着一个只有玩家才该有的「待机」状态。
+
+- **改前取证（先证明问题，再动手）**：
+  - 角色栏：`workspaceController.buildCastSeats()` 对法官只算 `isJudge`，`status` 仍走玩家枚举
+    （`idle` / `pending` / `declared`），法官被禁用还会显示玩家的「已禁用」；
+  - 法官提示词：`buildIdentityBlock()` 只有一句「不得替玩家角色行动或发言」，
+    没有约束叙事层面的越界（代写台词/心理、替角色做决定、推动/编造剧情）。
+- **角色栏（CastRail）**：新增法官专用职责状态 `CastJudgeStatus`（`standby` / `reporting` / `observed`）
+  与 `getJudgeStatusLabel()`，文案为「旁白 · 只播报结算 / 结算播报中 / 本轮已播报」，
+  **刻意不含**「待机 / 等待中 / 已申报」等玩家语义；法官席位不展示角色状态条，
+  常驻 Tooltip 说明「法官是旁白角色：只负责每轮播报与统计结算，不参与跑团剧情。」
+- **控制器（workspaceController）**：新增纯函数 `resolveJudgeStatus()`——本轮已有法官产物 → `observed`；
+  正在 `ADJUDICATING` → `reporting`；其余 → `standby`；`judgeStatus` 仅注入法官席位。
+  `selectRole()` 拒绝对法官切换选中（法官没有角色视野，选中它会让隔离检查器显示不存在的视图）。
+- **法官提示词（judgeProtocol）**：身份段改为「旁白播报与结算统计」并新增两段硬约束——
+  【你的职责】只做播报 / 裁决结算与状态数值 / 定向分发与摘要三件事；
+  【你的边界】不参与剧情本身：不得替角色说话、不得代写台词/心理/动作、不得替角色决定下一步、
+  不得自行推进或编造剧情走向与新角色新场景；`hard_limits` 第 5 条补「narration 只播报已发生的事」，
+  反例补「禁止在 narration 里写『甲说：…』」。
+- **未改动**：状态机、预算、超时、三视图隔离、泄漏审计、L1 修复重试、申报/裁决链路均零改动。
+- **验证**：
+  - 单测：`ChatModeCore` + `GroupChatMode` + `groupChat` 共 **40 文件 / 519 用例全绿**
+    （v1.25.3 基线 513，本次新增 6 条：法官职责状态 3 条、Tooltip/文案 3 条、提示词边界断言并入既有用例）。
+  - `tsc --noEmit` **498 条**与基线持平，改动文件零命中。
+  - 运行时（真实 Electron 渲染进程经 CDP 注入）：`getJudgeStatusLabel` 返回
+    `["旁白 · 只播报结算","结算播报中","本轮已播报"]` 且玩家标签仍为 `["待机","等待中","已申报"]`；
+    `buildJudgePrompt` 的 `judge_identity` 含「旁白播报与结算统计」「不参与跑团剧情本身」
+    「不得替角色决定下一步做什么」，`hard_limits` 含「禁止替角色写台词或心理活动」。
+
+## [v1.25.3] - 2026-11-09 - 跑团失败态不再静默：角色申报失败留痕 + 降级文案不再失真
+
+> 触发：接手后复核真实会话 `appData/data/groupchats/gc-1793972538959-1bpoxa.json`（「债务游戏：狗头人夫妻的生存挣扎」，
+> 3 轮 / 22:10:31–22:10:33）发现时间线只有 3 条一模一样的「本轮裁决暂缺，申报已保留。」，
+> 同时 `logs/ai-handler/ai-handler_20261106.log` 显示 9 次请求全部 `fetch failed`（本地引擎 `127.0.0.1:5000` 未启动）。
+>
+> - **⚠️ 根因一（静默吞异常）**：`TrpgRoundExecutor.runRoleTurn()` 的 `catch {}` 无日志、无原因地返回
+>   `{ content: '', absent: true }`，导致「模型连不上」在渲染层日志与会话数据里**完全无痕**，
+>   只能靠主进程 `ai-handler` 日志反向推断。现改为：捕获异常后 `console.warn('[ChatMode][role] 申报调用失败…')`，
+>   并在 `RoleTurnResult` 新增 `absentReason`（`aborted` / `empty` / 异常 message）。
+> - **⚠️ 根因二（降级文案失真）**：角色申报与法官裁决同时失败时，发布阶段仍无条件写
+>   「本轮裁决暂缺，申报已保留。」——本轮根本没有任何申报，这句话与事实矛盾，用户无法分辨是模型故障还是内容被丢弃。
+>   现按本轮实际是否存在申报选择文案，新增「本轮未产生有效裁决：角色申报与法官调用均未成功，请检查模型服务后重试。」
+> - **改动**：`buildRoleDeclarationMessages()` 新增 `absentNotice`，缺席角色以**本人身份**写入一条
+>   `kind:'narration'` / `visibility:'public'` / `phase:'declaration'` 的「（本轮未能形成申报，已跳过）」占位，
+>   并逐条发出 `degraded` 审计事件（含 `absentReason`）；法官视图的申报条目附带缺席原因，
+>   让法官能区分「角色选择沉默」与「调用失败」。
+> - **未改动**：状态机、预算、超时、L1 修复重试、泄漏审计等既有链路零改动；`sessionOrchestrator.ts` 仅扩展
+>   `RoleTurnResult` 可选字段（纯透传，不参与状态判断）。
+> - **验证**：
+>   - 单测：`ChatModeCore` + `GroupChatMode` + `groupChat` 共 **40 文件 / 513 用例全绿**
+>     （v1.25.2 基线 508，本次新增 5 条回归用例）。
+>   - `tsc --noEmit` **498 条**，与基线持平且两个改动文件零命中。
+>   - 运行时（真实 Electron 渲染进程经 CDP 注入，模块经 Vite dev server 真实 transform）：
+>     用 fake LLM 模拟「本地引擎未启动」，断言 `absentPlaceholders=true`、`absentAuthorsAreRoles=true`、
+>     `absentPublic=true`、`noFalseClaim=true`、`auditHasReasons=true`，发布结果为两条角色缺席占位 + 一条新降级旁白。
+>   - dev 已按 AGENTS §二 重启并复核：5174 监听、Electron 4 进程、`[setting-handler] 设置加载成功`、
+>     `[group-chat] handler 已注册`。
+
+## [v1.25.2] - 2026-11-06 - 跑团时间线角色发言与消息落盘修复
+
+> 用户反馈：跑团工作台时间线里所有消息都挂在「守秘人/系统」名下，回合分隔条一律是「发布阶段」，
+> 看不到任何角色发言。
+
+- **⚠️ 重点标记（根因一：跑团发布只写法官产物）**：`TrpgRoundExecutor.publish()` 的跑团分支只把
+  `routeReport()` 的产物写入会话，而 narration / directed / hidden / rulings / brief 的作者全部是法官；
+  角色「申报」只在 `buildJudgeViewWithDeclarations()` 里临时构造信封喂法官提示词，**从不 append 到
+  `session.messages`**。角色 `kind:'speak'` 的公开消息只存在于 `mode !== 'trpg'` 的 `publishRoleSpeeches()`。
+  叠加时间线 `buildUserView()` 在上帝视角关闭时只保留 `public`，最终只剩法官消息，分隔条取每轮首条
+  `narration` 的 `phase` → 恒显示「发布阶段」。副作用：法官控制台按 `kind==='declare'` 读申报，
+  永远读不到，申报卡片一直显示缺失。
+- **修复一**：跑团发布阶段新增 `buildRoleDeclarationMessages()`，把每个在场角色的申报以角色本人身份
+  写入会话（`kind:'declare'`、`visibility:'public'`、`phase:'declaration'`，跳过缺席与空内容），
+  排在法官产物之前；「裁决不可用」降级分支同样保留角色申报。
+- **⚠️ 重点标记（根因二：v3 会话被归一化成 v2 空消息）**：会话文件 `schemaVersion` 缺失时，
+  主进程 `isChatSessionV3()` 判定失败，走 `normalizeGroupChatSession()` 把 `mode` 与消息信封字段
+  整体剥掉，落盘成 `messages: []`，重开后 3 轮消息全丢。
+- **修复二**：`isChatSessionV3()` 增加「v3 形状」兜底（合法 `mode` + 非空消息且每条带
+  `roundIndex`/`visibility`/`kind`）；`saveSession()` 打印 `[GroupChatStorage] save { v3, mode, messages }`
+  作为运行时证据；`GroupChatWorkspace` 在 v2→v3 迁移后把 v3 会话回写 store，避免后续 `patchSession` /
+  `saveNow` 用 v2 快照覆盖 v3 文件；`summarize()` 兼容 v3 消息信封（`authorId`）；
+  `StorageAdapter.save()` 失败日志补充 `mode` / `schemaVersion` / 消息数。
+- **验证**：`vitest run src/renderer/components/Creative/ChatModeCore` 27 文件 / 391 用例全绿；
+  `tsc --noEmit` 498 条与基线一致、改动文件 0 错误。
+
+## [v1.25.1] - 2026-11-06 - 跑团工作台配色跟随主题修复
+
+> 用户反馈：跑团工作台「样式上就有问题」——白色面板上压着深色控件，输入框占位文字几乎不可见。
+
+- **根因**：`ChatModeCore` 的 `WorkspaceShell` / `CastRail` / `TimelineView` / `ControlDeck` / `ScriptPanel` / `JudgeConsole`
+  把容器背景与文字色硬编码为浅色（`#ffffff` / `#f5f5f5` / `#262626` / `#8c8c8c` / `rgba(0,0,0,0.06)`），
+  而应用整体运行在深色主题下，antd 的 Card / Button / Select / Input / Segmented 全部渲染为深色，
+  形成「白底 + 深色控件」的割裂，底栏按钮变黑底、输入框占位文字对比度过低。
+- **修复**：统一改用全局主题变量并保留浅色主题回退值——
+  `--bg-base` / `--bg-container` / `--bg-elevated` / `--bg-selected` / `--text-heading` / `--text-primary`
+  / `--text-secondary` / `--text-tertiary` / `--border-base` / `--border-divider`。
+  涉及 [WorkspaceShell.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/WorkspaceShell.tsx)、
+  [CastRail.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/CastRail.tsx)、
+  [TimelineView.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/TimelineView.tsx)、
+  [ControlDeck.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/ControlDeck.tsx)、
+  [ScriptPanel.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/ScriptPanel.tsx)、
+  [JudgeConsole.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/JudgeConsole.tsx)、
+  [ChatModeWorkspaceHost.tsx](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/components/ChatModeWorkspaceHost.tsx)。
+- **验证**：`tsc --noEmit` 498 条错误与基线一致、改动文件 0 错误；dev 运行时截图确认左栏 / 时间线 / 法官控制台 / 底栏均为统一深色，
+  按钮文字与输入框占位符可读。
+
+## [v1.25.0] - 2026-11-06 - 描述驱动 AI 生成跑团/剧本设定
+
+> 需求：输入一段描述，由 AI 解析自动生成跑团规则、法官、参与角色等必需信息，图片（头像）后期由用户补充。
+
+- **设定生成服务**：新增 `src/main/services/groupChat/GroupChatSetupGeneratorService.ts`，复用
+  `AIService.callChatAPI` 与既有 `extractJson` 容错解析；prompt 内含模式判定规则
+  （回合/裁定/主持人/检定 → `trpg`；章节/剧情推进/多幕 → `script`；否则 `free`）与严格 JSON schema；
+  返回前统一归一化（角色数 2–6、重名追加序号、状态定义 ≤4 且 key 白名单、字段长度上限、大纲兜底）。
+- **IPC 与共享类型**：新增 `groupChat:generateSetup` 通道（`preload` / `electron.d.ts` 同步暴露）；
+  `groupChat.types.ts` 追加 `GroupChatGenerated*` 与 `GroupChatGenerateSetup{Request,Result}`，不改既有类型。
+- **会话工厂**：`services/castFactory.ts` 新增 `createGeneratedGroupChatSession`——法官与角色先以「会话内席位」
+  （`characterCardId=''`，头像留空）落地；`trpg` 自动建法官席位并写入 `config.trpg`；
+  `script` 启用大纲并激活首节点；`free` 保持大纲关闭。
+- **向导双路径**：`GroupChatNewSessionWizard` 顶部新增「选择角色卡 / AI 生成设定」切换；AI 路径只要求描述与
+  期望角色数，生成后展示可编辑标题、模式、法官、角色与大纲预览，支持重新生成；未生成前「创建」禁用。
+- **一键存卡**：新增 `services/saveRoleToCard.ts` 与 `SaveRoleToCardModal`，工作区顶栏新增「存为角色卡」入口
+  （仅列非法官且未绑定角色卡的席位）。保存时用 Canvas 生成 256×256 角色色占位头像，复用
+  `character.createFromImage`（仅 PNG + 主进程魔数校验）写入 `chara`/`ccv3` chunk，再以
+  `character.setCharacterState` 写入状态定义；成功后回填席位 `characterCardId / characterCardName / avatarDataUrl` 并落盘。
+- **⚠️ 重点标记（本次修复的 bug）**：`migrateV2ToV3.deriveMode` 原按「`outline` 字段存在」判定剧本模式，
+  但 v2 会话的 `outline` 永远是 `createDefaultGroupChatOutline()` 的非空对象，导致**所有 v2 会话都被误判为 `script`**。
+  改为：`config.trpg.enabled === true` → `trpg`；`outline.enabled === true || outline.nodes.length > 0` → `script`；否则 `free`，
+  并补 4 条回归测试（disabled 空大纲 / enabled 空大纲 / disabled 有节点 / trpg 优先）。
+- **验证**：`vitest run` 相关目录 35 文件 / 454 测试全绿；`tsc --noEmit` 498 与基线一致、改动文件零错误；
+  CDP 真实渲染进程验证：未配置 AI 时 `generateSetup` 返回「未配置 AI 模型名称」而非抛异常；
+  `saveRoleToCard` 实际写入 `appData/data/characters/CDP测试席位.png`，可读回
+  `data.name/description/personality/tags` 与 `stateDefs`，删除清理成功。
+
+## [v1.24.0] - 2026-11-06 - 跑团/剧本/群聊三模式统一重构
+
+> 需求：综合 WorldSeed / AI Town / AnyWorld / SillyTavern / CAMEL 五个开源项目的架构与实现，
+> 推翻旧 `TrpgEngine` 增量改造，以「体验与性能」为唯一目标重建三模式内核；
+> 深度复用既有角色卡、世界书、AI 图像、数据存储能力。设计依据逐条见
+> `.trae/specs/redesign-trpg-optimal-architecture/spec.md` 的「设计依据」表。
+
+- **共享契约升级（schema v3）**：新增 [`chatMode.types.ts`](file:///g:/AI/creative-cafe/src/shared/types/chatMode.types.ts)，
+  定义 `ChatMode`（`free` / `script` / `trpg`）、`RoundPhase`（10 阶段）、`ChatMessageEnvelope`
+  （`roundIndex` / `phase` / `kind` / `visibility` / `visibleTo` / `causationId` / `audit`）、
+  `TrpgConfigV3`、`ScriptOutline`、`TurnPlan`、`PromptBlock`，`CHAT_MODE_SCHEMA_VERSION = 3`。
+- **四层架构**：新增 `src/renderer/components/Creative/ChatModeCore/`，严格分层
+  `domain`（纯函数，零副作用）→ `orchestrator`（顺序/预算/超时/中断）→ `ports`（接口倒置）→ `adapters`（薄适配）。
+  领域层无 React / zustand / `window.electronAPI` 引用。
+- **回合状态机**：[`roundStateMachine.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/domain/roundStateMachine.ts)
+  硬编码转移表，非法转移抛 `IllegalTransitionError`；`ROUND_CLOSE → ROUND_OPEN` 为唯一回边；
+  `requiresJudge=false` 时放宽 `IDLE→SETUP→ROUND_OPEN`，使剧本/自由模式复用同一内核。
+- **三视图信息隔离**：[`infoBroker.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/domain/infoBroker.ts)
+  的 `buildRoleView` / `buildJudgeView` / `buildUserView` 为唯一提示词材料来源；
+  角色视图只含「公开 + 定向给自己 + 自己产生 + 自身状态」，排除他人 `private` / `judge`。
+- **有界裁决**：[`judgeProtocol.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/domain/judgeProtocol.ts)
+  + `effectValidator.ts` 实现 role 存在性、key 白名单、delta 夹紧、条数/字数上限；
+  失败按 L1 修复重试 → L2 部分采纳 → L3 全文公开旁白三级降级。
+- **泄漏审计与预算**：`leakAuditor.ts` 在发布前对隐藏片段做滑窗比对，命中降级为仅法官可见；
+  `contextBudgeter.ts` 按「当前场景 > 最近 3 轮 > 定向 > 更早」裁剪，角色 ≤4000 / 法官 ≤12000 token 估算。
+- **编排主干**：[`sessionOrchestrator.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/ChatModeCore/orchestrator/sessionOrchestrator.ts)
+  轮数预算写在 `while` 条件内；角色/法官独立超时；`epoch` 守卫丢弃迟到结果；
+  `CheckpointStore` 阶段快照；`InputQueue` 幂等输入；`interrupt / pause / resume / step` 全链路可中断。
+- **复用适配（不改既有模块内部）**：`CharacterAdapter`（`character.read` / `character.getCharacterState`）、
+  `LoreAdapter`（`worldBookService` + `WorldBookKeywordMatcher`，法官全量 constant+命中、角色按 RoleView 文本命中）、
+  `StateAdapter`（`characterStateService`）、`ImageAdapter`（`sd:generateTxt2Img`）、
+  `StorageAdapter`（`GroupChatStorageService` 原子写）。
+- **存储 v3 兼容**：`GroupChatStorageService` 增加 v3 识别与直通落盘，避免 `normalizeGroupChatSession`
+  剥离 `mode` / `schemaVersion` / 消息 `kind|visibility|roundIndex|phase`；`migrateV2ToV3` 保证 v2 会话字段零丢失、
+  迁移幂等、非法结构返回 null 并降级空会话。
+- **新工作台 UI**：`WorkspaceShell`（模式/轮次/阶段/法官顶栏）、`CastRail`（角色状态条与缺席灰显）、
+  `TimelineView`（回合分隔条 + 六种可见性徽标 + >500 条窗口化）、`JudgeConsole`（裁决预览/禁用/编辑/定向改派）、
+  `IsolationInspector`（与真实提示词同源）、`ControlDeck`（开始/暂停/单步/介入/结束）；
+  经 `ChatModeWorkspaceHost` 接入 `GroupChatWorkspace`，自由模式保持原引擎零回归。
+- **旧实现下线**：删除 `GroupChatMode/trpg/`（`TrpgEngine` / `trpgInfoBroker` / `trpgJudgeProtocol` /
+  `trpgPromptSections` 及其测试）与 `TrpgIsolationInspector`；仍被自由模式使用的纯函数迁移至
+  [`roleVisibility.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/engine/roleVisibility.ts)；
+  `createGroupChatEngine` 收编为统一 `GroupChatEngine`。入口可达性扫描零残留引用。
+- **关键修复（联调核验发现，重点标记）**：
+  1. 法官超时曾绕过状态机直接回退 `DECLARING`，凭空产生第二条回边；已改为 `ADJUDICATING → PUBLISHING`
+     并携带降级裁决，`ROUND_CLOSE → ROUND_OPEN` 仍是唯一回边。
+  2. 原生 v3 会话切回自由模式时会被旧 UI 误判为「未知角色」；`GroupChatWorkspace` 增加 `isNativeV3` 判定，
+     v3 一律走新工作台，v2 自由模式仍走旧 UI（零回归）。
+  3. L1 修复重试、法官世界书注入、裁决预览、检查器提示词同源、`pending-write` 重试、崩溃恢复、
+     角色连续失败 ≥3 禁用、逐轮回放摘要、>5MB 滚动归档等此前仅「有函数无接线」的能力已全部接入运行时。
+- **验证**：`ChatModeCore` + `GroupChatMode` 共 **33 文件 / 435 测试全部通过**；
+  `tsc --noEmit` 错误总数 **498**（与基线持平，新目录零错误）；
+  运行时经 CDP 注入真实 Electron 渲染进程验证：完整阶段流转（`SETUP→…→ENDED`）、
+  法官非法 JSON 降级、世界书检索失败降级、剧本模式双角色发言、打断/恢复、角色超时 `role_absent`。
+  修复后重启 dev 复核：5174 监听、Electron 进程 4、`[setting-handler] 设置加载成功`、
+  `[group-chat] handler 已注册（会话 CRUD + 大纲 + 选人）`，新工作台核心模块 Vite 转换均 200。
+
+## [v1.23.0] - 2026-11-05 - 群聊新增跑团（TRPG）模式
+
+> 需求：把现有群聊的「自由发言」升级为可主持的跑团流程——新增专属法官席位作为唯一信息
+> 中转核心，严格隔离各 AI 角色可见信息（参考狼人杀信息流转），同时保留原群聊的全部交互能力。
+
+- **共享契约升级（schema v2）**：[`groupChat.types.ts`](file:///g:/AI/creative-cafe/src/shared/types/groupChat.types.ts)
+  新增 `GroupChatRole.kind`（`player` / `judge`）、消息 `visibility`（`public` / `directed` / `private` / `judge`）、
+  `visibleTo`、`roundIndex`、`phase`（申报/裁决/发布）、`actionKind`；新增 `GroupChatTrpgConfig`
+  （法官席位/名称/主持人规则/默认申报可见性/用户介入可见性/每轮预算/私聊开关/分角色权限）与
+  `createDefaultTrpgConfig()`；`GROUP_CHAT_SCHEMA_VERSION` 1→2，`normalizeGroupChatSession()`
+  对 v1 文件自动补默认值（消息视为公开、角色视为玩家、跑团默认关闭），行为零差异。
+- **信息中介（唯一提示词来源）**：[`trpgInfoBroker.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/trpg/trpgInfoBroker.ts)
+  的 `buildRoleView()` 只输出「公开 + 定向给自己 + 自己产生」的消息与自身状态/记忆，永远排除他人
+  private/judge 与他人申报；`buildJudgeView()` 提供全量消息、全部状态快照与全员申报。
+  角色提示词、可见历史、知识检索全部改由该切片生成，隔离为结构约束而非提示词约定。
+- **法官协议**：[`trpgJudgeProtocol.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/trpg/trpgJudgeProtocol.ts)
+  定义法官 JSON 裁决契约（公开旁白 / 定向分发 / 隐藏笔记 / 状态增量 / 行动结果 / 下一轮简报 / 结束），
+  解析容错 markdown 围栏与字段别名，非法输出降级为公开旁白；定向消息无合法目标时降级公开，信息不丢。
+- **跑团引擎**：[`TrpgEngine.ts`](file:///g:/AI/creative-cafe/src/renderer/components/Creative/GroupChatMode/trpg/TrpgEngine.ts)
+  以「全员申报 → 法官裁决 → 发布」推进，支持自动/单步/暂停/继续/停止/用户介入；沿用单轮串行、
+  epoch 代次守卫、每轮热读会话快照、轮次预算与法官连续失败阈值；隐藏行动用
+  `<<<TRPG_WHISPER>>>` 标记落为仅法官可见消息。引擎工厂按 `config.trpg.enabled` 在自由/跑团之间切换，
+  切换时 dispose 旧引擎并重建，历史消息全部保留。
+- **界面**：顶栏跑团开关（轮次/阶段指示，运行中切换需确认）、法官金色徽章、消息可见性徽标
+  （仅法官 / 定向→角色名 / 私密）与申报/裁决徽标、配置面板新增「跑团」页签与分角色权限面板、
+  法官日志抽屉（按轮分组）、隔离检查器（预览任一角色可见视图，与真实提示词同源）。
+- **测试**：新增 4 个测试文件 27 项（信息中介 6 / 法官协议 10 / 跑团引擎 10 / 法官席位工厂 1），
+  并补 1 项「跑团切回自由后私密/定向消息不进入他人提示词」回归；群聊相关共 **77 项全部通过**；
+  `tsc --noEmit` 错误总数 **498**，与基线持平、
+  跑团相关文件零错误。dev 已按 AGENTS 流程重启（5174 + Electron 进程 +
+  `[group-chat] handler 已注册（会话 CRUD + 大纲 + 选人）` + `[setting-handler] 设置加载成功`）。
+- **说明**：按要求本轮**不做 UI 截图测试**；跑团链路的运行时证据由引擎集成测试（申报→裁决→发布、
+  非法裁决降级、失败阈值、热更新）与 dev 启动日志共同构成。
+
+## [v1.22.1] - 2026-11-04 - 页面进入性能优化（P0：消除重复 IO 与主进程阻塞）
+
+> 需求：各功能进入时加载慢、部分页面超过 3 秒。定位为重复读盘/重复解析与主进程同步 I/O，
+> 本次先做风险最低、收益最直接的 P0 四项。
+
+- **设置加载去重**：`settingStore.fetchSetting()` 增加「已加载即复用 + 并发共享同一 Promise」；
+  移除 Dashboard / Settings / CharacterManager / WorldBookManager / ChatManager /
+  CharacterCardGenerateModal / MarkdownEditor 的重复加载；PromptManagement 三视图改为直接读
+  store。删掉每次加载对 1.4 MB 设置整包 `JSON.stringify` 的调试日志。
+- **数据体积统计**：`app:getUserDataSize` 由同步递归遍历（3.87GB/9988 文件，阻塞主进程）
+  改为异步遍历，顶层排除 Chromium 缓存目录（Cache / Code Cache / GPUCache / Dawn* 等），
+  结果缓存 5 分钟。
+- **缩略图与同步 I/O**：`file:readAsBase64` 改异步读；列表 `ThumbnailImage` 改走已有
+  `thumbnail:get` 256px 管线（失败降级原图），单张从约 3 MB 降到 54–108 KB；
+  `AvatarImage` 仍用原图以保留详情清晰度。
+- **角色列表缓存**：`characterService.listCharacters()` 增加按「文件名+size+mtime」指纹失效的
+  进程内缓存，写/导入/删除/切换目录时主动清空；并发进入多页面只解析一次。
+- **验证**：`npx tsc --noEmit` 错误总数 498，与 v1.22.0 基线一致、本次改动文件零新增错误；
+  dev 已按 AGENTS 流程重启，启动链路与 IPC 正常，App 启动期间 `setting:load` 只由全局加载触发。
+- **未实施（P1/P2 backlog）**：PageTransition 退场 300ms 阻塞挂载、Dashboard 每次重测 AI/向量连接、
+  milkdown 1.32 MB 按需加载、settings.json 快照瘦身。详见 `CODE_WIKI.md §55`。
+
+## [v1.22.0] - 2026-11-03 - 创作中心新增「群聊模式」独立模块
+
+> 需求：在创作中心新增独立可部署的群聊模式：多角色按逻辑时序自主推进对话、
+> 统一人物设定 + 全局规则约束、可配置角色参数/状态/记忆知识库/图片/阅读外观，
+> 并与写作模式对齐提供可选大纲（开启引导剧情，关闭自由演进）。
+
+- **共享契约**：新增 [`groupChat.types.ts`](file:///g:/AI/creative-cafe/src/shared/types/groupChat.types.ts)，
+  定义会话/席位/规则/轮次策略/图片/阅读/大纲/消息实体与 IPC 契约；会话独立 schema 版本
+  `GROUP_CHAT_SCHEMA_VERSION`，不触碰 `storage.types` 的 `CURRENT_VERSION`。
+- **主进程**：新增 [`GroupChatStorageService.ts`](file:///g:/AI/creative-cafe/src/main/services/groupChat/GroupChatStorageService.ts)
+  （`data/groupChats/<id>.json`，tmp+rename 原子写、id 安全化、按 `updatedAt` 倒序）；
+  [`GroupChatOutlineService.ts`](file:///g:/AI/creative-cafe/src/main/services/groupChat/GroupChatOutlineService.ts)
+  （复用 `AIService.callChatAPI` 生成结构化大纲、AI 导演选人，JSON 容错解析）；
+  [`groupChatHandlers.ts`](file:///g:/AI/creative-cafe/src/main/ipc/handlers/groupChatHandlers.ts)
+  注册 6 个通道：`listSessions / loadSession / saveSession / deleteSession / generateOutline / directSpeaker`。
+- **纯逻辑层**（`GroupChatMode/engine`）：`groupPromptBuilder`（角色卡上下文 + `<group_scene>` /
+  `<participants>` / `<global_rules>` / `<outline_focus>` / `<role_state>` / `<reference_materials>` /
+  `<turn_instruction>` 分层，含反 OOC 条款与 `<<<OUTLINE_DONE:id>>>` 进度标签）、`speakerSelector`
+  （点名 → 大纲首选 → 最久未发言 → 轮转）、`outlineDirector`、`imageTrigger`。
+- **对话引擎**：`GroupChatEngine` + `ChatEngineTurnRunner`。状态机 `idle/running/paused/waiting_user/error`；
+  **单轮串行**（同一会话仅一个在途请求）、**epoch 代次守卫**（介入/停止后丢弃迟到回调）、
+  **每轮新建 ChatEngine** 防串扰、**每轮热读会话快照**（规则/参数/大纲实时生效）、
+  轮次预算与连续失败阈值、`STATE_UPDATE` 标签剥离后按 `group:{sessionId}:{roleId}` 落库、
+  图片异步生成不阻塞后续轮次。
+- **界面**：创作中心新增第三面板「群聊模式」（`TeamOutlined` / `#8b5cf6`，懒加载 `GroupChatEntry`）；
+  会话列表 + 新建向导（≥2 角色卡）、工作区顶栏/控制栏/消息气泡/输入条、配置面板
+  （规则 / 席位与分角色参数 / 实时角色状态 / 全局与分角色记忆库与知识库 / 图片触发规则 / 阅读外观 / 大纲入口）、
+  大纲抽屉（启用开关、节点 CRUD、AI 生成、状态与优先发言角色）。阅读排印复用
+  `readingSettingsStore`，记忆 chatId 分别为 `group:{sessionId}:global` 与 `group:{sessionId}:{roleId}`。
+- **测试**：新增 5 个测试文件 47 项（存储 5 / 提示词 8 / 选人 7 / 大纲与图片 10 / 引擎 17）全部通过；
+  `tsc --noEmit` 总数 498，与改动前基线一致、群聊相关文件零错误；
+  dev 已按 AGENTS 流程重启（vite 5174 + electron 进程 + 日志出现
+  `[group-chat] handler 已注册（会话 CRUD + 大纲 + 选人）` 与 `[setting-handler] 设置加载成功`）。
+- **已知基线失败（与本次无关）**：`CharacterDialogueChat/__tests__/e2e-performance.test.ts` 中
+  `retrieveChatHistory` 2 项在本地 jsdom 环境失败（mock 未被调用的既有环境问题），本次未触碰该链路。
+- **说明**：按要求本轮**不做 UI 截图测试**。
+
+## [v1.21.2] - 2026-11-03 - 全量 AI 调用内部流式化，长输出不再被判超时
+
+> 需求：用户反馈除开场白外，其他 AI 功能在慢速本地模型（Hemmingway-1 / 27B）上也会报超时；
+> 要求「所有 AI 输出都走流式，且流未结束就不算超时」。
+> 根因：非流式请求必须等整段生成完才返回响应头，`connection_timeout`（默认 120s）与
+> `request_timeout`（默认 300s）在这里退化成「生成总时长上限」，服务端仍在出字也会被中止。
+
+- **IPC 层**（[aiHandlers.ts](file:///g:/AI/creative-cafe/src/main/ipc/handlers/aiHandlers.ts)）：
+  `streaming=false` 的 `POST /chat/completions` 一律内部改发 `stream:true`，SSE 读完后
+  聚合成完整 `chat.completion` JSON 返回（`message.content` 为全文，修复此前只拿到最末分片的隐患）；
+  响应头到达即清除总时长计时。内部强制流式**不广播** `ai:stream` / `ai:stream:complete`，
+  避免与显式流式请求串扰。
+- **新增聚合工具**（[chatCompletionStream.ts](file:///g:/AI/creative-cafe/src/main/services/ai/chatCompletionStream.ts)）：
+  `fetchChatCompletionAggregated()` 统一 `stream:true` + SSE 聚合 + JSON 兜底；
+  `idleTimeoutMs` 仅作空闲看门狗（连续无数据才中止）。HTTP 错误带 `status` 供 5xx 重试判断。
+- **主进程 `AIService.callChatAPI`**（质检/风格学习/世界书规划/剧情检查等）：改为走该工具，
+  `timeoutMs` 语义由「总时长」变为「空闲看门狗」。
+- **`aiHttpClient` chat 模式**（人味化、记忆整理、表格整理）：同样改为流式聚合，text_completion 保持不变。
+- **文档**：`docs/user-manual.md` 超时参数说明、`docs/llamacpp-model-compat-analysis.md` 新增 §5.2.1。
+- **未覆盖**：`characterTraitAIService` 的裸 `fetch` 本就没有超时；LAN API 自身已支持 SSE。
+- **验证**：新增 `chatCompletionStream.test.ts`（3 项：SSE 聚合、JSON 兜底、HTTP status 透传）通过；
+  `aiHttpClient.test.ts` 全绿；改动文件 `tsc --noEmit` 无新增错误；
+  dev 已按 AGENTS 流程重启（vite 5174 + electron + `[setting-handler] 设置加载成功`）。
+
+## [v1.21.1] - 2026-11-03 - 修复慢速本地模型开场白误判超时
+
+> **BUG（用户反馈）**：使用 Hemmingway-1 时，对话模式提示「开场白自动生成失败」。
+> 排查 ai-handler 日志发现请求本身 `status=200`，但 `total=119559ms`（多次重试 70–120s），
+> 而渲染层 `characterFirstMessageAI.ts` 硬编码 60s 超时，实际成功的请求被提前放弃。
+
+- **根因**：首轮一次性 AI 调用（开场白、初始值）超时写死 60000ms，本地 27B 级模型
+  生成 400–700 字开场白常需 70–120s；超时后请求仍在后台继续，重试又叠加并发，越试越慢。
+- **修复**：新增 `resolveEngineRequestTimeoutMs()`（`src/renderer/utils/characterAIUtils.ts`），
+  超时改为跟随引擎「请求超时」`request_timeout`（默认 300s，0/缺省回落全局默认值）。
+  `characterFirstMessageAI.ts` 与 `characterInitialValuesAI.ts` 均改为使用该解析，
+  保留入参显式覆盖能力。
+- **文档**：`docs/llamacpp-model-compat-analysis.md` Hemmingway-1 小节标记该踩坑与排障口径
+  （先看 ai-handler 的 `status`/`total`，不要只看渲染层提示）。
+- **验证**：`tsc --noEmit` 本次改动文件无新增错误；`vitest run src/renderer/components/Settings` 通过。
+  运行时需用 Hemmingway-1 重试开场白，确认耗时 >60s 也不再报失败。
+
+## [v1.21.0] - 2026-11-03 - 新增 Hemmingway-1 写作模型参数模板
+
+> 背景：用户在本地接入写作模型 `HemmingwayAI/Hemmingway-1`（权重仓 `Altworld/Hemmingway-1`，
+> 基于 Qwen3.8-27B 的 27B 写作微调），反馈用应用默认引擎参数时指令遵从性很差。
+> 查证后确认是两类偏差叠加：应用默认采样（temp 0.7 / 不注入 top_p / top_k 0 / min_p 0.1）
+> 偏离权重自带发布值；llama-server `--reasoning auto` 对 Qwen 模板隐式开启思考，
+> 思考 token 挤压正文，进一步破坏格式与长度指令。
+
+- **官方参数来源**：权重仓 `generation_config.json` 明确给出 `temperature=1.0 / top_k=20 / top_p=0.95`
+  （`do_sample=true`，无 min_p / presence_penalty 字段）；模型卡强调「只给正文，不加前言/多套方案」。
+  其余字段按 Qwen 全局规则补 `min_p=0`、`presence_penalty=0`、`rep_pen=1.0`、DRY 关闭。
+- **新增预设条目**：`src/shared/modelParameterPresets.ts` 增加 `id='hemmingway'`（「Hemmingway-1（写作·日常消息）」），
+  设置页「模型系列参数模板」下拉自动出现，点击「应用参数模板」即预填上述采样值并关闭思考
+  （`chat_template_kwargs.enable_thinking=false`）。
+- **应用模板联动思考模式**：`AIEngineSettingsPanel.applySeriesPreset` 在预设声明 `thinking` 时
+  把「思考模式」复位为「跟随系列」，避免引擎既有的显式 on/off 压过预设推导
+  （此前 qwen/deepseek 等预设也存在该问题）。
+- **对话采样自动匹配**：`CharacterDialogueChat.hooks.ts` 的 `model_name` 前缀推断新增 `hemmingway`
+  （模型名不含 `qwen`，此前不会命中任何系列）。
+- **文档**：`docs/llamacpp-model-compat-analysis.md` §5.1/§5.2 补充 Hemmingway-1 行与根因说明。
+- **验证**：`tsc --noEmit` 本次改动文件无新增错误；UI 下拉与预填逻辑复用既有链路，未新增结构。
+- **注意**：该模型 English-first，对中文长系统提示与格式标签的遵从仍弱于其英文日常写作场景，
+  参数只能修正采样分布，无法改变微调目标。
+
+## [v1.20.1] - 2026-11-02 - 修复对话模式假「响应超时」
+
+> 背景（用户两次反馈）：对话模式反复弹出「响应超时 / 重试 / 关闭」，AI 气泡为空白。
+> 主进程日志显示这些请求**全部成功**（`status=200`、`ttfb≈12s`、`total≈80-105s`、回复完整），
+> 说明不是服务端超时，而是渲染层 300s 定时器与取消逻辑形成的**自我维持故障链**。
+
+- **根因（重点）**：`CharacterDialogueChat.hooks.ts` 的流式超时定时器只在 `onComplete/onError`
+  清理；而 `ChatEngine.cancelRequest()` 会置 `isCancelled=true` 并清理监听，导致
+  `handleComplete/handleError` 早返、hooks 的终态回调根本不执行 → 定时器泄漏。5 分钟后泄漏定时器
+  触发时调用 `engine.cancelRequest()`，恰好掐断**当时**正在生成的新请求（智能体路径下 `runViaAgentCore`
+  因 `isCancelled` 丢弃结果且不回调 complete）→ 新消息停留在 `sending` 且内容为空 → 又生成新的泄漏定时器，
+  如此循环。`ai-handler` 日志中的周期性「没有找到活跃的 AI 请求可取消」即该定时器误触发的佐证。
+- **修复 1（空闲超时）**：计时语义由「从请求开始起算的总时长」改为「连续 N 秒无任何流式增量」，
+  每收到 chunk 重置；预处理（RAG/记忆表/提示词拼装）不再计入。
+- **修复 2（代次守卫）**：`requestEpochRef` 每次请求自增；过期定时器触发时若代次不匹配直接忽略，
+  绝不取消当前请求；同时校验目标消息仍为 `sending`，已完成/已失败的消息不再判超时。
+- **修复 3（全路径清理）**：定时器句柄提升为 hook 级 `streamTimeoutHandleRef`，在
+  `onStream(isDone)`、`onComplete`、`onError`、`sendMessage` 异常、`cancelRequest`、`clearChat`
+  及外层 catch 兜底中统一清理；取消与清空额外作废代次。
+- **影响文件**：`src/renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.hooks.ts`。
+- **验证**：`tsc --noEmit` 过滤检查本次改动行无新增错误（仅剩既存 `onReasoning` 可选调用报错）；
+  应用已按 AGENTS.md 流程重启（Vite 5174 + Electron 正常启动，`[setting-handler] 设置加载成功`）。
+  待用户在对话模式复测确认不再出现空白气泡 +「响应超时」。
+- **遗留风险（未本次处理）**：`ChatEngineFactory.getOrCreateDefaultEngine` 按引擎 id 共享同一实例，
+  对话、AI 代写用户回复、润色、上下文压缩共用实例级回调，理论上仍可能互相覆盖；需较大重构，暂记录待办。
+
+## [v1.20.0] - 2026-11-01 - 剧情随机判定点数
+
+> 背景：角色对话里的概率事件（如「怀孕概率 50%」「这一击是否命中」）此前由模型自由裁量，
+> 结论无法复现。本版改为极简实现：每条用户消息由主进程公平生成一个 1-100 的点数并写入系统提示词，
+> AI 按角色卡/设定中写明的百分比直接判定；不再有规则库、区间分支、判定卡与设置开关。
+
+- **主进程掷点**：`src/main/services/checkService.ts` 导出 `checkService` 与 `rollCheck()`，
+  `CheckRollResponse` 为 `{ success: true; value } | { success: false; error }`；默认随机源
+  `crypto.randomInt(1, 101)`（上界排他，得到 1-100 闭区间）；`roll()` 校验有限整数 1-100，
+  非法值返回 `success: false` 而不抛异常；仅依赖 `node:crypto`，不涉及规则、区间、修正或状态值。
+- **IPC 与桥接**：`src/main/ipc/handlers/checkHandlers.ts` 注册 `check:roll`（无入参，try/catch 降级）；
+  `src/main/preload.ts` 暴露 `electronAPI.check.roll()`；`src/renderer/services/characterChatService.ts`
+  在渲染层封装 `check.roll()`。
+- **提示词**：`src/renderer/components/Character/CharacterDialogueChat/checkPrompts.ts` 唯一函数
+  `buildRandomCheckPrompt(value)`，输出 `<random-check>` 段：本回合判定点数 N（1-100，系统公平生成，
+  全回合唯一）；「点数 > 100 - 概率 视为事件发生，否则不发生」；示例 50% → 51-100 发生、1-50 不发生；
+  禁止自造概率或重掷，结果自然融入叙述且不透露点数与规则。
+- **注入点**：`CharacterDialogueChat.hooks.ts` L1748-1775，在 `effectiveSystemPrompt` 组装完成后、
+  `</instructions>` 闭合前，仅 `promptType === 'dialogue'` 时 `await checkService.roll()` 并追加提示词；
+  成功记 `[RandomCheck] 本回合判定点数=N`；失败或异常仅记 warn，不阻断对话。
+- **手动掷点 `/roll`**：输入 `/roll`（别名 `/check`、`/鉴定`、`/掷点`）立即由主进程生成 1-100 点数，
+  并提示「本轮判定点数：N（下一条消息生效）」；点数暂存于 `pendingManualRollRef`，下一条 `dialogue`
+  消息优先消费该值（覆盖自动掷点、只生效一次，用后清除），日志记 `[RandomCheck] 使用手动点数=N`。
+  入口链路：`builtinCommands.ts` 注册命令 → `ChatInputBar` 回调 → `hooks.rollDice()`。
+- **续写不注入**：`continuation`（续写）不掷点、不追加提示词，避免续写片段产生新的判定。
+- **降级行为**：点数生成失败时该回合不做概率判定，对话照常进行。
+- **极简边界**：无判定卡 UI、无内置/自定义规则库、无区间与修正计算、无鉴定面板与命令面板入口、
+  无 `checkSystem` 设置开关（enabled / allowAiTrigger / showRollValue / autoNarrateOutcome / customRules）、
+  无 `<<<CHECK_REQUEST>>>` 标签协议、无消息 `checkState` 字段。
+- **测试**：`src/main/services/__tests__/checkService.test.ts` 6 例——注入 rng 为 1 / 100 时点数正确、
+  默认 rng 连续 200 次均落在 1..100、rng 返回 0 / 101 / NaN 时返回 `success: false` 且不抛异常。
+- **文档**：`CODE_WIKI.md` §54 与 `docs/user-manual.md` 聊天模式同步为极简实现说明。
+
+## [v1.19.3] - 2026-10-31 - 角色一致性改为默认关闭（实测反而劣化）
+
+> 背景：装齐 SDXL IP-Adapter + ControlNet 模型后，用户真实出图反馈 **「加了还不如不加」**，
+> 具体表现为**画风、颜色、人物都不像了**。一致性注入在本机底模（`molKeunMix_deepblueV2EPS` 等
+> glitch/风格化混合模型）上压过了原始提示词，属于「条件强度与底模风格冲突」，调参也难覆盖所有场景。
+
+- **默认关闭**：删除 `SDWebuiConfig.consistencyEnabled`（`src/renderer/types/setting.ts`、
+  `src/shared/settingDefaults.ts`），设置页移除「启用角色一致性」开关；`AssetGenerateModal` 的
+  一致性开关改为弹窗内本地状态，固定初始 `false`，只有用户本次主动勾选才注入条件单元。
+- **能力保留**：IP-Adapter / ControlNet / 局部重绘 / 固定 seed 的整套实现与预设均未删除，
+  在弹窗内手动开启后照常工作；设置页仅保留「IP-Adapter 权重」作为手动开启时的默认强度。
+- **普通出图回到基线**：未勾选时请求体与 v1.19.0 之前逐字一致，不再带任何 `alwayson_scripts`
+  一致性单元，画风/颜色/人物与纯提示词出图一致。
+- **文档**：`docs/user-manual.md` 一致性设置表删除「启用角色一致性」行并加默认关闭说明；
+  `docs/SDXL角色一致性方案.md` 新增 §8.7 实测回退记录（含劣化归因与后续可选方案）。
+- **验证**：一致性相关 2 个测试文件 47 用例全绿；`tsc --noEmit` 498 持平。
+
+## [v1.19.2] - 2026-10-31 - 修复预设 ControlNet 单元被静默跳过
+
+> 背景：按文档装好 SDXL ControlNet 后，日志里 `usedConditioning.controlNetUnits` 始终只有 1，
+> 预设声明的 lineart / depth 约束完全不生效 —— 下载的 ControlNet 模型等于白装。
+
+- **修复**：`resolveConsistencyRequest` 合并预设 ControlNet 单元时只带了 `module / weight / guidanceEnd`，
+  没有解析 `model`；`buildConditioningControlNetUnits` 对 `model` 为空或非 SDXL 的单元直接跳过。
+  新增 `resolveControlNetModelForModule(module, models)` 按 module 关键词挑选已探测到的 SDXL 模型
+  （lineart→lineart/scribble/sketch/anime、depth→depth、canny→canny/edge、pose→openpose/dwpose/pose），
+  无命中时回退 union 多合一模型；合并时写入解析结果。
+- **回归**：`sdGenerationConsistency.test.ts` 新增 3 条（有 scribble 时单元带 model、无模型时跳过且不误挂 SD1.5、
+  匹配规则与 union 兜底）；一致性相关两文件 47 用例全绿，`tsc --noEmit` 498 持平。
+- **文档**：`docs/SDXL角色一致性方案.md` 新增 §6.4 国内镜像下载命令（实测落地路径与字节校验）、
+  §7.13 缺陷记录（重点标记）；§6.1/§6.2 修正 CLIP 编码器的真实读取目录 `models/ControlNetPreprocessor`。
+- **模型到位**：IP-Adapter Plus SDXL、CLIP-ViT-H-14、ControlNet Depth/Scribble 已下载至本机 Forge。
+
+## [v1.19.1] - 2026-10-31 - 场景预设改由生成功能内置（移出设置页）
+
+> 背景：v1.19.0 把「默认场景预设」放进了 SD 设置页，但预设与「这次要生成什么」强绑定
+> （立绘要全身、三视图要 depth、表情要低降噪），一个全局默认值会让不同功能互相顶掉默认值。
+> 本版把预设下沉到生成功能内部按模式预置，设置页只保留开关与权重。
+
+- **移除设置项**：删除 `SDWebuiConfig.consistencyPreset`（`src/renderer/types/setting.ts`、
+  `src/shared/settingDefaults.ts`）与设置页「默认场景预设」下拉。磁盘上的旧键已无消费方，忽略即可，无需迁移。
+- **按模式预置**（`AssetGenerateModal.getConsistencyPresetDefaultForMode`）：
+  `batch-expression` / `single-expression` → `edit-subtle`；`three-view` → `reference-three-view`；
+  `illustration` / `general` → `reference-fullbody`。弹窗打开与模式切换时重置；用户仍可在弹窗内单次临时切换。
+- **文档**：`docs/user-manual.md` 的角色一致性设置表同步（改为「预设随生成功能预置」说明）。
+- **验证**：`tsc --noEmit` 498（与基线持平，改动文件零命中）；一致性相关 2 个测试文件 44 用例全绿。
+
+## [v1.19.0] - 2026-10-30 - SDXL 角色一致性管线（IP-Adapter / ControlNet / 固定 seed / 局部重绘）
+
+> 背景：SDXL 出图在多轮生成与二次编辑中，五官、发色、服饰、画风持续漂移。本版按
+> `docs/SDXL角色一致性方案.md`（11 章实测调研）落地 P0 一致性管线：**能力探测 → 条件单元注入 →
+> 场景预设 → 特征提示词锁定 → 前端开关**，并在模型缺失时**自动降级为固定 seed + 特征 tag**，
+> 绝不误挂 SD1.5 条件模型。
+
+- **新增能力探测（`src/main/services/sdxlConsistencyService.ts`）**：并发探测 `/controlnet/control_types`
+  与 `/sdapi/v1/script-info`，输出 `sdxlIpAdapterModels / sdxlControlNetModels / missingSdxlModels /
+  fallbackReason`；8s 超时，任何失败只降级不抛异常。
+  - **实测踩坑**：真实 Forge 返回 `{ "control_types": { ... } }` 外层包装，原实现会把整对象当分类表
+    → 装了 SDXL 模型也永远判缺失；已解包并新增单测。
+  - **实测踩坑**：`All` 聚合分类会把 IP-Adapter 模型算进 ControlNet（假阳性），已排除该键。
+- **条件单元注入（`src/main/services/sdGenerationService.ts`）**：
+  - `SDGenerationOptions.consistency`（preset / referenceImages / ipAdapter / controlNetUnits / mask）；
+    `enabled !== true` 时请求体与改造前逐字一致（零副作用）。
+  - txt2img 与 img2img 均注入 `alwayson_scripts`，并**改为按键合并**（修复改造前整体赋值把 ADetailer 顶掉）。
+  - img2img 补传 `seed`；支持 `mask / inpaint_full_res / inpaint_full_res_padding / mask_blur /
+    inpainting_mask_invert / inpainting_fill`；结果回传 `usedConditioning` 与降级 `warning`。
+  - **运行时发现并修复的高危缺陷**：Forge 的 `inpainting_fill` 默认 `0`（fill），大面积/全白蒙版
+    输出 95% 近黑图；已固定 `1`（original），并加回归单测（见文档 §7.12）。
+- **提示词锁定（`src/shared/utils/sdxlPromptSpec.ts`）**：特征分桶排序（物种/数量 → 面部 → 发型发色 →
+  服饰 → 体态 → 表情 → 镜头 → 质量词）；核心特征权重与 IP-Adapter 联动限幅（挂 IPA 时 ≤1.3，
+  降级 ≤1.5）；由 `applyTraitsAndLora` 调用 `applyConsistencyToPrompt` 注入。
+- **六个场景预设**：`reference-portrait` 0.8 / `reference-fullbody` 0.62 + lineart_anime 0.45 /
+  `reference-three-view` 0.58 + depth 0.5 / `edit-subtle` denoise 0.35 / `edit-outfit` 0.5 /
+  `edit-inpaint` 0.55 + mask（fullRes / padding 32 / blur 12）。
+- **前端接线**：素材生成弹窗新增「角色一致性（SDXL）」卡片（启用开关、参考图来源=头像/上次生成图/
+  手动上传、预设、权重、固定 Seed）；表情模式默认落 `edit-subtle`（避免预设抬高 denoise）；
+  无 SDXL 条件模型时展示降级原因与待下载模型清单。设置页新增一致性默认项
+  （`SDWebuiConfig.consistencyEnabled / consistencyPreset / consistencyWeight`，默认 `true / reference-fullbody / 0.7`）。
+- **单测**：`sdxlConsistencyService.test.ts`（27）、`sdGenerationConsistency.test.ts`（16）、
+  `sdxlPromptSpec.test.ts`（21）；`tsc --noEmit` 报错数与基线持平（498）。
+- **文档**：新增 `docs/SDXL角色一致性方案.md`；`docs/提示词工程.md` 增补角色特征锁定规范；
+  `docs/user-manual.md` 增补一致性设置说明。
+- **已知偏差（非代码缺陷）**：本机底模 `molKeunMix_deepblueV2EPS` 属 glitch/deepblue 风格混合模型，
+  txt2img 参考图生成会呈故障艺术，无法评估五官一致性；img2img 与局部重绘路径实测达标
+  （23/25、24/25）。换常规动漫 SDXL 底模后按文档 §8.2 复评。
+
+## [v1.18.0] - 2026-10-29 - 人类表达样本收集与人工验收基线
+
+> 背景：AI 回复即使经过层层审核仍普遍存在"不像人类说话/写作"的痕迹。本版按用户指定的路线
+> **只用用户自己的输入作为"人类表达"的唯一真源**：对话模式下自动记录用户发言 → 用户手动点击
+> 「开始总结」→ AI 根据真实样本归纳"正常人类怎么说/怎么写" → 用户选择通过/不通过。
+> **本期明确不注入对话提示词、不做生成后检测/重试**（注入属于后续 spec，避免未验收的基线污染对话）。
+
+- **新增「人类表达基线」子系统（主进程 `src/main/services/humanStyle/`）**：
+  - `sampleFilter.ts`：只采 `role='user'`；≥6 字；剔除系统标记（`<<<`/`<tableEdit`/`<!--`/`[角色语音提醒]`）、
+    纯符号/数字/表情；剥离标点后整串精确匹配的短指令（继续/嗯/好的/重试/然后呢…）不入库；按内容哈希去重。
+  - `sampleStore.ts`：`data/humanStyle/samples.json` 原子写 + 串行写锁；上限 2000 条 / 300000 字符，超出按
+    `collectedAt` 升序 FIFO 淘汰；`backfilled` 标记保证历史回填只做一次。
+  - `analysisPrompt.ts`：等步长抽样 + 预算截断（`sampleBudgetChars` 默认 6000，可设 2000~20000），
+    输出契约 `<summary>≤400字</summary>` + `<trial>3~6句模仿用户语气句式</trial>`，
+    上次「不通过」原因以 `<previous_rejection>` 注入。
+  - `analysisParser.ts`：剥离 think 标签/代码围栏 → 取两个标签块；缺标签降级（全文作 summary + fallback 标记）。
+  - `profileStore.ts`：状态机 `collecting → reviewing → approved`；不通过时
+    `targetSampleCount = max(当前+30, ceil(当前×1.5))`，`rejectNotes` 只留最近 3 条；清除样本同步重置基线。
+  - `humanStyleService.ts`：门槛校验（≥30 条且 ≥1500 字，或达到 `targetSampleCount`）→ 不足直接返回
+    `insufficient` **不发起 AI 请求**；`analyzing` 防重入；失败不写半成品。
+- **接线**：`characterChat:saveTestChat` 保存成功后采集（失败仅记日志，不影响保存返回）；
+  IPC 7 通道 `humanStyle:getStatus|listSamples|buildPrompt|analyze|approve|reject|clear`；
+  preload + `electron.d.ts` 同步声明。
+- **设置与 UI**：`AppSetting.humanStyle`（默认 `{ collectEnabled: true, sampleBudgetChars: 6000 }`，
+  旧 settings.json 缺失该域时按默认值运行）；设置页「对话自然度 → 人类表达基线」子块（采集开关、
+  样本预算、状态行、开始总结/查看样本/清除样本）；`HumanStyleCalibrationModal` 打开即展示
+  **本次将实际发送的完整提示词**（只读 + 复制），summary 可编辑后再「通过」。
+- **行为隔离**：全仓 `humanStyle` 引用只出现在 settings/IPC/采集/服务目录，未进入
+  `promptAssembly`/`dialogueRules`/`voiceConsistency` 等生成链路——approved 基线对对话行为零影响。
+- **⚠️ 修复（实施期自查）**：`SampleStore.clear()` 初版直接删文件，会连带丢掉 `backfilled` 标记，
+  导致"清除样本"后下次启动又回填一遍历史会话；改为写入空库并保留该标记，并补回归用例。
+- **验证**：`humanStyle` 服务 6 文件 58 用例 + Settings 2 文件 38 用例 **96 用例全绿**；
+  `tsc --noEmit` 真实报错 **498 条**与基线持平，改动文件零命中；
+  运行时采集证据：`logs/human-style/human-style_20261029.log` L39（真实对话 `+1 条`，`samples.json` 共 19 条 live 样本）。
+  UI 截图取证经用户 2026-10-29 明确选择跳过。
+
+## [v1.17.2] - 2026-10-29 - 统一更正底线规则：配合演出但不情愿 + 好感/信任大幅下降
+
+> 背景：v1.16.8 的「底线约束」（拒绝/抗拒为主 + 亲近类数值不得上升）上线后，
+> 用户反馈 **AI 走向另一个极端**（生硬拒演、破坏演出连续性）。本次按用户明确指示统一更正。
+
+- **统一后的规则（五处提示词口径一致）**：
+  1. **AI 会配合用户的演出**——用户违反角色底线时不拒绝、不中断场景，角色接受并继续演下去；
+  2. 但必须**明显不情愿**——抗拒、委屈、勉强、冷淡、沉默，或带着明确的心理代价与屈辱承受；
+     不得把越线行为叙述为愉悦、享受或令人兴奋的体验；
+  3. 同时**好感度、信任等关系类数值必须大幅下降**——单轮至少 2（通常 3~5），
+     禁止上升、`none` 或持平（初版"不得上升"过弱，模型容易输出 `none` 或 `+1`）；
+  4. **80% 越线例外保留**：好感度/信任/淫乱值等亲近类数值超过量表 80% 顶端区间时，
+     不强制不情愿与下降（理智、疲惫、压力等高值仍不构成例外）。
+- **改动文件**：
+  - `dialogueRules.ts::buildCharacterCoreConflictRules`：底线约束段改为"配合演出 + 明显不情愿 +
+    好感/信任大幅下降（单轮至少 2，通常 3~5）"，删除"拒绝/回避/愤怒"的主路径要求；
+  - `dialogueRules.ts::buildStateBehaviorPrompt`：严格豁免句同步（"仍会配合演出，但必须明显不情愿…
+    关系类数值必须大幅下降（单轮至少 2）"）；
+  - `dialogueRules.ts::buildStateUpdateInstruction`：底线事件方向约束由"降幅 ≥3、禁止上升"改为
+    "降幅 ≥2（通常 3~5）、禁止上升或 none"，并明示"角色仍可配合演出但须明显不情愿"；
+  - `promptCore.ts`：冲突裁决例外句改为"不得把越线叙述成愉悦/享受/认同；可以配合演下去，
+    但必须明显不情愿且关系类数值大幅下降（单轮至少 2）"；`buildPersonaSection` 互动示例句同步；
+  - 单测同步更新断言（`PromptBuilder.layering` / `dialogueRules.statePrompt` /
+    `PromptBuilder.personaSection`），spec 文档追加「统一更正」章节。
+- **验证**：4 个测试文件 **47 用例全绿**；`tsc --noEmit` 真实报错 **498 条**与基线持平。
+
+## [v1.17.1] - 2026-10-29 - 修复智能体路径无思维链输出、强化回复字数下限提示
+
+- **① 修复「思考内容处理=折叠」但完全没有任何思维链输出（deepseek-flash）**：
+  - 根因 A（主进程请求参数）：`AIService.streamChatAPI` / `callChatAPI` 的思维链注入有三个缺陷——
+    判断字段写成 `config.enableChainOfThought` 但 `AIConfigProvider.getConfig()` 此前**根本没返回**
+    该字段（永远 `undefined`）；参数写成**顶层** `enable_thinking`（llama-server / vLLM 会静默忽略，
+    必须嵌套在 `chat_template_kwargs` 内）；完全不读引擎的 `thinking_mode`。
+    取证：普通路径请求（`req-dcd4d262ef7f`）带 `chat_template_kwargs.enable_thinking:true`，
+    而智能体路径请求（`req-mvsyi382-jf7uav`，带 tools）**完全没有该字段**。
+  - 修复：新增 `AIService.applyThinkingParams`，与渲染层 `ChatEngine` 同一协议
+    （`thinking_mode` 三态优先，回退 `enable_chain_of_thought + capabilities.supportsThinking`，
+    统一写嵌套 `chat_template_kwargs.enable_thinking`）；`AIConfigProvider` 补暴露
+    `thinkingMode` 与 `capabilities`。
+  - 根因 B（reasoning 无回传通道）：智能体路径 `ChatEngine.runViaAgentCore` 只订阅 `agent.onToken`
+    （正文），主进程 `SSEStreamParser` 提取的 `delta.reasoning_content` 被丢弃，
+    折叠块永远收不到内容。修复为全链路打通：
+    `AIService.streamChatAPI(onReasoning)` → `AIServiceAdapter(onReasoningChunk)` →
+    `agentHandlers` 推送新 IPC `agent:reasoning` → `preload` 暴露 `agent.onReasoning` →
+    `electron.d.ts` 类型 → `ChatEngine.runViaAgentCore` 订阅并调用 `reasoningCallback`
+    （完成时补发 `('', true)` 结束信号，与普通路径一致）。正文与思考严格分离，不污染回复。
+- **② 部分模型忽略「回复长度引导」（deepseek-v4.1-flash 忽略，gemma 系列遵循）**：
+  - 日常模式原为"软参考"措辞（`通常在 X 字左右`，刻意避免硬下限引发填充式写作），
+    deepseek 系列完全无视。按用户选择「只加强提示词」改为明确下限：
+    `通常在 X 字左右，且不得少于 X 字（这是硬性下限，不是可选的风格建议）`，
+    同时保留反填充约束（禁止重复描写、堆砌形容词、复述上文、空泛抒情凑字数）；
+    强化模式（连续 3 轮短回复）改为「不足即视为本轮回复没有完成」。
+  - **未引入**生成后字数检测/自动续写/整条重写兜底（用户明确不选）。
+- **验证**：`PromptBuilder.lengthGuidance.test.ts` **23 用例全绿**（日常模式用例改为断言
+  `不得少于 300 字`/`硬性下限`/`禁止靠重复描写`）；`tsc --noEmit` 真实报错 **498 条**，
+  与基线持平，改动文件（AIService / llmProvider / agentHandlers / preload / ChatEngine /
+  AIConfigProvider / electron.d.ts）**零命中**。
+
+## [v1.17.0] - 2026-10-29 - 状态配置改显 AI 定义原因、下线角色卡「世界书关联」页签
+
+- **需求（用户原话）**：「把阶段定义按钮后面的输入框去掉，改为用户点击 AI 自定义角色初始值
+  按钮后 AI 返回的定义原因，并且去掉世界书关联这一个页签和相关代码，没什么用」。
+- **① 「阶段定义」按钮后的输入框替换为 AI 定义原因**：
+  - 原位置是「世界书路径（逗号分隔，可选）」输入框（用于配置跨阶段阈值触发世界书），
+    与「阶段定义」按钮并排，语义不直观，已移除该输入入口。
+  - 同位置改为展示一段省略号文本「AI 定义原因：…」+ Tooltip 全文，内容来自 AI 定义初始值时给出的理由。
+  - 数据层：`CharacterStateDef` 新增可选 `initialValueReason?: string`（随角色卡 `character_state`
+    raw 通道持久化）；`aiInitialValues.ts` 提示词改为要求 AI 为每个状态输出
+    `{ "value": 数值, "reason": "一句话理由" }`，新增 `parseInitialValueResults` 同时返回
+    `{ values, reasons }`（`parseInitialValues` 保留为只取值兼容入口）；
+    「AI 定义角色初始值」按钮与首轮对话自动补全两条链路均落值+落理由；
+    用户手动改动初始值时清空旧理由（避免展示与当前值不匹配的说明）。
+- **② 删除「世界书关联」页签及相关 UI 代码**：
+  - `CharacterEditModal` 页签由五个减为四个（角色信息/对话与指令/状态配置/素材管理），
+    删除该页签块与 `WorldBookRelationPanel` 引用、`SettingOutlined` 图标；
+  - 连带删除 `WorldBookRelationPanel.tsx`（198 行）整文件，以及 `CharacterEditModal` /
+    `CharacterManager` 中 `worldBookRelations` 状态、读取与保存调用、`worldBooks` 列表订阅与
+    `useMemo` 依赖、Modal 的 `worldBookRelations/setWorldBookRelations/worldBooks` 三个 props；
+  - **⚠️ 范围界定（非破坏性）**：后端能力与对话链路**保留**——
+    `characterService.getWorldBookRelations/setWorldBookRelations`、IPC
+    `character:getWorldBookRelations`、对话检索 `CharacterDialogueChat.hooks.ts` 的关联世界书消费
+    均未改动，已配置过关联的角色卡行为不变；`CharacterStateDef.worldBookPaths` 字段与
+    `stateTrigger` 跨阶段注入逻辑同样保留（兼容既有卡，仅移除 UI 输入入口）。
+- **验证**：`aiInitialValues.test.ts` + `stateTrigger.stateDecay.test.ts` **2 文件 38 用例全绿**
+  （新增 4 个带理由解析用例 + 提示词含 `"reason"` 断言）；
+  `tsc --noEmit` 总错误 498（**低于原基线 508**，因删除代码自然下降），改动文件命中 4 条
+  均属既有基线错误，无本次新增错误。运行时界面核对经用户此前「不用测了」的口径未强制。
+
+## [v1.16.8] - 2026-10-29 - 修复对话模式违反角色底线时 AI 讨好配合、好感度不降反升
+
+- **问题（用户反馈）**：对角色做违反其设定底线的事，AI 不真正拒绝、配合演出，
+  且好感度等数值**全部上升**。取证 `logs/ai-handler/ai-handler_20261029.log`
+  req-ca27ffb80fef（02:08）：Milf dog 卡明文底线「莱西拒绝孩子在场时的公开性关系，
+  这是她的底线」，用户故意在孩子在场时越线，AI 把场景快感化并输出
+  `affinity:1;lust:3;custom_2:1`（好感度 +1）。
+- **根因（⚠️⚠️ 四层提示词结构缺陷，详见 `docs/FIX_RECORDS.md` §7.98）**：
+  ① 裁决顺序「示例对话特征 > 角色设定」无底线例外，而该卡示例本身含「孩子在场半推半就」场景；
+  ② 状态更新规则只说「按剧情影响增减」，方向由模型自由裁量，讨好型本地模型一律判正面；
+  ③ 高淫乱阶段行为文本本身是「淫奴般的顺从」且声明「阶段行为优先级高于默认态度」；
+  ④ 冲突规则泛化为「性格或立场冲突」，缺「角色卡明文底线」锚点，卡片「偶尔不情愿配合」成台阶。
+- **修复（提示词四处条款，纯函数文本改动）**：
+  - `buildCharacterCoreConflictRules`：追加【底线约束】段——明文底线=绝对约束；
+    违反时须拒绝/抗拒/屈辱承受，禁止写成享受；「不情愿的配合」必须带心理代价
+    且亲近类数值不得上升。
+  - `promptCore.ts` 裁决顺序：追加底线例外句（明文底线 > 示例特征与阶段行为）。
+  - `buildStateUpdateInstruction`：追加底线事件方向约束——违反底线时关系类数值
+    必须下降（降幅 ≥3），禁止上升或 none；不得以生理反应为由上调关系类数值。
+  - `buildStateBehaviorPrompt`：结尾句改为按 80% 阈值动态分支（用户补充规则：
+    「角色处于高淫乱/高信赖阶段且用户违反底线时（大于80%）则可以越过角色任何底线」）——
+    亲近类数值超过量表顶端 80%（严格 >0.8）时输出例外句（可越过任何底线）；
+    否则严格豁免句（阶段行为不覆盖明文底线）。
+- **⚠️ 重点标记：例外键按语义收窄**（自查发现的实现陷阱）：80% 例外若对任意键生效，
+  理智值/精神疲惫感/经济压力等长期 200 的生理/压力类键会使底线约束永久失效。
+  故仅亲近/性态度类键（内置 affinity 或 label 匹配 好感/信任/亲密/淫乱/发情/服从 等，
+  `BOUNDARY_EXCEPTION_LABEL_PATTERN`）可触发；四处条款文案均明示
+  「理智、疲惫、压力等高值不构成例外」，防模型从状态列表高值自行推导例外。
+- **验证**：3 个测试文件 39 用例全绿（含边界回归：恰 80% 不触发 / 85% 触发 /
+  精神疲惫感=200 不触发 / 淫乱值=70 触发）；`tsc --noEmit` 508 与基线一致、
+  改动文件 0 新增错误。运行时对话验证经用户明确豁免（「不用测了」）。
+
+## [v1.16.7] - 2026-10-28 - 修复运行中新增的 LoRA 选不到（Forge 索引未刷新 + 弹窗缓存）
+
+- **问题（用户反馈）**：把 `adapter_model.safetensors` 放进
+  `models\Lora\Qwen\` 后，应用 LoRA 选择弹窗里找不到它。
+- **根因（⚠️ 重点标记，两层叠加）**：
+  1. **Forge 只在启动时扫描一次 `models/Lora`**：运行中新放入的文件不会出现在
+     `GET /sdapi/v1/loras` 里。实测 Forge 于 16:53 启动、文件 17:10 创建，
+     查询列表 518 条**不含** `adapter_model`；手动 `POST /sdapi/v1/refresh-loras`
+     后变为 519 条并出现 `adapter_model`。
+  2. **渲染层按 endpoint 缓存列表**：`LoraSelectModal` 用 `loraCacheRef` 缓存，
+     endpoint 不变时整个应用生命周期都不会重新请求 → 即使 Forge 已重扫也看不到。
+- **修复**：
+  - `loraService.fetchLoraList`：拉取列表前先 `POST {endpoint}/sdapi/v1/refresh-loras`
+    触发轻量重扫（10s 超时，失败仅告警、不影响后续读取，兼容无该路由的旧版 WebUI）。
+  - `LoraSelectModal`：删除 `loraCacheRef` 缓存，改为**每次打开弹窗都重新拉取**。
+  - 搜索过滤由仅匹配 `name` 扩展为 `name + alias + path`：`adapter_model` 这类通用文件名
+    可按目录名（如 `qwen`）或别名搜到。
+- **验证**：`refresh-loras` 返回 200 后列表 518 → 519，新增项
+  `adapter_model | G:\AI\sd-webui-forge-neo\models\Lora\Qwen\adapter_model.safetensors`；
+  `tsc --noEmit` 无本功能新增错误。
+- **使用提示**：LoRA 选中后以 `<lora:adapter_model:权重>` 注入 prompt，Forge 按**文件名**
+  查找，不要改名；该文件与 `pussyV2.safetensors` 同在 `Qwen` 分类下。
+
+## [v1.16.6] - 2026-10-27 - 修复首轮人设弹窗只剩「通用人设」（人设列表未加载/被会话清理）
+
+- **问题（用户反馈）**：角色卡初始消息为空时首次对话能选全部用户人设；初始消息不为空时
+  只能选「通用人设（user）」。
+- **根因（`useChatSessionStore` 生命周期 + 弹窗渲染不完整）**：
+  - `usePersonas()` 的加载 effect 依赖 `[]`，只在组件挂载时读一次 `avatars/*.json`；
+  - `[characterInfo.characterCardId]` 重置 effect 的 cleanup 调用 `endSession()`，
+    把 `personas` 清成 `[]`、`personasLoading` 置 `true`，而加载 effect 不会重跑
+    → 会话卡 ID 变化（对话窗口内切换角色卡 / 卡信息分阶段到达）后人设列表永久为空；
+  - `FirstRoundPersonaModal` 的「通用人设」是硬编码项、用户人设依赖 store 列表，
+    且没有「加载中」占位 → 列表为空时外观就是「只有通用 user 可选」。
+- **修复**：
+  - `usePersonas(sessionKey)` 改为随角色卡 ID 重新加载（并在重载时先置 loading），
+    调用处传 `characterInfo.characterCardId`；
+  - `FirstRoundPersonaModal` 新增 `loading`：读取人设期间禁用全部选项并显示
+    「正在读取用户人设列表…」，加载完成且确实无用户人设时给出「未检测到用户人设文件」提示；
+  - `CharacterDialogueChat` 传入 `chat.personasLoading`。
+- **验证**：`tsc --noEmit` 508 个错误与基线一致；运行时用 `first_mes` 非空的 `The_Suit.png`
+  （63 字）开新对话，弹窗完整列出 8 个用户人设 + 通用人设（详见 `docs/FIX_RECORDS.md` §7.97）。
+
+## [v1.16.5] - 2026-10-26 - 治理自动开场白同质化（取消示例取样，示例全量进 system）
+
+- **问题（用户反馈）**：同一角色连续多次开局，AI 生成的开场白几乎逐句重合
+  （`"嗯，快过来，给姐姐抱抱嘛。"`），且用户已从角色卡删掉「慵懒」也无改善。
+- **日志取证**（`logs/ai-handler/ai-handler_20261025.log`）：
+  - 该卡 13 次开场白输出（L677/L817/L1006/L1092/L1220/L1308/L1590/L1776/L1862/
+    L1948/L2034/L2126/L2222/L2337）骨架完全一致：午后阳光 → 瘫沙发 → 半闭绿眼 →
+    白T恤 → 尾巴慢悠悠 → 听到开门声 → 侧头 → 拍拍身边空位 → 「快过来，让姐姐抱抱」。
+  - 根因：`buildExampleVoiceProfile` 的 `samples` 固定取 `turns.slice(0, 2)`，
+    24 轮示例里永远只取到 **情景一（Genny 带同学回家做客）**，模型每次只看见"回家"场景；
+    且首条样本是「空 user + `情景一：`标题」的伪轮，`<sample_dialogue>` 里出现字面情景标题。
+  - 当前卡 SYSTEM/USER 里「慵懒」出现 **0 次**（`慵懒` 是模型对同一"瘫沙发"场景的默认形容词）。
+- **改动（按用户要求：不取轮，示例只作参考，全部放进 system）**：
+  - `exampleDialogueProfile.ts`：**删除 `<sample_dialogue>` 摘录渲染**与 `samples` 取样逻辑；
+    画像块只保留统计特征（句长/句尾/称呼/动作密度/反应模式）；示例原文以
+    `rawSample`（≤2000 字符）保留，仅供 `voiceConsistency` 做中/英语言判定。
+  - `firstMessagePrompts.ts`：示例对话从 **user** 移到 **system**，以 `<example_dialogue>`
+    全量注入，并注明「仅作说话方式与行为习惯的参考，不要照抄具体场景/情节/台词」；
+    规则 3 由「必须严格遵循」改为「参考」；规则 9 要求开场白情景由 AI 自由选择。
+- **验证**：`firstMessagePrompts.test.ts`(20) + `exampleDialogueProfile.test.ts`(24) +
+  `voiceConsistency.test.ts`(9) + `voiceProfileInjection.test.ts`(5) 全部通过；
+  `tsc --noEmit` 508 个错误与基线一致。
+
+## [v1.16.4] - 2026-10-25 - 修复对话配色主题文字可读性（8 套配色全部校准）
+
+- **问题（用户反馈）**：绿色主题下用户气泡里的文字看不清。实测为 **sage 暗色**：
+  用户气泡沿用 `--pal-primary` 渐变（#6f9c80→#8bb59a），白字对比度仅 **2.3-3.1:1**；
+  气泡内的台词/动作高亮用阅读语义色（`#e0b878` / `#9fc0cf`），对比度更只有 **1.9:1**。
+- **全量审计（8 套配色 × 亮/暗）**：
+  - 用户气泡白字：sage/sepia/slate（亮+暗）全部 **1.7-3.2:1** 不合格，仅 violet 4.2-4.5 擦边；
+  - 亮色主题次要文字 `--pal-text-2`：3.1-4.0:1（12px 时间戳/提示看不见）；
+  - 亮色主题用户名色 `--pal-accent-2`：3.3-4.0:1。
+- **修复**：
+  - 新增 `--pal-solid` / `--pal-solid-2`（每套配色单独校准，白字对比度 ≥4.63），
+    用于用户气泡、发送按钮、配置面板选中按钮、用户头像 → 全部承载白字的实心面统一切换；
+  - 用户气泡内 `.message-renderer-quote-highlight` / `.message-renderer-action` 改为气泡前景色派生
+    （白色 + 白色半透明底色/左侧色条），不再使用只对深色助手气泡有效的浅色语义色；
+  - 用户气泡内时间戳改白色 72%；
+  - 亮色主题 `--pal-text-2` 与 `--pal-accent-2` 加深至 ≥4.6:1。
+- **验证**：8 套配色对比度全部达标（正文 ≥9.7、次要文字 ≥4.6、气泡白字 ≥4.63）；
+  临时验证页截图确认 4 套配色 × 亮/暗共 8 张卡片的台词与动作均清晰可读（验证页已删除）。
+
+## [v1.16.3] - 2026-10-25 - 自动开场白篇幅上调并强制详细情景
+
+- **问题（用户反馈）**：角色卡无初始消息时自动生成的首轮开场白字数过少，不符合
+  「为本轮对话中的 AI 角色和用户人设设定一个详细的情景」的诉求。
+- **日志取证**：22:51:58 的开场白请求命中旧规则「长度控制在 100 到 260 个汉字之间」，
+  AI 实际只回 **150 字**（`"嗯，Genny回来了么。"` 一句招呼 + 两个动作），
+  模型贴着区间下限写。
+- **改动**（仅自动开场白，`firstMessagePrompts.ts`）：
+  - 篇幅由「100-260 字」上调为 **400-700 字**，并要求篇幅不足时补具体细节而非形容词凑字。
+  - 写作规则第 4 条改为**详细情景三要素**：①场景与环境细节（地点/光线/物件/声音）；
+    ②角色当下状态与正在做的事（姿态/动作/神态/心理）；③能让用户自然接话的互动契机。
+    明确禁止「只写一句招呼、一个孤立动作或纯心理独白」。
+  - user 提示词末句「第一句话」改为「**第一条消息（开场白）**」——"一句话"会诱导模型只写一句。
+  - 角色卡编辑页 AI 生成 first_mes 的口径未动（仍 50-200 字），按用户选择只改自动开场白。
+
+## [v1.16.2] - 2026-10-25 - 对话场景剔除「补助词 / 加语气词」两条过度泛化规则
+
+- **问题（用户反馈）**：`#28 多用口语助词` 与 `#33 人物对话多用语气词` 不适用于 RP 角色扮演——
+  有的角色爱用语气词，有的角色说话就是干净短句，不能一概而论；台词用不用语气词/助词必须
+  **完全以角色卡示例消息为准**。
+- **改动**：对话场景的自然中文规则由全量 #28-#40 改为 **#29-#32、#34-#40**，
+  仅剔除这两条；规则块标题同时标注剔除原因与"以示例为准"。
+  实现方式是按行首 `#NN ` 标题切分过滤（`omitZhRuleSections`），而非复制一份文本，
+  避免后续改一处漏一处的规则漂移。
+- **其他场景不变**：润色 / 世界书 / 小说 / 角色卡字段生成仍使用全量 #28-#40。
+- 对话 humanizer 块 6358 → **5605 字符**（-753），进一步降低与角色示例竞争的指令量。
+
+## [v1.16.1] - 2026-10-25 - 对话去AI味规则不再压制角色示例
+
+- **问题（用户反馈）**：对话模式下《RP文本高频AI腔——发现即改写》整块注入后，角色卡示例消息
+  （用户手工维护、本身无 AI 腔）的说话方式被压过，AI 回复偏离示例的短句、裸台词与口头禅。
+- **日志取证**：`logs/ai-service/ai-service_20261025.log` 中 `req-mvnr4vh6-0tjli1`（19:36），
+  system 共 24150 字符，humanizer 块占 10196 字符（**42.2%**），画像/示例仅占前 28%。
+- **改动（做减法，不加重规则）**：
+  - 对话场景不再注入 27 模式完整指南（约 4000 字符，面向说明文/新闻文体，
+    多条与 RP 示例的短句、裸台词、逐行分段习惯冲突）；仅保留 RP 词表 + 用户定制 #28-#40。
+    humanizer 块 10196 → 6358 字符（-37.6%），对话 system 占比 42% → 约 31%。
+  - 新增一段「适用边界｜示例优先」：本区只约束模型临时自创的表达；
+    `<character_voice_profile>` / `<example_dialogue>` / 内置初始消息 / 历史对话中的用词、句长、
+    动作密度、口头禅、称呼与语气词一律保留原样（"一丝不挂"等固定搭配命中词表也不改写），冲突时以示例为准。
+  - 一致性重试反馈补一句：示例里的说话习惯不要为了去 AI 味而改掉，避免两层规则互相拉扯。
+  - 润色 / 世界书 / 小说 / 角色卡字段生成四个场景仍使用完整 27 模式指南，行为不变。
+
+## [v1.16.0] - 2026-10-25 - 用户反馈驱动的智能重生成
+
+- 素材生成弹窗的「重新生成」改为**先收集反馈再生成**（无当前结果时仍直接重试）：
+  点击后弹出居中模态框，包含引导文案、多行输入框、「取消」/「确认重生成」。
+- 新增主进程 `character-form:revise`（`characterFormAnchorService.revisePrompt`）：
+  把「用户反馈 + 原始生成参数 + 上一次最终提示词」整合后交给激活的 AI 引擎，
+  由 AI **只针对反馈涉及的部分**修正提示词，其余设定（角色、画风、构图）保持不变。
+- 输出格式随出图引擎自适应：Qwen → 中文自然语言；SDXL → 英文 Danbooru 标签串
+  （避免中文句子被 CLIP 打碎）。
+- 生成阶段：确认后先显示「AI 正在修正提示词」的加载态，随后自动进入原有生成流程；
+  新图追加到历史并切换显示（旧图仍可左右浏览），并记录本次实际发送的提示词与 seed。
+- 反馈重生成时**跳过第 ③ 步融合**：修正后的提示词直接作为最终产物，
+  否则融合会把用户的修改要求重写掉。
+- 交互兜底：点击遮罩 / 取消 / ESC 可关闭；空输入点确认给出友好提示；
+  AI 修正进行中禁用关闭与输入，失败时提示重试且不消耗出图请求。
+- 不影响首次生成：只有「重新生成」入口走反馈流程。
+
+## [v1.15.2] - 2026-10-25 - 初始消息两条路径同步示例对话画像约束
+
+- **背景（用户反馈）**：v1.15.0 的一致性防线只作用于「对话轮次」，开场白仍是自由发挥。
+  用户要求同一套逻辑覆盖初始消息的两条路径：① 角色卡内置 `first_mes`；② `first_mes` 为空时自动生成。
+- **改动**：
+  - `exampleDialogueProfile.ts`：`buildExampleVoiceProfile` 新增 `firstMessage` 入参，
+    内置开场白按空行切段、剥离「角色名：」前缀后作为角色台词并入统计（句长/句尾/口头禅/动作密度）；
+    动作密度分母改为 `轮数 + 开场白段数`；`ExampleVoiceProfile` 新增 `firstMessageIncluded`，
+    画像头 `source` 动态为 `mes_example` 或 `mes_example+first_mes`。
+  - `promptCore.ts` / `promptTypes.ts` / `usePromptBuilder.ts`：把 `first_mes` 透传到提示词装配，
+    使**内置初始消息**也能成为画像证据（无 `mes_example` 仅有开场白的卡片同样生效）。
+  - `firstMessagePrompts.ts`：自动开场白生成的 system 注入
+    `<character_voice_profile priority="highest">`（位于写作规则之前），规则 3 改为
+    「严格遵循画像提炼的说话方式/动作习惯/称呼」；示例对话标签升级为「语言与行为的直接证据」。
+  - `characterFirstMessageAI.ts`：生成后调用 `checkVoiceConsistency`，命中硬违规时附
+    `buildVoiceFeedback` **最多重写 1 次**，择优返回（`clean / clean-by-retry / kept-better-retry / kept-original`），
+    日志 `[VoiceConsistency] round=… violations=… retries=… result=…` 可直接取证。
+- **测试**：`exampleDialogueProfile.test.ts` 新增 6 例（仅 first_mes 建画像 / 前缀剥离 / 分母 / 画像头标注），
+  `firstMessagePrompts.test.ts` 新增 3 例（画像块位置与措辞、无示例回退），共 55 用例通过；
+  相关 `PromptBuilder.*` / `e2e-character-consistency` 186 用例通过；`tsc --noEmit` 508 行（与基线一致，新增文件 0 错误）。
+
+## [v1.15.1] - 2026-10-25 - 修复「无初始消息自动开场白」完全不生效（v1.14.0 功能首版失效）
+
+- **现象（用户反馈）**：角色卡无 `first_mes`，首轮人设弹窗提示「选择人设后会自动生成开场白」，
+  但选定人设后弹窗直接关闭，**既没有开场白、也没有任何报错**，聊天区停留在「0 条消息」。
+- **根因（⚠️ 重点标记）**：`buildFirstMessagePrompt` 对 `mesExample` 直接调用 `.trim()`，
+  而 SillyTavern v2/v3 角色卡的 `mes_example` 运行时是 **`string[]` 数组**
+  （`CharacterInfo` 静态类型却声明为 `string`，`useCharacterSwitch` 原样透传）→ `TypeError: c.mesExample.trim is not a function`。
+  该异常发生在 `aiGenerateFirstMessage` 的 `try` **之外**，一路冲出 `handleFirstRoundPersonaSelected`
+  （该回调只有 `finally` 没有 `catch`）→ 弹窗照常关闭、AI 请求从未发出、无失败提示。
+  - 取证：修复前 `ai-handler` 日志只有「AI 定义初始值 + 人设匹配」两条请求，**始终没有开场白请求**；
+    状态文件 `memories/state/Lynne.json` 在 12:06:03 正常落库，证明流程已走到人设匹配之后。
+- **修复**：
+  - `firstMessagePrompts.ts` 新增 `toText()` 归一化（string 直接 trim；数组过滤空值后 `join('\n\n')`；
+    其余类型降级为空），所有卡片字段（名称/描述/性格/场景/示例对话/角色扮演指令/创作者备注）统一走该函数；
+    `FirstMessageCharacterContext.mesExample` 类型放宽为 `string | string[]`。
+  - `characterFirstMessageAI.ts` 把提示词构建移入 `try`，任何构建异常都会被捕获并记录日志后返回 null，
+    由调用方弹出「开场白自动生成失败」提示，不再静默失效。
+- **验证**：
+  - 单测 `firstMessagePrompts.test.ts` 新增「mes_example 为字符串数组」「脏数据（对象/数字）降级」两例，
+    共 15 用例全部通过。
+  - 运行时取证（真实角色卡 Lynne，人设 Deeja）：修复后 `ai-handler_20261025.log` 出现
+    `12:16:22 req-1792901782378-7rru0mdh` 请求，system 为「写出「Lynne」在故事开场时对用户说的第一条消息（开场白）」；
+    `12:16:40` 返回 214 字符；UI 头部由「0 条消息」变为「1 条消息」，聊天区渲染
+    「*Lynne 慵懒地瘫在沙发上…「嘿，Deeja，你总算来了…」」；同一时刻 `memories/chats/Lynne/versions/chat/v20261025_121640_wzxqhb.json`
+    落库 1 条 assistant 消息。
+
+## [v1.15.0] - 2026-10-25 - 示例对话画像：角色一致性四层防线（对话示例权重高于描述性设定）
+
+- **根因（⚠️ 重点标记，用户反复反馈"AI 回复严重偏离角色卡"）**：
+  1. 系统提示把 `mes_example` 标为 `<example_dialogue style_only="true">`，语义上降权为"只学语气"，
+     模型于是复述 `personality` / `description` 等描述性文本，而不是模仿示例里的真实反应；
+  2. `<priority_note>` 的裁决顺序里根本没有"示例对话"，描述性设定天然压过示例；
+  3. `post_history_instructions` **从未进入对话链路**（`CharacterInfo` / `useCharacterSwitch` / 提示词装配 0 引用）；
+  4. `ContextTruncator` 注入的 depth=4 角色锚定是 `role:'system'`，
+     `ChatEngine.sanitizeChatHistory` 会无条件剔除所有 system 历史消息 → 该锚定**从未送达模型**。
+- **载体验证结论（决定实现形态）**：`system_prompt` = 主载体；最后一条 user 消息后缀 = 唯一可靠的历史后载体；
+  历史内 system 消息与 `post_history_instructions` 均不可用（前者被剔除、后者未接线）。
+- **新增**：`CharacterDialogueChat/utils/exampleDialogueProfile.ts`
+  - `parseExampleDialogue`：<START> 分隔、字符串/数组字段、`{{char}}`/`{{user}}`、`You:`/`Char:`、
+    实际角色名、半角/全角冒号、续行归属、无标签叙述行归角色；
+  - `buildExampleVoiceProfile`：确定性提炼句长/短句率、省略号/问句/感叹频率、句尾高频字、
+    口头禅（≥2 次证据）、称呼（≥2 次）、星号动作密度与高频动词、用户意图→反应模式（≥2 次），
+    **证据不足的项一律不输出**；
+  - `renderVoiceProfileBlock`（≤1200 字）/ `renderVoiceAnchorCompact`（≤160 字）/
+    `appendVoiceAnchorToLastUserMessage`（副本注入，不改原数组）。
+- **新增**：`utils/voiceConsistency.ts` —— 生成后确定性校验（零额外 AI 调用）：
+  硬违规 = 助手腔 / 元声明 / 语言错配 / 动作描写缺失；软信号 = Markdown 结构 / 句长漂移（仅记录）。
+  `buildVoiceFeedback`（≤400 字）要求"直接以角色身份重写，不要解释/道歉/提及规则"。
+- **改动**：
+  - `promptCore.ts::buildCharacterContext`：`<character_voice_profile priority="highest" source="mes_example">`
+    置于 `<role_identity>` **之前**（系统提示最优先级位）；有画像时 `<priority_note>` 裁决顺序改为
+    「示例对话特征 > 角色设定 > 数值状态…」，并声明描述性文本与示例冲突时以示例为准；
+    原始 `<example_dialogue>` 去掉 `style_only="true"`，语义升级为"语言与行为直接证据"。
+  - `parseMesExample` 兼容层委托新解析器，返回结构 `{ user, char }[]` 不变。
+  - `CharacterDialogueChat.hooks.ts`：请求级解析一次画像 → 普通轮次在**最后一条 user 消息副本**追加
+    `[角色语音提醒]`；一致性重试时改为追加具体违规反馈（与禁词合规反馈同款载体，可叠加）。
+  - onComplete 新增一致性校验与**最多 1 次**纠正重试（仅 dialogue），检测顺序：禁词合规 → 角色一致性 → 去重；
+    日志 `[VoiceProfile]` / `[VoiceConsistency] round=… violations=… retries=… result=…` 可直接取证。
+  - `DedupConfig` 增加 `voiceFeedback` / `voiceRetryCount`；去重重试时清空过期的一致性反馈。
+  - 在 roleAnchor 调用点补 `[2026-10-25]` 已知失效注释（不改变既有行为与测试）。
+- **测试**：`exampleDialogueProfile.test.ts`（17）、`voiceProfileInjection.test.ts`（5）、
+  `voiceConsistency.test.ts`（9）；相关既有测试 `e2e-character-consistency` / `PromptBuilder.*` /
+  `buildRoleAnchorMessage` 共 64 用例全部通过。`tsc --noEmit` 错误行数 508（低于基线 614，新增文件 0 错误）。
+  全量 `vitest run`：2182 用例 / 2163 通过 / 19 失败（7 文件），失败文件全部在本次未触碰的模块（向量/RAG 原生模块、
+  章节提示词、内置技能、性能阈值、`agentModeService`），属既有/环境问题，非本次回归。
+- **真实模型冒烟（2026-10-25，不写入用户聊天记录）**：真实角色卡 `Loona`（`mes_example` 为 307 项数组）
+  经 `buildCharacterContext` + 最后一条 user 副本锚定，直连本地引擎跑 2 轮：
+  画像 `examples=27 / avgLineChars=7 / 口头禅 ["嗯啊——","呼——呼","嘶——","嗯——"]`；
+  两轮 `clean=true`（仅软信号 `length-drift`，未触发重试）；回复实际带「嗯——」「呼——呼——」「啧」、
+  短句台词 + 动作描写、称用户「你」、犬齿/尾巴/红巩膜等卡面细节，语气与示例一致。
+  应用内日志取证点：`[VoiceProfile]` / `[VoiceConsistency]`。
+- **未做（明确不在本次范围）**：不引入额外 AI 分析调用、不新增设置开关、不改 UI、
+  不修改 `ChatEngine.sanitizeChatHistory` 与 `ContextTruncator`（depth 锚定仍无效，已加注释留痕）。
+
+## [v1.14.0] - 2026-10-25 - 角色卡初始消息为空时自动生成开场白 + 修复首轮人设选择框 UI 异常
+
+- **新增**：角色卡 `first_mes` 为空（含纯空白）时，用户第一次进入该角色卡并在首轮人设弹窗中选定人设后，
+  自动基于「角色卡 + 用户人设」生成一条开场白并落库。
+  - 纯逻辑：`CharacterDialogueChat/firstMessagePrompts.ts`（`shouldGenerateFirstMessage` /
+    `buildFirstMessagePrompt` / `sanitizeGeneratedFirstMessage`），提示词与角色卡编辑页的
+    first_mes 规则对齐（动作 `*…*`、台词英文双引号、中文 100–260 字）。
+  - 调用：`characterFirstMessageAI.ts` 复用 `sendAssistantAIStreamRequest`，优先流式累积文本；
+    60s 超时 / 失败 / 空结果一律返回 null，**不写入半截文本、不阻断用户直接开始对话**。
+  - 一致性：开场白的初始态度跟随人设匹配结果（compatible / conflict / neutral），与状态数值同基调。
+  - UI：`FirstRoundPersonaModal` 新增 `needsFirstMessage`，提示「选择人设后会自动生成开场白」，
+    busy 文案覆盖生成阶段。
+- **修复**：首轮人设选择框 UI 异常。根因是选项用 antd `Button` 渲染，
+  其基础样式固定 `white-space: nowrap`，长人设名称/描述不换行导致文本溢出、弹窗被横向撑爆；
+  且 `<div>`/`<Paragraph>` 嵌在 Button 内层 `<span>` 属非法结构。
+  现改为可点击 `div`（`role="button"` + 键盘可达 + busy 禁用），新增
+  `.first-round-persona-option*` 样式（`white-space: normal` / `word-break: break-word` / 内部滚动）。
+- 单测：`firstMessagePrompts.test.ts` 13 用例（提示词入参、通用/非通用人设、三种关系基调、清洗各分支）。
+  `tsc --noEmit` 错误行数与基线一致（509）。
+
+## [v1.13.4] - 2026-10-25 - 一般图像允许 AI 润色用户的画面补充描述（背景 / 动作 / 表情）
+
+- 用户要求：一般图像里，如果用户填了画面补充描述，AI 可以对用户的输入做背景、动作、表情等细节润色
+  （例：用户写「角色正在洗澡」→ 可补成「角色正在卫生间里洗澡，浴室弥漫水汽，头发被打湿」）。
+- 实现分两层（缺失任一层都会退化）：
+  - **第 3 步 AI 融合**（`characterFormAnchorService`）：新增 `allowEnrich` 入参，仅一般图像为 true。
+    该模式下融合规则 #1 由「不得替换背景 / 不得新增道具」改为「保留主体 / 动作 / 场景意图，
+    允许并鼓励补充背景、动作、表情、镜头与氛围细节」；同时取消「人类角色无形态/画风增量就不融合」的早退，
+    否则润色永远不会执行。
+  - **基础提示词兜底**（`buildQwenSceneSpec('general')`）：融合失败或未配置引擎时，框景句里同样写明
+    「以用户描述为准，并补充合理的背景、动作、表情与氛围细节」。
+- 通道：`character-form:compose` 的 `allowEnrich` 已贯通 preload / electron.d.ts / 两个调用点，
+  非 general 模式（表情 / 立绘 / 三视图 / 批量表情）保持原有「严格保留、禁止改写」行为。
+- 边界：润色不得改变用户写明的场景与动作，不得引入抢注意力的道具，不得加文字 / 水印。
+
+## [v1.13.3] - 2026-10-25 - 一般图像解除「半身景别 / 面部重点」约束，未填描述时由 AI 自主设计场景与动作
+
+- 用户纠正：一般图像（general）模式仍在提示词里写死「半身景别，人物的上半身与面部清晰可见，
+  面部表情是画面的重点」——这是表情图的约束被误带进 general 分支。
+- 修复：`buildQwenSceneSpec('general')` 的 framing 改为
+  「景别（全身、半身或特写均可）、视角、构图与角色的动作都不做限定；下文给出了场景描述时严格按该描述绘制，
+  没有给出时请自行设计一个自然、有叙事感、符合角色设定的场景与动作。」
+  intent / background 保持不变（不破坏 TR-5.2 的不同场景区分）。
+- 极简模式（对照实验）general 分支的空描述兜底由「图中的动作」改为「自由设计一个自然的场景与动作」，
+  旧兜底等于没给指令。
+- 影响面：素材弹窗「一般图像」与对话内自动出图共用该 general 场景，两者都不再被锁成半身特写。
+- 回归守卫：`qwenPromptBuilder.test.ts` 的 general 景别用例改为「不含半身景别 / 面部重点 + 含自行设计」。
+
+## [v1.13.2] - 2026-10-25 - 表情符号提示统一改为「适合该表情的符号，如没有可以不添加」
+
+- 用户要求：不再按情绪写死符号，统一改为「适合于 XX 表情的符号，如没有可以不添加」。
+- 改动：`buildQwenSceneSpec('expression')` 的符号句由「画面中可以出现{逐情绪符号}」改为
+  `画面中可以添加适合「{中文表情名}」表情的符号，如没有可以不添加。`
+  （缺 label 时退化为「适合当前表情的符号」）；函数第 4 参由 `emotionKey` 改为 `emotionLabel`。
+- 删除死代码：`qwenEmotionSymbols.ts`（31 条逐情绪符号字典）及其测试
+  —— 生产代码已零引用，仅剩自引用；符号的选择权交还模型，避免符号抢过面部表演。
+- 回归守卫：`qwenPromptBuilder.test.ts` 的符号用例改为断言通用句式 + 反断言旧专属符号文案。
+
+## [v1.13.1] - 2026-10-24 - 【重点修复】表情提示词补上表情名称 + 修复「31 张表情是同一张脸」
+
+- 用户严厉批评：「你在生成角色表情的提示词里没有添加表情的名称，你都不把生成什么表情告诉 AI 模型，
+  AI 模型怎么能生成正确呢？」→ 核查确认属实。
+  **根因**：`qwenPromptBuilder.describeEmotion` 命中 `EMOTION_ZH_PHRASE` 时把 `label` 整个丢弃，
+  提示词里只剩「带着仰慕的神情，眼神发亮」这类描写，模型从头到尾没被告知「要画哪一种表情」。
+  修复：`表情是「{中文表情名}」，{神态描写}`；未收录词典的自定义情绪保留 `{label}的神情` 兜底。
+- 用户进一步要求「逐项审核 Lynne 全部 31 个表情，不符合就结合预置提示词调整」。
+  **审核证据**：`appData/data/character-expressions/0ec945bef7d3235b/` 31 张（20:39–23:41 生成，
+  早于上述名称修复）。达标 10 张、部分达标 10 张、不达标 11 张；共通病灶是**全部为「半闭眼 + 闭嘴」的同一张脸**，
+  仅靠问号/爱心/汗滴区分情绪；画风、物种、发色、构图一致性良好。
+  **根因**：表情提示词最后一句（近因效应最强）写着「幅度克制，不要夸张地睁大眼睛、不要做出与这一基调不符的表情」，
+  把 Lynne 的「慵懒半闭眼」当成硬约束，压平了全部情绪；且神态词典只写「神情/眼神」，没有嘴形与眉毛。
+  修复三点：
+  1. `personaClause` 新定位——气质只决定浓度，不得削平面部动作（删除「不要夸张地睁大眼睛」禁令）；
+  2. expression framing 新增区分度约束——嘴形与眉眼方向必须随情绪明显变化，符号不能替代面部表演；
+  3. `EMOTION_ZH_PHRASE` 31 条全部补写「眼睛开合 / 眉毛方向 / 嘴形」三要素，
+     相邻情绪（愤怒-恼怒-不满、悲伤-悲痛-愧疚、愉悦-喜悦-开朗…）刻意用相反的面部动作拉开差异。
+- 回归守卫：`qwenPromptBuilder.test.ts` 新增「表情名称必须进入提示词」用例；
+  `qwenPersonaCues.test.ts` 更新为「气质只定浓度、不得压平情绪」。
+
+## [v1.13.0] - 2026-10-24 - 批量表情生成同步单张管线 + 全选生成 + 生成中实时预览
+
+- 用户要求：「AI生成全部表情，同步当前单个表情的生成逻辑，全选生成，并且已生成的表情应该能够在生成过程中能够看到」。
+- **批量生成改为渲染层逐张复用「单个表情」管线**（`AssetGenerateModal.handleBatchStart`）：
+  - Qwen 引擎：每张都走 `characterForm.compose`（AI 分析参考图 + 角色设定 → 融合提示词）→
+    `sd.generateQwenWithReferences`（参考图 + 画风锁 + seed），与单张表情完全一致；
+  - 非 Qwen：`sd.generateExpression`（img2img），与单张表情一致；
+  - 全选 = 全部预置 31 个情绪 + 全部自定义情绪，一次性排队生成；
+  - 每张成功后立即 `saveExpression` 落盘并 `loadExpressions` 刷新，父级表情列表同步可见。
+- **生成过程中可看到已生成表情**：新增逐张状态 `batchItems` 与缩略图网格（生成中 / 成功 / 失败三态），
+  完成态也保留网格；不再是「全部结束才看到」。
+- 取消改为渲染层标志位（当前这张完成后停止），不再走主进程取消通道。
+- **删除废弃代码**（主进程批量循环已无调用方）：`sd:generateAllExpressions`、`sd:cancelGeneration`、
+  `sd:generationProgress` / `sd:generationComplete` 事件、`isCancelled` / `safeSend`、
+  preload 与 `electron.d.ts` 中对应声明、组件卸载时清理监听器的 effect。
+
+## [v1.12.9] - 2026-10-24 - 【重点修复】极简生成：负面词无效 → 只发正面句；立绘被当成「图片补全」
+
+- 用户反馈：① 极简模式负面提示词没生效，输出仍有文本框和文字；② 立绘生成变成「原图下半身补全」，
+  上半身与原半身照一模一样，而不是重新画一张全身立绘。
+- **问题 1 根因**（Forge 源码 `backend/diffusion_engine/qwen21.py:60-87`）：开启参考图后
+  `get_learned_conditioning` 走 `get_learned_conditioning_with_image`，文本条件由 Qwen3-VL 8B 当「指令」理解，
+  负面侧同样带着参考图语义编码，**没有独立排除通道** → 负面词形同虚设。
+  修复：极简模式不再发负面提示词（`negativePrompt: ''`，删除 `QWEN_MINIMAL_NEGATIVE_PROMPT`），
+  文字压制改写进正面句末「，画面中不要出现文字、文本框和对话框」。
+- **问题 2 根因**：Forge 的 Qwen 2.1 参考图模式本质是 **Edit**（`qwen21_do_reference` 的 info 即
+  "enable Edit ; disable img2img"，参考图 latent 经 `dynamic_args.ref_latents` 直接拼进 DiT 序列）。
+  原措辞「将图中角色**替换为**全身立绘」是编辑指令 → 模型保留半身照上半身、向外补画下半身 = 图片补全。
+  修复：立绘/三视图/一般图像改为「**参考图中角色的外貌与画风，重新绘制一张全新的…，从头到脚完整可见**」，
+  把「参考」与「生成新图」分开；表情模式保留编辑语义（改表情本就是编辑）。
+- 提示：参考图本身是半身照时，Edit 范式仍可能倾向沿用取景，想让立绘更稳请用**全身**参考图（三视图/立绘素材）。
+
+## [v1.12.8] - 2026-10-24 - 极简生成：补上「压制文字与文本框」的负面提示词
+
+- 用户要求：「极简模式下再加上不携带文字和文本框的负面提示词限制」。
+- `AssetGenerateModal` 新增常量 `QWEN_MINIMAL_NEGATIVE_PROMPT`
+  （文字，文本，文字框，文本框，对话框，对话气泡，字幕，标题字，水印，签名，logo，漫画分镜框），
+  极简生成时作为 `negativePrompt` 传入 `sd.generateQwenWithReferences`。
+- 仍保持对照基线纯净：只压制文字类元素，不注入角色特征 / 质量类负面词；生成按钮 tooltip 同步说明。
+
+## [v1.12.7] - 2026-10-24 - 【修复】首轮对话「选择人设后数值不变」：初始值自动补全 + top_k 归一化
+
+- 用户诉求：「如果用户忘记了设置角色的初始值，那么在进行首轮对话变更数值之前，先执行角色卡状态配置中的
+  AI 定义角色初始值的逻辑（方法不变只添加一次调用）」。
+- 新增共享实现：`shared/characterState/aiInitialValues.ts`（出厂默认判定 / 输出解析 / 提示词，从
+  `CharacterStateConfigPanel` 抽出）+ `renderer/components/Character/characterInitialValuesAI.ts`（流式调用封装）。
+  状态配置面板与首轮对话共用同一套逻辑。
+- 首轮链路（`CharacterDialogueChat.hooks.handleFirstRoundPersonaSelected`）：`hasUnsetInitialValues(defs)`
+  为真（任一状态仍等于出厂默认：对称型 0 / 绝对型满值）时，先调用一次 AI 定义角色初始值，替换本次
+  `defs.defaultValue` 基准，再叠加人设匹配偏移；结果不写回角色卡。
+- 【重点标记】两个此前被误判的根因：
+  ① `ChatEngine` 无条件写入 `top_k=0`（设置面板「关闭」语义），部分 OpenAI 兼容后端直接 400
+     （`top_k must be -1 (disable) or at least 1, got 0`）→ 人设匹配请求整条失败。现 `top_k <= 0` 归一化为 `-1`。
+  ② `aiDefineInitialValues` 取 `finalText || acc`，但主进程 `ai:stream:complete` 回传的是**最后一个 SSE
+     data: 行**（增量 delta 片段），`finalText` 只是尾部几个字符 → JSON 解析恒失败。现优先用流式累积 `acc`。
+- 运行时证据（生产构建 + CDP 驱动，2026-10-24 13:30）：
+  `AI 已定义角色初始值：{"affinity":35,"lust":25,"custom_2":140,"custom_3":120,"custom_4":0}`，
+  落盘 `state/Reina.json` 与该值一致；人设匹配请求 `top_k=-1` → `status=200`，
+  返回 `{"kind":"neutral","values":{...}}`。
+
+## [v1.12.6] - 2026-10-24 - 【修复】极简生成把多张参考图拼成一张画布 → 输出多个角色
+
+- 用户实测：极简模式输出图里有 **4 个人**，原因是 Qwen 的 `ImageStitch` 会把勾选的多张参考图
+  **拼成一张画布**再做视觉编码；极简指令「将图中角色替换为…」没有额外构图约束，模型照抄拼接画布的单角色数量。
+- 修复：`handleMinimalGenerate` 中 `buildQwenReferences()` 结果 **只取第一张**（`.slice(0, 1)`），
+  极简模式语义即「单角色 + 单参考图」；正式四步管线仍按用户勾选的多张参考图执行，
+  `qwen21ReferenceBuilder` 的去重/拼接逻辑未改动。
+- 日志改进：`[AssetGenerateModal] 极简生成完成` 的 `references` 字段标注「仅取第一张，已忽略 N 张」。
+
+## [v1.12.5] - 2026-10-24 - 素材生成：「极简生成」对照按钮（一句替换指令 + 参考图）
+
+- 用户要求：「在生成按钮旁边设置一个极简生成的按钮，功能是简单的提示词：将图中角色替换为 XX 表情 /
+  XX 动作…等，不添加其他说明和后续的 AI 分析等逻辑，我想试试这种效果如何」。
+- `AssetGenerateModal`（Qwen 引擎时渲染）：生成按钮右侧新增「极简生成」。
+  按模式拼**一句**指令：表情 →「将图中角色替换为{情绪}表情」；立绘 →「将图中角色替换为全身立绘」；
+  三视图 →「将图中角色替换为{槽位}三视图」；一般图像 →「将图中角色替换为{补充描述|图中的动作}」。
+- 刻意做减法（对照基线）：跳过四步管线的 AI 分析与提示词融合、不注入角色特征 / 性格 / 画风锁 /
+  负面提示词、不携带角色 LoRA；只把该句 + 参考图交给 Qwen，seed / 尺寸 / 端点沿用当前参数。
+  无参考图时提示「极简生成需要至少一张参考图」。结果与正式生成共用同一图片列表、提示词与 seed 回显。
+
+## [v1.12.4] - 2026-10-24 - 角色素材生成：seed 回显 + 按角色卡固定画风
+
+- 用户诉求：「seed 值对于角色素材图片的生成影响甚远……每次生成完毕后显示本次 seed，
+  挑选合适的保存到本角色卡素材管理中，来固定画风，未配置 seed 值则随机 -1」。
+- 主进程：`SDGenerationOptions.seed` / `SDGenerationResult.seed`；`sdGenerationService` 在
+  `generateTxt2Img` 与 `generateQwenWithReferences` 请求体传 `seed`（缺省 `-1`），并用 `extractSeed`
+  从响应 `info.seed` 解析**实际使用值**（解析失败为 `undefined`，不伪造）。
+- 持久化：新增 `assetService.getGenerationSettings` / `saveGenerationSettings`，落盘到
+  `{userData}/data/character-assets/<hash>/generation-settings.json`（跨 assetType 共用），
+  未配置 / 损坏一律回 `{ seed: -1 }`；配套 `asset:getGenerationSettings` /
+  `asset:saveGenerationSettings` IPC 与 preload / 类型声明。
+- 渲染层 `AssetGenerateModal`：参数栏新增 Seed 输入（`-1` = 随机）+「恢复随机」；
+  生成结果下方显示「本次 Seed：xxx」并提供「保存为固定 seed」按钮（保存后打「已固定为本角色卡 seed」标签）；
+  历史图片左右切换时 seed 同步切换；关闭弹窗清空。
+
+## [v1.12.3] - 2026-10-24 - 生成结果下方回显「最终发给 Qwen-Image 的提示词」
+
+- 用户要求：「在生成图片完毕后的下方展示最终发给 qwen-image 的提示词，我要检查」。
+- `AssetGenerateModal` 新增 `sentPrompts` 状态（与 `generatedImages` 一一对齐），生成成功时记录
+  **该图实际发给引擎的最终提示词**——Qwen 路径下是四步管线第 ③ 步的 AI 融合产物，而非弹窗里的原始画面描述。
+- 结果区在成功提示下方新增提示词面板：标题随引擎显示「最终发给 Qwen-Image / 出图引擎 的提示词」，
+  等宽字体、可滚动、可选中，带「复制」按钮（`navigator.clipboard`，失败时提示手动复制）。
+- 左右切换历史图片时面板同步切换到该图对应的提示词；关闭弹窗与图片历史一起清空。
+
+## [v1.12.2] - 2026-10-24 - 【重点】视觉能力探测把「图坏了」当成「不支持视觉」：Deepseek 引擎没有绿色眼睛徽章
+
+> 用户反馈：「我在修改引擎时里面的 deepseek 提示没有视觉的标志」。
+
+**根因（重点标记，运行时实证）**
+
+`AIService.probeVisionCapability` 用来测试的多模态图片常量是**损坏的 base64 PNG**：
+解码后仅 66 字节、**没有 IEND 块**。服务端做解码校验时直接 400 拒绝：
+
+```
+messages[0].image[0]: You have uploaded an unsupported image.
+Please make sure your image is valid and has one of the following formats: webp, png, jpeg, and gif.
+```
+
+探测把「测试图无效」误判成「模型不支持视觉」→ 写回 `capabilities.supportsVision=false` →
+引擎列表不显示绿色眼睛徽章，且所有按该标志做的门禁（漫画分析、多模态特征提取、Header 眼睛图标）全部降级。
+而该引擎的真实带图请求是 200（v1.12.1 的画风分析正是用它跑通的）。
+
+**实测对比（真实引擎 `deepseek-flash` @ `api.deepseek.com`）**
+
+| 载荷 | 结果 |
+|---|---|
+| 原常量（截断 1×1） | HTTP **400** unsupported image |
+| 合法 1×1 PNG（70 字节） | HTTP **400**（该供应商不接受 1px） |
+| 8×8 / 16×16 / 32×32 / 64×64 棋盘格 | HTTP **200** |
+
+**改动**：`src/main/services/AIService.ts` 的 `probeVisionCapability` 测试图换成合法 **32×32 PNG**，
+`max_tokens` 5 → 16（避免推理模型把预算耗在 reasoning 上导致空输出）。
+
+**运行时证据**：临时 Electron 探针直接调用真实 `probeVisionCapability`：
+
+```
+[probe] engine = Deepseek | stored supportsVision = false
+[probe] probeVisionCapability() = true
+```
+
+**注意（需用户操作一次）**：已存的 `supportsVision=false` 不会自动刷新。修复后需在
+设置 → AI 引擎 → 编辑该引擎点「测试连通性」（或保存），自检会自动探测并回写 capabilities，
+之后引擎列表才会出现绿色眼睛徽章。
+
+**验证**：`tsc --noEmit` 保持 614 行基线（改动文件零报错）。
+
+## [v1.12.1] - 2026-10-24 - 【重点】画风分析从未执行：`supportsVision` 静态门禁误杀激活引擎 + 画风句缺背景维度
+
+> 用户报障（v1.12.0 修复后仍复现）：「仍旧不行画风差太多了，看下日志分析下问题」。
+> 用户同时纠正了我对视觉能力的判断：「不对啊，我现在用的是 deepseek v4.1 flash 是有视觉能力的」；
+> 背景处理方向确认为「跟随参考图」。
+
+**根因（重点标记）**
+
+| # | 原因 | 证据 |
+|---|---|---|
+| 1 | `getVisionEngineCandidates` 用 `capabilities.supportsVision === true` 做**静态门禁**。该字段由 `shared/settingDefaults.ts` 默认模板初始化为 `false`，设置页只展示、无编辑入口 → 激活引擎被直接排除在候选之外，画风分析**一次都没跑过** | 修复前连续三次请求的画风句全是「沿用参考图相同的勾线方式…」套话；`form-anchor.json` 缓存全空（带图视觉失败时不写缓存） |
+| 2 | 参考图 MIME 一律拼成 `data:image/png`，角色卡 PNG 之外的上传图（JPG / WEBP）可能被服务端在解码阶段拒绝 | 参考图来源混合（角色卡 + 用户上传） |
+| 3 | 画风锚点**缺少「背景」维度**：原提示词只写「纯净的单色背景」不给明度 / 色调 → 模型自由选择，实测参考图偏暗（平均亮度 0.32~0.45、深色像素占 32%~39%），生成图偏亮（0.70），观感不属于同一部作品 | 用户上传两张对比图 + `System.Drawing` 采样统计 |
+| 4 | 融合规则没有要求「把画面描述里罗列多种技法的笼统句（平涂/厚涂/赛璐璐/水彩等）替换成实际技法」，笼统句被原样保留 | 同上三次请求 |
+
+**改动**
+
+| 层 | 文件 | 变更 |
+|---|---|---|
+| 主进程 | `characterFormAnchorService.ts` | ① `getVisionEngineCandidates` **取消 `supportsVision` 静态门禁**：激活引擎永远排第一，其后才是显式标记支持视觉的、其余引擎；一律先发真实请求，由服务端 400/415/422 决定降级（与 v1.11.1 `characterInfoAuditService` 的教训保持一致）。② 新增 `guessImageMime` / `stripDataUri`：按 base64 魔数判定 PNG / JPEG / GIF / WEBP。③ `CACHE_VERSION` 1 → 2（字段与引擎候选集变化，旧缓存失效）。④ `buildSystemPrompt` 新增第 12 项 `background`（背景明度 / 色调、纯色或渐变、虚化 / 光斑 / 环境光）。⑤ `buildFusionSystemPrompt` 新增第 8、9 条：背景必须按分析结果写具体明度与色调；笼统技法枚举句必须替换为实际技法 |
+| 纯函数 | `src/shared/utils/characterFormAnchor.ts` | `CharacterStyleAnchor` 新增 `background?`；`parseStyleAnchor` 解析并计入有效字段；`buildStyleClause` 追加「背景处理：…」段落 |
+
+**运行时证据（真实引擎 + 真实角色卡 + 真实参考图，非 mock）**
+
+```
+# 临时 Electron 探针（.runtime/hf-harness，验证后已删除）
+[harness] refs = [ 'Milf_dog.png', 'gen_1792774508509_sn68ni.png', 'gen_1792774513293_apeqn4.png' ]
+[CharacterFormAnchor] analyzed: { engine: 'Deepseek', nonHuman: true, species: '牧羊犬兽人',
+                                  anchors: 8, visionUsed: true, styleName: '欧美成人兽人漫画插画' }
+[harness] RESULT_META = { "visionUsed": true, "fused": true,
+  "background": "暗棕灰到灰褐的柔和渐变背景，带颗粒与暗角，可见床铺褶皱和阴影，无明亮光斑",
+  "styleKeys": ["styleName","linework","coloring","shading","eyesAndHair","palette","background","other"] }
+```
+
+- 当次激活引擎为 `engine_1778244894913`（`Deepseek` / `deepseek-flash` @ `api.deepseek.com`，settings 里 `supportsVision=false`），**实际带图请求成功**——正是被 v1.12.0 门禁误杀的那个引擎。
+- 分析结果包含「床铺褶皱和阴影」「漫画式拟声字和对话框」「汗滴高光」等**只有看图才可能得出**的细节，证明参考图确实进入了视觉通道。
+- 融合后的提示词已把「背景是纯净的单色」改为「背景为暗棕灰到灰褐的柔和渐变单色基调…带细颗粒与暗角…」，并把「平涂、厚涂、赛璐璐或水彩等」替换为「赛璐璐平涂为主，局部喷枪柔和渐变，色块边缘偏硬」。
+
+**验证**：`characterFormAnchor.test.ts` 17/17 通过（新增 `background` 解析 / 拼接 2 条）；`tsc --noEmit` 与基线一致（614 行输出，改动文件零报错）。
+
+**教训（已写入自我改进记忆）**：`capabilities.supportsVision` 只是 UI 展示用的默认模板值，**不能当作能力判据**；凡是「模型能不能吃图」一律先发真实请求再降级。同一个坑在 `characterInfoAuditService`（v1.11.1）与本服务各踩一次。
+
+## [v1.12.0] - 2026-10-24 - Qwen 出图改为「点击生成时」的四步动态提示词管线（修复兽人角色被画成人脸）
+
+> 用户报障：「对 Milf dog 这个角色进行立绘和素材生成时，在没有修改任何内容的情况下，生成图里是人类的脸」。
+> 进一步明确要求：① 不能写死物种词表，要动态分析角色卡内容与参考图；② **画风也要动态提取**，不能套用写死的「相同的勾线方式…」句式；
+> ③ 触发时机是**点击生成按钮时**，流程为：提取画面描述 → AI 分析参考图 + 角色描述 + 性格 → AI 融合成完整提示词 → 完整提示词 + 参考图交 Qwen 出图。
+
+**根因（本次报障，重点标记）**
+
+| # | 原因 | 位置 |
+|---|---|---|
+| 1 | 有参考图时 `basic/head/body` 外观特征被**整组丢弃**，提示词里没有物种词，只剩「物种以参考图为准」 | `qwenPromptBuilder.groupQwenTraits` / `identityFromReference` 分支 |
+| 2 | 参考图 3000×4000 缩到 `max_dim=1024`（约 768×1024），全身图头部仅约 100px；发色/蝴蝶结是大色块故生效，犬吻/兽耳/黑鼻头属小尺度结构被糊掉 | `qwen21ReferenceBuilder.QWEN21_REFERENCE_MAX_DIM` |
+| 3 | 提示词末尾是「成熟女性的风韵 / 温柔贤惠」等人类母亲叙事 + 角色名「Milf dog」，近因效应把人脸拉回来 | persona 尾句 |
+| 4 | 负面词无「人类面孔/耳朵」、`loras: []` 无角色 LoRA，缺兜底 | 日志 `image-generation_20261024.log`（3 次请求条件相同，稳定复现） |
+
+**改动**
+
+| 层 | 文件 | 变更 |
+|---|---|---|
+| 纯函数（新） | `src/shared/utils/characterFormAnchor.ts` | 形态锚点 `parseFormAnchor` / 画风锚点 `parseStyleAnchor`（容错 code fence、字符串布尔、去重截断）；`buildFormAnchorClause`（人类返回空串，非人类只锁**结构**、配色细节交回参考图）；`buildStyleClause`（**按分析出的实际画法**生成，不再是写死句式）；`mergeAnchorsIntoPrompt`（融合失败时的幂等拼接兜底） |
+| 主进程（新） | `src/main/services/characterFormAnchorService.ts` | ① `analyze`：读角色卡 description/personality + 外观描述 + 已启用标签，视觉引擎可用时附参考图，一次产出 `{form, style}`；按「输入 + 参考图指纹 + 引擎 + 版本」哈希缓存到 `character-traits/{hash}/form-anchor.json`（独立文件，不污染 traits.json）；带图但视觉失败时**不写缓存**，以便引擎恢复后重试。② `composePrompt`：点击生成时的 4 步管线，AI 融合画面描述与「形态 + 画风 + 性格」为完整提示词；融合失败降级拼接，绝不阻断出图 |
+| 主进程 | `characterFormHandlers.ts` + `ipc/index.ts` | 新增 `character-form:compose`（只暴露这一步；`analyze` 由 service 内部调用并缓存，避免死 API） |
+| 桥接 | `preload.ts` + `renderer/types/electron.d.ts` | 新增 `characterForm.compose` |
+| 渲染层 | `AssetGenerateModal.tsx` | Qwen 分支在调用 `generateQwenWithReferences` 前执行管线：`setSingleStage('analyzing')` → compose → 用返回的 `prompt` 出图；新增「正在分析参考图并融合提示词...」状态，分析/融合期间禁用生成、关闭与相机下拉；任一步失败只记 `console.warn` 并沿用原画面描述 |
+| 渲染层 | `qwenPromptBuilder.ts` | 保持只产出**基础提示词**（含通用画风锁作为兜底），并注明真实画风/物种由生成时的融合管线重写 |
+
+**引擎选择（画风必须依赖视觉）**
+
+- 画风只能从参考图读出：优先激活引擎（当前 `CREC-DS-FLASH` 为纯文本）；否则在已配置引擎里找 `capabilities.supportsVision === true` 的（`gemma4`，本机 `127.0.0.1:5000`）。
+- 全部不可用 → 降级纯文本，只分析**形态**、不产出画风句，并明确要求融合模型「不要自行创作画风描述，保留原画面描述里的画风句」。
+
+**运行时证据（真实引擎 + 真实角色卡，非 mock）**
+
+```
+# 第一次（视觉引擎 gemma4 未启动）
+[CharacterFormAnchor] 视觉引擎分析失败，尝试下一个: gemma4 AI 调用异常：fetch failed
+[CharacterFormAnchor] analyzed: { species: '犬科兽人（牧羊犬）', anchors: 8, visionUsed: false }
+[CharacterFormAnchor] composed: { baseLength: 88, fusedLength: 536, visionUsed: false }
+prompt → 「…一对牧羊犬兽耳竖在头顶两侧，细长而柔和的犬吻向前凸出，黑色鼻头湿润，
+           薄唇微张时露出略尖的犬齿…全身覆盖淡紫红色调的毛发…一条紫红色尾巴自然垂在身后…」
+
+# 第二次（基础提示词含写死画风锁，验证不会自创画风）
+"species": "犬科兽人", "styleClause": ""
+prompt → 「…画面风格严格遵循参考图：沿用参考图相同的勾线方式与线条粗细，相同的上色技法，
+           相同的阴影与高光处理，相同的眼睛与头发的画法，以及相同的色彩倾向与饱和度。」
+```
+
+结论：修复前提示词中物种信息为 **0 处**；修复后产物明确写出兽耳、犬吻、黑鼻头、犬齿、毛发覆盖、尾巴、尖爪，并原样保留画风句。
+
+**验证**：`characterFormAnchor.test.ts` 16/16 通过；`tsc --noEmit` 与基线一致（614 行输出，改动文件零报错）。
+**已知限制**：批量表情（`sd:generateAllExpressions`）走 SDXL img2img，无参考图通道，不在本管线内；对话内自动出图同理（不经 Qwen 参考图通道）。
+
+
+## [v1.11.4] - 2026-10-24 - 应用审核建议改为「AI 自然融合」，不再逐条机械替换
+
+> 用户要求：「点击 应用 X 条到角色信息 按钮时，也需要交由 AI 进行处理，将用户确认的条目通过 AI 自然的融合到角色信息中，而不是简单的替换」。
+
+**改动**
+
+| 层 | 文件 | 变更 |
+|---|---|---|
+| 纯函数 | `src/shared/utils/characterInfoAudit.ts` | 新增 `parseMergedFields`：校验 AI 融合结果（必须是 `{description,tags}` 对象、原文非空时不得返回空描述、超长拒绝）；`applyAcceptedSuggestions` 保留为兜底 |
+| 主进程 | `src/main/services/characterInfoAuditService.ts` | 新增 `buildMergePrompt` / `mergeSuggestions`：把「当前字段 + 已确认条目」一次性提交给 AI，要求写进语义相关位置、顺带改通顺；超时 120s；`logApply` 增加 `strategy` 字段 |
+| IPC | `characterInfoAuditHandlers.ts` + `preload.ts` + `electron.d.ts` | 新增 `character-info-audit:merge` |
+| 渲染层 | `useCharacterInfoAudit.ts` | 新增 `merging` 阶段（「正在由 AI 融合…」）与 `applyWarning`；AI 失败才回退本地替换并提示降级原因 |
+| 渲染层 | `CharacterInfoAuditModal.tsx` | 融合中禁用关闭、进度条与按钮文案、降级提示、完成说明 |
+
+**运行时证据（真实引擎，非 mock）**
+
+```
+[HARNESS] engine = CREC-DS-FLASH | temp = 1 | max_tokens = 40960
+[HARNESS] before = { "description": "她是一名身材苗条的犬系女性，留着栗色短发，喜欢安静地待在主人身边。", "tags": "犬娘，苗条，安静" }
+[HARNESS] elapsedMs = 589
+[HARNESS] RESULT = { "success": true, "fields": {
+  "description": "她是一名身材丰满、腰臀曲线明显的犬系女性，胸部丰满，留着长及腰的紫红色长发，额前是整齐的齐刘海，喜欢安静地待在主人身边。",
+  "tags": "犬娘，丰满，紫红色长发，安静" } }
+```
+
+未被确认项涉及的性格句「喜欢安静地待在主人身边」原样保留，冲突项与缺失项均被融入句中而不是末尾堆叠。
+
+**验证**：`characterInfoAudit.test.ts` 25/25 通过（新增 `parseMergedFields` 6 条）；`tsc --noEmit` 保持 509 基线；
+`dist/main` 构建产物包含 `character-info-audit:merge` 与融合提示词，主进程已重启加载新代码。
+
+## [v1.11.3] - 2026-10-24 - 【重点】重启后资源加载不出来：`app.isPackaged` 在 `electron .` 下为 true，dev 数据根重定向被静默跳过
+
+> 用户反馈：「你每次重启系统后资源都加载不出来，是为什么，每次都需要我再手动重启一下」。
+
+**根因（运行时实测）**：用临时 Electron 探针打印 `app.isPackaged` / `process.defaultApp`：
+
+```
+[PROBE] isPackaged = true
+[PROBE] defaultApp = true
+[PROBE] userData   = C:\Users\master\AppData\Roaming\probe-is-packaged
+```
+
+Electron 33 以 `electron .`（默认应用模式）启动时 `app.isPackaged` **返回 true**。
+而 `index.ts` 模块顶层与 `appPath.getDataRoot()` / `getDatabaseDir()` 都用 `!app.isPackaged` 判定 dev，
+于是整段 userData 重定向被**静默跳过**：
+
+| 项 | 错误落点（重启后） | 正确落点 / 用户真实数据 |
+|---|---|---|
+| 数据根 | `C:\Users\master\AppData\Roaming\creative-cafe`（空/默认 5KB settings） | `G:\AI\creative-cafe\appData`（1.3MB settings、全部角色与素材） |
+| 向量库 | `%APPDATA%\creative-cafe\database\vectors\...` | `G:\AI\creative-cafe\database\vectors\...` |
+
+→ 新启动的实例读的是空目录，角色、素材、文档全部「加载不出来」，看起来必须人工再启动一次。
+
+**修复**：`appPath.ts` 新增 `isDevRuntime()`
+（`VITE_DEV_SERVER_URL` → `NODE_ENV=development` → `process.defaultApp === true` → `!isPackaged` 兜底），
+替换全部 4 处 `app.isPackaged` 开发判定：`getDataRoot()`、`getDatabaseDir()`、
+`index.ts`（userData 重定向 + E2E 启动门禁）、`docsHandlers`（docs 目录）、
+`writingPipelineHandlers`（E2E 门禁）。
+
+**运行时证据**（修复后 `npm run dev` 真实启动日志）：
+
+```
+[App] userData redirected (dev): G:\AI\creative-cafe\appData
+[StorageManager] 应用存储路径: G:\AI\creative-cafe\appData
+[SqliteVecBackend] Database file path: G:\AI\creative-cafe\database\vectors\default\768\vectors.db
+```
+
+Electron 子进程（gpu/utility/renderer）`--user-data-dir` 均为 `G:\AI\creative-cafe\appData`；
+`tsc --noEmit` 509（基线不变，新增 0）。
+
+**修改文件：**
+- `src/main/utils/appPath.ts`（新增 `isDevRuntime()`，改造 `getDataRoot` / `getDatabaseDir`）
+- `src/main/index.ts`（dev 重定向 + E2E 门禁判定）
+- `src/main/ipc/handlers/docsHandlers.ts`（docs 目录判定）
+- `src/main/ipc/handlers/writingPipelineHandlers.ts`（E2E 门禁判定）
+
+## [v1.11.2] - 2026-10-24 - 【重点】角色信息审计：4 张图却 0 条建议 → 改为「逐图全身特征 + AI 并集聚合」
+
+> 用户反馈：「检查完了一条都没有？不可能吧，看看日志发生了什么」（4 张有效图片 / 冲突 0 / 缺失 0）。
+> 随后追加三条要求：① 判定太松，要分析全身所有可见特征（各身体部位、高矮胖瘦、配饰），
+> ② 逐图结果全部交给 **AI 聚合**，不允许代码去重，③ 聚合是**并集**——
+> 多图共性 + 只在部分图片出现的独立特征（如 3 张没穿衣服、1 张穿衣服）都要成为审核要点，
+> 最终由用户逐条决定是否采用。④ 不得忽略成人元素。
+
+**根因**：v1.11.0 的聚合完全是**代码计票**——对 `species/hair/eyes/body/outfit/markings` 六个固定键
+做「整串 trim + 小写精确相等」计数，要求「≥2 张且 ≥50%」才成立。
+但多模态模型对同一角色的描述是自由文本，同一特征几乎不会逐字相同，实测同一角色的 4 张图发色为：
+
+```
+「紫红色马尾，齐刘海」/「紫色长直发，齐刘海」/「紫色长发高马尾」/「紫红色长发双马尾」
+```
+
+→ 4 种写法各自 1 票，永远达不到「≥2 张」阈值 → `consensus: []`、`suggestions: []`，
+UI 显示「未发现需要修正的内容」。同时固定 6 键也丢掉了身高体型、胸部、四肢、配饰等信息。
+
+**修复（架构调整）**
+1. **逐图分析扩展为全身 16 个部位**（外貌概述 / 物种与种族 / 身高与体型 / 头部与面部 / 头发 / 眼睛 /
+   耳朵与角 / 颈部与躯干 / 胸部 / 腰腹与臀部 / 四肢与手脚 / 皮肤与毛发 / 服装 / 配饰与道具 /
+   标志性特征 / 画风），每项要求写出颜色、形状、大小、位置；`parseFeatures` 不再限定固定键。
+2. **聚合交给 AI**：新增 `summarizeWithAI()`，把全部逐图特征 + 当前描述/标签一次性提交给模型，
+   由模型输出 `{consensus, suggestions}`；**删除了代码侧的 `aggregateImageFeatures` /
+   `buildFieldSuggestions` / 颜色词匹配 / 阈值计票**。
+3. **并集语义**：聚合 prompt 明确「并集不是交集」——多图共性、仅 1 张图出现的独立特征、
+   互相矛盾的条目都要列出并给出 `supportImages`，由用户决定；仍只输出 `conflict` / `missing`，
+   字段有而图片没有的内容**绝不建议删除**。
+4. **成人内容**：两处 prompt 明确「本工具用于私人创作，若图片含成人向/裸露内容请如实客观描述，
+   不回避、不打码、不用『不可描述』替代」。
+5. **代码只做契约校验**：`parseAggregationResponse` 校验非法 field/kind、空 suggested、
+   未知 imageId、conflict 的 `original` 必须逐字存在于字段、missing 的值已存在则丢弃、重复去重、
+   上限 40 条，不合规条目计入 `dropped`（UI 提示「已丢弃 N 条不合规建议」）。
+
+**运行时证据**（真实 Electron 主进程 + 真实视觉模型 `deepseek-v4-pro` + 真实角色卡 `Milf_dog.png` 的 4 张素材）：
+
+| 项 | 结果 |
+|---|---|
+| 逐图分析 | 4/4 `success:true`，每张 16 个部位键 |
+| AI 聚合 | `consensus` 16~20 条，`suggestions` **6 条**（修复前为 0） |
+| 并集验证 | 含证据仅 1 张的建议：`服装（黑衣）`、`服装（腿部）`、`尾巴` |
+| 冲突验证 | `头发：栗色的短发 => 紫红色的长发`（证据 4 张） |
+| 成人内容 | 特征原文含「臀部裸露并有液体痕迹」「胯间可见淡紫色湿润痕迹」，未被过滤或委婉化 |
+| 进度事件 | `analyzing 1/4…4/4 → aggregating → done「完成：4 张图有效，生成 6 条建议」` |
+| 单测 | `characterInfoAudit.test.ts` 19/19 通过 |
+| 类型 | `tsc --noEmit` 509（基线不变，本次新增 0） |
+
+**修改文件：**
+- `src/shared/utils/characterInfoAudit.ts`（重写：删除代码聚合，新增 `parseAggregationResponse` 契约解析）
+- `src/main/services/characterInfoAuditService.ts`（16 部位逐图 prompt + `summarizeWithAI` AI 聚合 + 统一 `requestCompletion`）
+- `src/renderer/components/Character/CharacterInfoAuditModal.tsx`（特征标签走 `featureLabel`，聚合阶段文案）
+- `src/shared/utils/__tests__/characterInfoAudit.test.ts`（重写为 19 条，覆盖并集/丢弃/上限）
+
+## [v1.11.1] - 2026-10-24 - 【重点】修复「模型支持视觉却被拦」：不再用 capabilities.supportsVision 做前置阻断
+
+> 用户反馈：「出现提示：当前 AI 引擎不支持图片理解，请在设置中切换支持视觉的模型，
+> 但是我当前模型是支持视觉的」。
+
+**根因**：v1.11.0 在「点击按钮」与「主进程执行」两处都用
+`settings.aiEngines[].capabilities.supportsVision === false` 做硬前置判断。
+而该字段由 `shared/settingDefaults.ts` 的默认模板初始化为 `false`，
+**设置页只展示、没有任何编辑入口**；用户当前激活引擎 `Deepseek / deepseek-v4-pro`
+保存的正是这个默认值 → 真实支持视觉的模型被直接误杀，连一次请求都没发出。
+
+**修复**（两处同步）：
+- `characterInfoAuditService.runAudit`：删除 `isVisionExplicitlyUnsupported()` 及其前置返回，
+  一律先走真实调用；确实不支持时由 `describeHttpError` 依据服务端 400/415/422 + 图片相关报错给出提示。
+- `useCharacterInfoAudit.start`：删除同样的前端前置拦截，同时移除已无用的 `activeEngine` 选项与依赖
+  （`CharacterEditModal` 调用处一并清理）。
+
+**运行时证据**（真实 Electron 主进程，激活引擎即用户当前 `deepseek-v4-pro`，`supportsVision=false`）：
+
+| 用例 | 结果 |
+|---|---|
+| 服务端接受图片（mock 200） | `success:true`，2 张图、**6 条建议** → 不再被误拦 |
+| 服务端明确拒绝图片（mock 400 `does not support image`） | `success:false`，提示「当前 AI 引擎不支持图片理解，请…」 |
+| AI 参数缺失 | `success:false`，提示补全 temperature / max_tokens（既有行为不变） |
+
+**修改文件：**
+- `src/main/services/characterInfoAuditService.ts`（删除视觉能力前置阻断）
+- `src/renderer/components/Character/hooks/useCharacterInfoAudit.ts`（删除前置拦截与 `activeEngine` 选项）
+- `src/renderer/components/Character/CharacterEditModal.tsx`（移除 `activeEngine` 传参）
+
+## [v1.11.0] - 2026-10-24 - 角色信息反向生成：用已上传图片素材审校「角色信息」页签
+
+> Spec: `.trae/specs/audit-character-info-from-images/`。
+> 用户需求：在角色卡编辑页「角色信息」页签的字段区末尾加一个按钮，文案为
+> 「通过已有的图片素材反向生成、审核和修改角色信息」——逐张分析该角色卡关联的全部图片素材，
+> 聚合共性后与已填字段比对，给出「原有内容 / 建议内容 / 差异说明」的审核列表。
+>
+> **用户追加的硬约束（本次实现的第一原则）**：
+> 「注意仅修复冲突项+添加缺失项，如果原本描述的内容在图片里没有则不影响，不进行删除」。
+
+### 1) 新增纯函数层 `src/shared/utils/characterInfoAudit.ts`
+
+- `aggregateImageFeatures()`：按特征键计数，**共性阈值 = 至少 2 张且 ≥50% 可分析图片**；
+  未达阈值的取值记入 `outliers`，不驱动任何建议（排除单张图偏差）。
+- `buildFieldSuggestions()`：**只比对 `description` / `tags`**，产出两类建议：
+  - `conflict`（冲突）：字段里写的内容与图片共性矛盾 —— `original` **精确到冲突词**
+    （如「黑色」），说明文案标注「仅替换该词，其余原文保留」；
+  - `missing`（缺失）：图片共性在字段里完全没提到 —— 建议值追加在末尾，
+    说明文案标注「仅在末尾追加，不改动原有内容」。
+  - **「图片里没有、但原文写了」的情况不产生任何建议**，即不删除用户原描述。
+- `applyAcceptedSuggestions()`：只做「替换冲突词 + 末尾追加缺失项 + 标签 token 去重」，
+  代码注释明确「不删除任何原有内容」。
+- 两个易踩的误判已修掉（各有单测守护）：
+  - **颜色词必须贴近部位名词**（`findColorTermsNear` + `FEATURE_NOUNS`），
+    否则「黑色长裙」会被误判为发色冲突；
+  - **建议值已带后缀时只替换差异部分**（`buildReplacement`），
+    否则「黑色长发」→「银色长发」会拼成「银色长发长发」。
+
+### 2) 新增主进程服务 `characterInfoAuditService.ts`
+
+- 图片清单：角色卡 PNG → three-view → illustration → general → expression，
+  `path.resolve().toLowerCase()` 去重；清单登记但文件已丢失的记入 `skipped`，不中断分析。
+- 逐图多模态：复用 `aiConfigProvider` + `getEngineRuntimeConfig()`（**严禁默认参数**），
+  `[{type:'text'},{type:'image_url'}]`；单图 90s 超时（`AbortController`，与整轮取消信号合并）；
+  单图失败隔离（读图失败 / 非 JSON / 请求失败 → 记 `failed` 后继续）。
+- 视觉能力前置判断：当前引擎 `capabilities.supportsVision === false` 或服务端明确拒绝图片输入
+  （400/415/422 且响应含 image/vision）→ **立即失败，不产生半成品建议**，
+  提示「当前 AI 引擎不支持图片理解，请在设置中切换支持视觉的模型」。
+- 取消：`runId → AbortController`，取消后返回 `cancelled: true`。
+- 审计日志：`{userData}/data/character-info-audit/{sha256(cardId).slice(0,16)}/audit.jsonl`，
+  `run` 与 `apply` 两类记录均带 `runId`；apply 记录含每条 decisions 与 before/after 前后值；
+  写盘失败只回传 `warning`，不抛错、不影响主流程。
+
+### 3) IPC 与渲染层
+
+- `character-info-audit:run` / `:cancel` / `:logApply` 三个 invoke 通道 + `:progress` 事件流；
+  `preload.ts` 暴露 `window.electronAPI.characterInfoAudit`（`onProgress` 返回精确的取消订阅函数）。
+- `useCharacterInfoAudit.ts`：状态机 `idle / collecting / analyzing / aggregating / reviewing /
+  applying / done / error`，按 `runIdRef` 过滤进度事件，支持取消与异常提示。
+- `CharacterInfoAuditModal.tsx`：阶段文案 + `Progress` + 当前图片名；摘要 Tag（有效 / 冲突 / 缺失 / 跳过）；
+  跳过项提示；筛选（全部 / 冲突 / 缺失）；「全选采用」；建议卡片（原有内容 / 可编辑建议值 / 差异说明 / 证据）；
+  逐条采用·编辑·驳回；footer（取消分析 / 重新分析 / 应用 N 条 / 关闭）。
+- `CharacterEditModal.tsx`：在「角色信息」页签字段区末尾新增全宽按钮（`gridColumn: '1 / -1'`），
+  **文案逐字为「通过已有的图片素材反向生成、审核和修改角色信息」**；
+  未保存角色卡时禁用并给 Tooltip「请先保存角色卡后再使用」。
+- **应用只写回 `formValues.description` / `formValues.tags`**，不触发保存、不写角色卡文件，
+  由用户后续自行点保存 —— 保证审核结果可撤销。
+
+### 4) 验证
+
+- 单测 `characterInfoAudit.test.ts` **26/26 通过**（阈值边界 4/5、2/5、1/5、3/3、单图、空输入；
+  大小写归一；冲突 / 缺失 / 已覆盖；`style` 跳过；描述空回退 tags；颜色词须贴近部位名词；
+  片段替换与重复后缀；「应用不删除原内容」）。
+- 真实 Electron 主进程跑通完整链路（仅 mock `fetch` 返回多模态 JSON，其余走生产代码）：
+  ```
+  NO_VISION      success:false，提示切换视觉模型，无半成品建议
+  skipped        立绘-test-2「素材文件不存在」，其余 2 张继续分析
+  EVENTS         collecting(0/0) → analyzing(1/2) → analyzing(2/2) → aggregating(2/2) → done
+  APPLIED        原描述「性格温和。」完整保留，仅「黑色」→「银色」并追加缺失项
+  CARD_UNCHANGED true（磁盘角色卡字节完全未变）
+  LOGKINDS       run,apply；runId 全量一致；apply 含 decisions 与 before/after
+  CANCEL         cancelRes.success，cancelled:true，error「分析已取消」
+  ```
+- `npx tsc --noEmit` 全量 **509**（与基线一致，本次新增文件 0 错误）。
+
+**修改文件：**
+- `src/shared/utils/characterInfoAudit.ts`（新增，聚合 / 比对 / 合并纯函数）
+- `src/shared/utils/__tests__/characterInfoAudit.test.ts`（新增，26 条）
+- `src/main/services/characterInfoAuditService.ts`（新增，收集 + 逐图多模态 + 日志）
+- `src/main/ipc/handlers/characterInfoAuditHandlers.ts`（新增，3 invoke + 1 事件流）
+- `src/main/ipc/index.ts`、`src/main/preload.ts`、`src/renderer/types/electron.d.ts`（注册与契约）
+- `src/renderer/components/Character/hooks/useCharacterInfoAudit.ts`（新增）
+- `src/renderer/components/Character/CharacterInfoAuditModal.tsx`（新增）
+- `src/renderer/components/Character/CharacterEditModal.tsx`（入口按钮 + 挂载弹窗）
+
+## [v1.10.0] - 2026-10-24 - Qwen 角色个性注入泛化：任意角色卡 × 全部图片类型
+
+> 承接 v1.9.0 的「角色神态基调」。用户指出：「关于 Lynne 的提示词是写死的，我一旦切换一个角色卡就不生效了，
+> 能不能想个办法将关于角色的客制化性格自动融合或者拼接到角色的各种图片生成中」。
+>
+> 本质问题：v1.9.0 只是把硬编码从提示词**搬进了提取器**（关键词照 Lynne 挑）+ 注入点只有表情模式。
+> 本版把它变成**通用的角色个性提取 + 四模式注入**。
+
+### 1) 新增 `qwenPersonaCues.ts`（替代 `qwenExpressionDemeanor.ts`）
+
+- 提取函数 `extractPersonaCues(personality, description)`：
+  - **三遍跨字段统一排序**（不再「先跑完 personality 再跑 description」）：
+    ① 显式字段行（性格/个性特点/人设/设定/气质，刻意不含「外观：」）；
+    ② 通用个性关键词片段；③ `personality` 短（≤60 字）且干净时整段兜底。
+  - 关键词 17 → 90+：补齐 傲娇/毒舌/元气/清冷/坚韧/务实/犀利/善良/热心/冲动/自信/机智/勇敢/果断…
+    （用 Judy Hopps、Ceroba 等真实角色卡核对时发现这些高频词缺失）。
+  - 兜底新增 `NON_PERSONA_PATTERN` 排除爱好/身世词（喜欢/讨厌/擅长/住在/来自/职业…），
+    防止「整体气质始终是喜欢做饭和打扫」这类病句与画面污染。
+  - **不做成人词过滤**（[2026-10-24] 用户要求「不用过滤成人词」）：本地 Forge 不经过服务端内容审查，
+    角色卡写什么就带什么，由角色设定本身决定画面取向；候选去重仍按「段」做。
+  - 候选 2 → 3 条（2 条时 Lynne 的「总是半闭着眼睛」会被弱线索挤掉）。
+- 旧文件 `qwenExpressionDemeanor.ts` 与其测试已删除，测试迁移为 `qwenPersonaCues.test.ts`（16 条）。
+
+### 2) 提示词注入从「仅表情」扩展到四模式（`qwenPromptBuilder.ts`）
+
+- `QwenPromptContext.demeanorClause` → **`personaClause`**；第 9 段按场景选择措辞，仍固定为**最后一句**：
+  - `expression`：神态基调始终是 X，幅度克制，不要夸张睁大眼；
+  - `three-view`：整体气质是 X，但面部表情保持平静中性（设定图不能被情绪化污染）；
+  - `illustration`：姿态与神情自然体现气质，不加夸张表情、不改外观与画风；
+  - `general`：画面中角色的气质自然体现。
+
+### 3) 接线（三个出图入口全覆盖）
+
+- `AssetGenerateModal`：单张表情 / 立绘·一般图像·三视图 / 批量表情三处 build 调用统一传入 `personaClause`。
+- `useImageGeneration.ts`：对话内自动出图（`buildConversationPrompts` 的 general 场景）也带上个性，
+  数据源为 `characterInfo.personality` + `characterInfo.characterCardContent`。
+
+### 4) 验证
+
+- 真实 Forge：Ceroba 立绘 40.9s、Lynne 表情 42.5s；PNG `parameters` 正向末句均为对应角色的个性句
+  （Ceroba 出图全身立绘、表情克制、外观与参考卡一致）。
+- 取消成人词过滤后，用真实角色卡 PNG 内嵌 `chara` 字段重跑提取器 + 构建器：Lynne 的个性句包含原卡中的
+  成人词，且仍为提示词最后一句（`tsc` 509 不变）。
+- `tsc --noEmit` 509 → 509（改动文件 0 条）；全量 `vitest run` 111 文件 / 2085 条 / 16 failed（与基线一致）。
+- 详见 `docs/FIX_RECORDS.md` §7.85（重点标记）。
+
+---
+
+## [v1.9.0] - 2026-10-23 - Qwen 表情：删除手部动作、改头肩景别、提示词末尾注入角色神态基调
+
+> Spec: `fix-qwen-expression-style-persona-hands`
+>
+> 这是对 **v1.8.0 第 3 点（表情改上半身 + 逐情绪动作与符号）的定向回退 + 加固**。
+> v1.8.0 为对齐 SDXL 的 `portrait` 语义把表情改成「腰部以上、双手可见、逐情绪手部动作」，
+> 用户实测后发现三个问题反而更严重：画风不符、人物性格不符、手部影响过大。
+
+### 1) 删除全部手部动作（31 个预置情绪）
+
+- `qwenEmotionGestures.ts`（`action` + `symbol`）→ 重写为 **`qwenEmotionSymbols.ts`（只有 `symbol`）**。
+  31 个情绪逐一清点，`action` 字段与其提示词注入全部移除；符号保留（汗滴、怒气井字、星形光点、问号等）。
+- 表情 `intent` 从「面部与手部动作共同表达情绪」改为「头肩特写，面部表情是画面的唯一重点」。
+- `framing` 改为**头肩/胸像景别、面部占画面主要面积**，并保留
+  「不要全身像、不要坐姿/站姿完整身体、不要照搬原图构图、不要文字或对白框」。
+- 新增 `QWEN_EXPRESSION_NEGATIVE`（名词短语风格，与 `QWEN_THREE_VIEW_NEGATIVE` 一致）：
+  `全身像，坐姿或站姿的完整身体`。
+  单张与批量表情的负向都传入它；画风锁 `applyQwenStyleGuard` 仍幂等追加（不重复、自定义负面也不丢）。
+- **[2026-10-24 用户纠正] 不对手/手臂做硬性禁止**：初版还在 `framing` 写了
+  「画面中不要出现手部、手指、手势或手臂，双手不要入镜，不要用手遮挡面部」，负向也写了
+  「手部、手指、手势与手臂，用手遮挡面部」。用户指出这太绝对 —— 上半身/胸像里出现手臂与手本来就是自然的，
+  应该让模型自由发挥。已整句删除。
+  理由与自身教训一致（LEARNINGS LRN-20261023-025「提到即加权」）：**病因是「逐情绪写死手部动作」，
+  不是「画面里出现手」**，在负向里反复点名「手指」本身就在给手部加注意力。
+  实测删除后重跑 embarrassment / anger：仍是头肩构图、眼睛半闭、无多余肢体，
+  说明「头肩/胸像 + 面部为唯一重点」的景别描述已经足够，手部禁令是多余且有害的。
+
+**为什么是「删除」而不是「换一种动作」**：v1.8.0 已证明「逐情绪写动作」会把
+`双手`/`手指`/`托腮`/`举拳` 这类词高频注入，而 Qwen-Image 2.1 对**手部**的注意力权重极高
+（参考图里手部是全身照的一块大色块），一旦出现就会抢走面部预算，还会把构图拉回半身/全身。
+删掉是整个维度消失，不是降权。
+
+### 2) 角色神态基调：新增 `qwenExpressionDemeanor.ts`，作为提示词**最后一句**注入
+
+- 输入角色卡的 `personality` + `description`，输出 ≤90 字的「神态基调」短语（纯函数、无副作用）：
+  - 优先取「性格：/个性：/神态：/人设：/设定：」显式行；再按强神态关键词
+    （半闭/没睡醒/睡眼/眯/懒/慵/神情/神态/表情/眼神/目光/冷淡/温柔/傲慢/羞涩/面瘫/笑…）取片段；
+  - **过滤成人/性癖词表**（性开放/暴露/癖/尿/粪/乳/臀/…），命中的整句丢弃，避免把露骨设定带进图片提示词；
+  - 候选去重 + 「已被前候选覆盖则跳过」，避免「懒散」重复占满名额把「半闭着眼睛」挤掉。
+- Lynne 实测输出：
+  `聪明，大大咧咧，懒散，随性，喜欢双关，让人捉摸不透，爱弟弟，总是半闭着眼睛仿佛没睡醒的样子`。
+- `buildQwenAssetPrompt` 新增 `demeanorClause` 输入，**只在 `expression` 模式**、在 `extraDescription` 之后
+  作为最后一句追加：`角色的神态基调始终是…；幅度克制，不要夸张地睁大眼睛…`。
+  立绘 / 一般图像 / 三视图不注入（无情绪语义，注了只会干扰）。
+- `AssetGenerateModal` 新增 `characterPersonality` / `characterDescription` 两个 props，
+  由 `AssetManagerModal.generateModalElement` 透传；单张与批量共用同一构建路径。
+
+**为什么必须放最后一句**：Qwen-Image 2.1 的文本编码器（Qwen3-VL 8B）对**尾部指令**的权重更高；
+v1.8.0 的表情提示词末尾恰好是手部动作，性格/外观设定被挤在中部，模型只认了末尾的动作。
+把神态基调放到末尾，等于把它变成「最终裁定」。
+
+### 3) 测试
+
+- 新增 `qwenEmotionSymbols.test.ts`（10 条）：31 情绪都有符号且互不相同；
+  **黑名单断言**（`双手的动作是`/`交握`/`抱在胸前`/`掩面`/`托腮`/`握拳`/`比 V`/`举起`…）对全部预置情绪必须为 0；
+  钦佩只剩星形光点、怒气符号互斥、自定义情绪不喂清单、景别断言、`resolveEmotionSymbol` 空值/未知返回 null。
+- 新增 `qwenExpressionDemeanor.test.ts`（10 条）：Lynne 真实角色卡（含性开放/暴露癖/粪尿癖）输出含「懒散」「半闭」
+  且不含露骨词；「性格：」优先；超长截断；空数据返回 `/^$/`；基调是提示词最后一句；非表情模式不注入。
+- 改写 `qwenPromptBuilder.test.ts` / `expressionFramingRegression.test.ts` 中受影响的景别与动作断言。
+- 删除 `qwenEmotionGestures.ts` 及其测试（零残留引用，`tsc --noEmit` 零新增）。
+
+### 4) 运行时验证（真实 Forge + Lynne 真实角色卡）
+
+5 个情绪实跑（1024² / Euler / Simple / 32 步 / CFG 2.5 / 1 张参考图，单张 35–39s）：
+embarrassment / admiration / anger / joy / confusion。
+
+| 检查项 | 结果 |
+|---|---|
+| 画面中出现手部/手势 | **5/5 全部无** |
+| 构图 | 5/5 头肩或胸像特写，面部占主要面积 |
+| 眼睛 | 5/5 半闭/下垂（慵懒设定生效） |
+| 情绪符号 | 汗滴+红晕线 / 星形光点 / 井字+闪电 / 彩纸花朵星星 / 问号+省略号，无串味 |
+| PNG `parameters` | 末句均为神态基调；负向均含手部排除与画风锁 |
+
+**「先生成全身图再截上半身」的评估结论（不采用为主方案）**
+
+客观指标用「翠绿色瞳孔包围盒」作面部细节代理（同角色、同参考图）：
+
+| 路线 | 眼部宽×高(px) | 说明 |
+|---|---|---|
+| 原生半身表情 1024²（本次方案） | **249×59** | 面部占据主要面积 |
+| 全身 1536² → 裁上半身(1536×768) | 83×27 | 裁完仍是 83px，裁剪不增加信息 |
+| 全身 1024² → 裁上半身 | 71×17 | 更低 |
+
+- 全身路线要让面部细节追平原生半身，需把全身图边长提到约 **3072px**（≈3 倍线性、9 倍像素），
+  单张耗时从 36s 涨到 3 分钟以上，且 Qwen 侧没有 ADetailer 这类「单独重建脸部」的后处理可用
+  （`sdGenerationService` 的 Qwen 分支刻意不注入 ADetailer）。
+- 风格指标上全身图与成功立绘同构、非常接近（见下），说明「画风一致」靠的是**同构图**而不是画风文本；
+  但「先全身再裁剪」只解决了画风，没有解决面部细节。
+- 反向做法（把成功立绘裁出上半身当**参考图**、再原生生成半身表情）实测更优：
+  眼部 249×15（明显半闭）、无手、画风贴合参考；因为参考图与目标**同构图**，
+  Qwen 只需放大面部的构图关系而不用跨景别重绘。
+  → **结论：有条件采用「上半身参考图 + 原生半身生成」，不采用「全身图直接裁剪当成品」。**
+
+风格指标（自研：5bit 量化色块数 / 相邻像素亮度差均值 / HSV 平均饱和度；构图不同不能直接横比）：
+
+| 文件 | 尺寸 | 色块数 | 线条强度 | 饱和度 |
+|---|---|---|---|---|
+| 成功立绘 `ill_1792760998007.png` | 1024² | 217 | 0.0097 | 0.1179 |
+| 全身 `fullbody_1536.png` | 1536² | 182 | 0.0113 | 0.0990 |
+| 其上裁剪 `fullbody_1536_crop_top.png` | 1536×768 | 197 | 0.0108 | 0.1136 |
+| 新表情 `embarrassment.png`（本方案） | 1024² | 207 | 0.0277 | 0.4469 |
+| 参考图=裁剪半身 `expr_refcrop_embarrassment.png` | 1024² | 199 | 0.0188 | 0.4030 |
+
+**已知遗留（不在本次范围）**：Qwen 的**批量**表情仍走 SDXL img2img 通道
+（`sd:generateAllExpressions` → `generateExpression`），本方案只统一了提示词构建，未改通道；
+画风文本控制仍有上限（见 §7.83），更强手段需另立方案。
+
+## [v1.8.0] - 2026-10-23 - Qwen 参考图来源扩到三视图/一般图像（上限 5 张）、超时放宽、表情图改为上半身 + 逐情绪动作与符号
+
+### 1) 参考图来源：立绘 → 立绘 + 三视图 + 一般图像
+
+顺序即优先级（Forge 按数组顺序编码，靠前权重更强；超额**从尾部截断**）：
+
+```
+角色卡图片 → 已上传立绘 → 已上传三视图 → 已上传一般图像 → 手动追加
+```
+
+- 面板新增两个来源开关（三视图 / 一般图像，默认开启），显示 `N/5` 与来源优先级。
+- **三视图按裸体状态挑槽位**（本次最易出错处）：三视图有 `front/side/back` + 各自 `-nude`
+  共 6 槽。参考图是极强条件，**穿衣图塞裸体三视图会往裸露摇摆，裸体图塞穿衣三视图会把衣服画回来**。
+  规则：裸体只取 `*-nude`（一个都没有才回退衣着）、穿衣只取非 nude、**两套不混搭**。
+- **归属闸门扩展到三类素材缓存**：立绘/三视图/一般图像共用同一份全局扁平 `imageCache`，
+  统一按 `currentCharacterCardId` 校验，防止换角色后把上个角色的素材当参考图送出。
+- 面板修复：原在 `useMemo`/回调里用 `useAssetStore.getState()` 读缓存，组件不随缓存变化重渲染，
+  「本次将使用 N 张参考图」会显示旧值；改为 selector 订阅后计数实时准确。
+
+### 2) 上限 3 → 10 → **5**，请求超时 120s → **300s**
+
+用户在生产参数下 6 张参考图直接触发「请求超时（120秒）」，故上限取 5、超时放宽到 300s。
+
+**串行实测**（本机 RTX PRO 6000 Blackwell 98GB，`Qwen21_qwen-image-2.1-UC-forge`，
+生产配置 1024×1024 / steps=32 / Euler+Simple / maxDim=1024，每次测量前确认 Forge 队列空闲）：
+
+| 参考图 | 耗时 |
+|---|---|
+| 0 张 | 16.0s |
+| 1 张 | 35.2s |
+| 3 张 | 85.5s |
+| 5 张 | 145.5s |
+| 6 张 | 推算约 154s（用户实测 >120s 超时，与此吻合） |
+
+**关键结论：参考图条件的成本是按去噪步数计的（每步都要注入）。**
+步数 6 → 32（5.3 倍），单张成本就从约 +5.4s 涨到约 **+23s**。
+上一轮我用 `steps=6 / 768px` 测出「+6.5s/张、10 张 70s」并据此把上限定到 10 —— **这个估算对生产配置不成立**，
+记录在此作为教训：**压测必须用生产的步数与分辨率**。
+
+面板现在按 `16 + 23 × 张数` 预估耗时，≥2 张时提示。
+
+### 3) 表情生成：面部特写 → 上半身构图，且**逐情绪**编写动作与符号
+
+需求：「生成表情时应该允许生成上半身，而不仅仅是面部特写，因为可以配合一些手部动作和符号来强化表情，
+参考 SDXL 的表情生成。」
+
+- SDXL 的表情模板是 `A portrait of a character...`，`portrait` 语义是"肖像/胸像"，
+  **本身就含上半身与手部**，从不逼到极限特写 —— Qwen 侧现在对齐这个语义。
+- 纯面部特写下很多情绪只能靠眉眼微差表达（「钦佩」「为难」几乎不可分辨），
+  表情符号与手势在画面里根本没空间。
+- 新构图：腰部以上半身，面部是重点，双手可见，允许情绪符号，但**仍强约束**：
+  不要文字或对白框、不要画成全身像、不要照搬参考图构图（否则会退回照抄角色卡全身坐姿照的老 bug）。
+
+**第二处修正（用户实测反馈）**：第一版景别写的是**通用列举** ——
+「双手与手势清晰可见…（例如托腮、握拳、比心、挥手）」「允许出现符号化元素（例如汗滴、怒气符号、爱心、惊叹号）」。
+用户生成「钦佩」后发现跑偏成**双拳举起 + 头顶怒气符号 + 惊叹号**。
+根因：自然语言模型不会把「例如 A、B、C」理解为「任选贴合者」，而是当成「这些元素都允许」，
+于是从清单里自由组合。用户要求：「应该像 SDXL 模式一样对每个提示词单独编写，
+每个表情的动作、符号、表情都不一样！」
+
+- 新增 `qwenEmotionGestures.ts`：**31 个预置情绪逐条**给出专属 `action`（上半身可见的具体手势/姿态）
+  与 `symbol`（该情绪专属符号，可为空），是 SDXL `EMOTION_PROMPT_MAP` 四维结构
+  （FACE / ACTION / SYMBOL / BACKGROUND）的中文姊妹版。
+- 提示词改为按情绪 key 注入该情绪的动作与符号；**未收录的自定义情绪只写景别，
+  不喂任何通用手势/符号清单**（宁可少写，也不给出错误组合）。
+- 符号**互斥**：怒气符号只出现在 anger / annoyance，爱心星形只出现在正面情绪。
+
+**运行时验证（真出图对比，同一参考图 + 同一随机种子）**：
+
+| 情绪 | 出图结果 | 耗时 |
+|---|---|---|
+| 钦佩 | 双手在胸前交握、微微仰头望向斜上方、背景星形光点与柔和光线；**无怒气符号/闪电/惊叹号** | 36.1s |
+| 愤怒 | 双臂交叉抱胸、双手握拳、怒视、额角井字形怒气符号；**无爱心/星星** | 38.7s |
+
+两者动作与符号明显互斥，符合「每个表情的动作、符号、表情都不一样」。
+
+### 4) 画风锁：严格遵循参考图的线条与画风
+
+需求：「在 qwen 图片生成模式下需要添加提示词：严格遵循参考图的线条和画风。
+目前生成图片的特征是正确的，但是画风和参考图不一样（也许需要更严格，按照你的理解发挥）。」
+
+- **正向**新增 `STYLE_FROM_REFERENCE_STATE`（仅在**有参考图**时注入）：
+  - 覆盖**技法维度**而不只是长相：勾线方式与线条粗细、上色技法（平涂/厚涂/赛璐璐/水彩）、
+    阴影与高光处理、眼睛与头发的画法、色彩倾向与饱和度；
+  - 给「同一部作品、同一位画师」这类强语义锚点；
+  - 第二轮加强：显式否掉模型惯加的「精致化」处理 —— 夸大的光泽高光与油亮质感、
+    背景光斑虚化、额外的立体打光与环境反光，并要求保持与参考图相同的平涂/厚涂程度；
+  - 显式否掉写实分支（写实照片质感、三维渲染、塑料感材质、柔化线条）。
+- **负向**新增 `QWEN_STYLE_NEGATIVE_CLAUSE`：排除写实摄影质感/三维渲染/塑料光泽，
+  并在**有参考图时**由 `applyQwenStyleGuard` 幂等追加到最终负面提示词
+  （用户自定义负面词时也不会丢）。
+- 无参考图时**不注入**画风锁（没有锚点可依，反而会干扰自由生成）。
+
+**真实素材 A/B 验证**（用 Lynne 角色卡的真实 5 张参考图：角色卡 + 立绘 + 3 张一般图像，
+seed 固定，1024×1024 / steps=32）：
+
+| 场景 | 无画风锁 | 有画风锁 |
+|---|---|---|
+| 立绘 | 与参考图风格已很接近 | 几乎相同（像素差仅 1.01）—— 5 张参考图本身已足够锁风格 |
+| 钦佩表情 | 强光晕背景、柔和喷枪阴影、光点四散 | **线条更硬更清晰、阴影更平、配色更克制**，更接近参考图的平涂赛璐璐 |
+
+客观指标（表情组，对比参考立绘：色块数 118）：
+- 无画风锁：色块数 **148**、线条强度 0.0245
+- 有画风锁：色块数 **131**、线条强度 0.0229
+
+即画风锁确实让上色更「平」（色块更少、更接近参考图），但**提示词控制存在上限**，
+未能完全等同于参考图。若要更强，需要引入运行期参考图风格分析或风格参考图 img2img 通路。
+
+### 人工验收清单（v1.8.0）
+
+1. 应用已重启（dev 服务 5174）。
+2. 素材管理 → 同一角色准备：角色卡图片 + 立绘 + 至少 1 个三视图槽位 + 一般图像。
+3. 打开 AI 素材生成（Qwen）→ 参考图面板应有**四个来源开关**，计数显示 `N/5`。
+4. 生成 → 控制台应出现
+   `[AssetGenerateModal] Qwen 参考图: 共 N 张（上限 5） avatar(角色卡图片), asset(已上传立绘 …), asset(已上传三视图 正视图), asset(已上传一般图像 …)`。
+5. 生成「钦佩」→ 应是上半身、双手交握仰望、星光符号；**不应出现怒气符号或惊叹号**。
+6. 依次生成「愤怒」「喜悦」「困惑」→ 手势与符号应各不相同，符号不串味。
+7. 参考图 ≥2 张时应看到黄色耗时提示；5 张实际耗时约 2.5 分钟且**不再报 120s 超时**。
+
+## [v1.7.0] - 2026-10-23 - 手动上传立绘/一般图像不再裁剪（保留原始构图与分辨率，适用于素材管理与双引擎图片参考）
+
+- **需求**：「手动上传一般图像和角色立绘时，改为不进行裁剪，此条同时适用于素材管理，
+  以及 qwen 和 sdxl 系列的图片参考。」
+- **改造前**：素材管理的「角色立绘」「一般图像」两个 Tab 的上传链路是
+  `FileReader → ImageCropperModal → saveAsset`，裁剪弹窗有两个副作用：
+  1. `aspect={1}` **强制方形裁剪** —— 全身立绘被裁掉头脚，构图信息直接丢失；
+  2. `MAX_LONG_SIDE = 512` 把长边**压到 512px** —— 而 Qwen 参考图编码用的是
+     `QWEN21_REFERENCE_MAX_DIM = 1024`，等于参考图长期只有一半分辨率，细节白丢。
+- **改造后**：FileReader 产出的原始 data URL 直接入库，**不裁剪、不缩放、不转码**。
+  主进程 `assetService.saveAsset` 本就是 base64 解码后 `fs.writeFile`（无任何像素处理），
+  所以「不改动 dataUrl」= 「不改动入库像素」。
+- **适用范围**：
+  - 素材管理：角色立绘（illustration）、一般图像（general）——不再弹裁剪框；
+  - Qwen 图片参考：立绘作为参考图时保留完整构图与原始分辨率；
+  - SDXL 图片参考：img2img 本就按原图宽高比计算目标尺寸（`getPngDimensionsFromBase64`），
+    现在上游不再先被裁成 512 方图，「设为角色卡图片」写入的也是原图。
+- **保持不变**：表情（1:1 头像槽位）与三视图（三向同尺寸对照）**仍走裁剪流程**，
+  两者对正方形/等尺寸有真实需求。
+- **防回退**：新增 `assetUploadPayload.ts` 把载荷构建收敛为纯函数，契约「dataUrl 逐字透传」
+  由 9 条单测锁定 —— 将来任何人想再插一层 `canvas.drawImage` 都会先让测试失败。
+
+### 人工验收清单（本次）
+
+1. 应用已自动重启（dev 服务 5174）。
+2. 角色编辑 → 素材管理 → **角色立绘** Tab → 「上传」→ 选一张**非方形**竖版图（如 512×768）。
+   - **不应出现裁剪弹窗**，上传后立即提示「角色立绘已保存（保留原始尺寸与构图）」。
+   - 缩略图/大图预览中图的**长宽比应与原图一致**（此前会被裁成正方形）。
+3. **一般图像** Tab 重复一次，确认同样行为。
+4. 若上传的是 1024px 以上的图，磁盘上的 `{userData}/data/character-assets/.../{assetId}.png`
+   尺寸应与原图**完全一致**（此前最长边恒为 512）。
+5. **回归**：表情 Tab 上传仍应弹出 1:1 裁剪框；三视图 Tab 上传仍应弹裁剪框。
+
+## [v1.6.0] - 2026-10-23 - Qwen-Image 2.1 支持 LoRA（与 SDXL 同等能力）+ 修复对话模式 Qwen 采样参数泄漏
+
+- **需求**：「让 qwen 也拥有和 sdxl 一样的调用 lora 的能力。」
+- **先确认前提：LoRA 必须是 Qwen 架构的**。LoRA 与基座架构强绑定，SDXL 的 LoRA 在 Qwen 上无效。
+  `pussyV2.safetensors` 的元数据为 `base_model=Qwen/Qwen-Image-2.1`、`lora_base_model=dit`、
+  `trigger_word=STZK`、pEFT 命名（`transformer_blocks.N.attn.to_k.lora_A.default.weight`，rank 16），
+  属于 **Qwen-Image 2.1 原生 LoRA**，可用。
+- **改动一：LoRA 标签构建抽成单一真源** `src/main/services/loraPromptTags.ts`
+  - Forge 没有独立的 LoRA API，只能靠 prompt 里的 `<lora:名字:权重>` 标签。
+    此前这段拼接只写在 SDXL 的 `applyTraitsAndLora` 里，Qwen 路径完全没有 → 选了 LoRA 也不生效。
+  - 新模块统一处理：名字校验（拒绝含 `:`/`<`/`>`/换行，避免破坏标签语法）、
+    权重规整（默认 1、钳制 ±4、保留 3 位小数消除浮点噪声）、同名去重（保留最后一条，避免强度叠加）。
+- **改动二：Qwen 参考图路径注入 LoRA**
+  `generateQwenWithReferences` 现在读取 `options.selectedLoras` 并前置标签，
+  `finalPrompt` 与日志同步反映实际送出的内容（含 `loras` 字段便于事后核对）。
+- **改动三：修复对话模式 Qwen 出图的采样参数泄漏（真 bug）**
+  - 对话模式的 Qwen 出图走 `generateTxt2Img`，而该方法**此前完全没有引擎分支**：
+    Qwen 被套上 SDXL 的采样器/调度器/步数/CFG、`CLIP_stop_at_last_layers=2` 与 Hires.fix
+    —— 与 v1.4.2 修掉的「糊团 + 绿色斑块」是同一类参数泄漏，那次只修了参考图路径。
+  - 现在 `modelType === 'qwen-image-2.1'` 时改用 Qwen 官方预设（Euler / Simple / 32 / 2.5），
+    剔除 CLIP skip 与 Hires.fix；**SDXL 分支逐字不变**（有回归测试锁定）。
+- **改动四：UI 说明**：Qwen 模式弹窗头部注明「LoRA 同样生效（由 prompt 标签驱动，与 SDXL 一致）」。
+
+### 运行时验证（本次不是从源码推断的）
+
+用运行中的 Forge（`127.0.0.1:7860`，模型 `Qwen21_qwen-image-2.1-UC-forge`）实测：
+
+| 实验 | 结果 |
+|---|---|
+| Forge 是否登记该 LoRA | `/sdapi/v1/loras` 中 `pussyV2` 存在（共 518 个） |
+| 同种子可复现性 | 两次相同请求 PNG 完全一致（保证下面比较有效） |
+| **不存在的 LoRA** `<lora:__no_such_lora__:1>` | 与基准**平均像素差 0.000** ⇒ 标签被正确剥离，不污染文本条件 |
+| 真实 LoRA 强度 0 / 0.5 / 1 / 2 | 平均像素差 **0.196 / 1.749 / 4.438 / 6.537** ⇒ 权重真实生效且单调 |
+| 触发词 `STZK` 是否必需 | 去掉触发词后 LoRA 仍带来 4.84 均差 ⇒ **非必需**，但加上更贴合训练分布 |
+| 源码交叉验证 | `packages/comfy/lora.py` 有 `if "qwen" in _model_name:` 分支（特判 Qwen-Image 2.1 的 `img_mlp.gate_up`）；`weight_adapter/lora.py` 支持 `lora_B.default.weight` |
+
+> 判据说明：**必须用像素差而不是字节哈希**。Forge 会把生成参数写进 PNG 文本块，
+> 提示词不同会导致字节不同但像素完全相同 —— 用哈希比较会得出「不存在的 LoRA 也改变了画面」的错误结论（本轮踩过）。
+
+### 人工验收清单（本次）
+
+1. **重启 `npm run dev`**；确认 Forge 已在 `models/Lora/` 看到 `pussyV2`（WebUI 里刷新 LoRA 列表）。
+2. 素材管理 → 打开「AI 素材生成」→ 点右上 `LoRA：N 个` → 选中 `pussyV2`（权重可先设 1.0）。
+3. 立绘走裸体模式生成 → 观察阴部细节是否出现。
+   - 控制台应出现 `[SDGenerationService] generateQwenWithReferences: 注入 LoRA 标签 <lora:pussyV2:1>`；
+   - 若想要更强效果：在「画面描述」里加触发词 `STZK`，或把权重提到 1.5–2.0。
+4. **对照实验**：把 LoRA 权重设为 0 或临时取消选择，同种子再生成 → 应能看出差异（证明 LoRA 真的在起作用）。
+5. **回归**：把引擎切回 SDXL，同角色生成一张 → 采样器/步数应仍是设置页里的值（不该变成 Euler/32）。
+
+## [v1.5.0] - 2026-10-23 - Qwen 模式改为「外观全交参考图」：特征提取收窄为衣物+饰品
+
+- **用户实测结论（推翻前几版思路）**：
+  > 「在 qwen 模式下，不携带角色特征的提示词更好，因为角色卡的内容和角色卡图片的内容不一定完全一致。」
+- **新规则（Qwen 及同类具备图片参考/编辑能力的大模型）**：
+  | 分类 | 归属 | 说明 |
+  |---|---|---|
+  | 基本特征 / 头部特征 / 身体特征（`basic`/`head`/`body`） | **不提取、不进提示词** | 外观完全来自参考图 |
+  | 上装 / 下装 / 内衣（`top`/`bottom`/`underwear`） | **提取** | 裸体开关可关闭 |
+  | 配饰（`accessories`） | **提取** | 裸体时保留 |
+  | 人物姿势 / 人物表情 / 背景环境（`pose`/`expression`/`background`） | **由用户决定** | 不再自动提取，用户手填后进入提示词 |
+- **改动一：特征提取收窄（主进程）**
+  - `characterTraitAIService` 的 Qwen 分支由「调整重心」改为**收窄范围**：只允许 `top`/`bottom`/`underwear`/`accessories`，
+    描述段也改为只写衣物与饰品。
+  - **关键：加了代码级后置过滤**（`QWEN_EXTRACT_TRAIT_CATEGORY_IDS`），放在**标签审计之后、返回之前**。
+    只改提示词是不够的 —— `applyTagAudit` 的 L3 拆分 / L5 AI 兜底会在解析后继续追加 tag，
+    不设这道闸门，需求会静默失效。
+- **改动二：提示词组装重构（渲染层）**
+  - 新增 `groupQwenTraits()`：按分类把特征分成 衣物 / 饰品 / 动作 / 表情 / 背景 / 外观 六组，
+    规则集中在 builder（单一真源），不再在组件里散落过滤逻辑。
+  - 新增 `identityFromReference`：有参考图时提示词**不写任何外观细节**，只声明
+    「长相、体形、发色、瞳色、物种与毛发皮肤……严格以参考图片中的角色为准」；
+    无参考图时退回用特征描述外观（避免「什么都没写 = 随机画一个人」）。
+  - 段落顺序：画面意图 → 角色名 → 身份来源 → 身体状态 → 穿着 → 动作/神态 → 构图与背景 → 补充描述。
+  - 三视图仍然**固定中性站姿 + 纯白背景**，忽略用户填的 pose/background（设定图规范性）。
+- **改动三：修掉一条「从未生效」的死链路（真 bug）**
+  - 渲染层调用 `ai:generateCharacterTraits` 时**从未传 `imageEngine`**，`electron.d.ts` 的类型里也没有该字段。
+    也就是说主进程的「引擎感知提取策略」从接入起就是死分支。本次补齐类型与调用（`AssetManagerModal` 传 `traitUseQwen`）。
+- **改动四：UI 说明与标识**
+  - 特征面板顶部新增标签：`外观取自参考图` / `外观取自特征`，并在 Tooltip 里写明哪些分类参与生成。
+  - Qwen + 参考图时，`基本特征 / 头部特征 / 身体特征` 三个分类标题加「不参与生成」标识。
+    **不置灰、不阻止编辑** —— 数据保留，关掉参考图或切回 SDXL 后自动恢复生效。
+- **顺带收敛：移除物种推断**
+  - 上一版为修「裸体把兽人毛皮洗成人类皮肤」而做的 `inferSpeciesCoat()`（从 tag 推断物种）**已删除**。
+    既然外观一律交给参考图，就不再需要从文字推断物种 —— 那本身也是在赌角色卡文字与图片一致。
+  - 裸体声明改为「身体的物种、皮肤或毛发外观完全以参考图为准，不要改成人类皮肤」，
+    同时移除「解剖结构」一词（该词曾把模型导向人类先验）。
+- **验证**：`tsc --noEmit` 509 → **509** 零新增；新增 `qwenTraitExtractionScope.test.ts`（8 条）、
+  重写 `nudeSpeciesRegression.test.ts`（15 条，含分组与身份来源契约）；
+  全量 **1985 passed / 16 failed**，失败文件仍为基线 6 个。
+
+### 人工验收清单（本次）
+
+1. **重启 `npm run dev`**。
+2. 设置里确认引擎为 Qwen-Image 2.1 → 素材管理 → 特征 Tab → 点「AI 生成特征」。
+   - **期望**：只产出衣物/饰品标签（上装/下装/内衣/配饰），**没有**发色/瞳色/物种/体型标签；
+   - 主进程日志应出现 `Qwen 模式特征收窄：仅保留衣物/饰品分类`，并打印「过滤前 / 过滤后」条数。
+3. 打开素材生成弹窗（立绘）→ 特征面板顶部应显示 `外观取自参考图`；
+   `基本特征 / 头部特征 / 身体特征` 分类标题带「不参与生成」。
+4. 看提示词预览：应包含「严格以参考图片中的角色为准」，且**不含**任何外观词（发色/物种/体型）。
+5. 在「人物姿势 / 人物表情 / 背景环境」里各填一条 → 提示词中应出现「角色的动作与姿态是…」「背景是：…」。
+6. 开裸体开关 → 衣物描述消失、配饰保留、物种仍以参考图为准。
+7. **回归**：把参考图开关关掉 → 提示词应重新出现外观描述（此时外观只能来自特征）。
+
+## [v1.4.5] - 2026-10-23 - 修复切换角色后仍生成上一个角色（参考图串号）
+
+- **用户实测反馈**：先生成 Lynne 立绘，关闭弹窗，再打开另一个角色（Miif dog）生成立绘，**出图仍然是 Lynne**。
+- **根因（两个独立的状态残留，都在参考图链路上）**：
+  1. **头像 data URI 跨角色残留**：`avatarDataUri` 在弹窗关闭时**没有被清空**，而懒加载 effect 的缓存守卫写的是
+     `if (avatarDataUri) return` —— 只要读过一次就**永不重读**。换角色后仍持有上一个角色的角色卡图片，
+     于是把 Lynne 的头像当作 Miif dog 的参考图送进 Qwen。
+  2. **已上传立绘缓存无归属校验**：`imageCache.illustration` 是**按 assetType 分组的扁平 Record**，
+     本身不带角色信息。若 store 尚未切到当前角色，遍历它会把这个角色的立绘全送出去。
+  - Qwen 的参考图是极强的身份约束（经 Qwen3-VL 文本条件编码），**任何一张串号图片都会直接把角色画错** ——
+    这就是为什么「提示词写的是 Miif dog，画出来却是 Lynne」。
+- **修复**：
+  1. **关闭弹窗时归零全部参考图状态**：`avatarDataUri`、`avatarSourceRef`、`manualReferences`，并把
+     `referenceEnabled` / `useAvatarAsReference` / `useUploadedAssetsAsReference` / `illustrationNude` 复位为默认值。
+  2. **头像缓存改用「来源角色」作为键**：新增 `avatarSourceRef` 记录该 data URI 属于哪个角色卡；
+     路径变化即丢弃旧图并重新读取。检测到切换时打日志。
+  3. **抽出纯函数模块 `qwenReferenceSelection.ts`（单一真源）**：
+     - `selectQwenReferences()`：强制校验**头像归属**与**立绘缓存归属**，归属不符的参考图一律丢弃；
+       保持「头像 → 立绘 → 手动」的优先级并截断到 3 张。
+     - `shouldReloadAvatar()`：替换掉「已加载就永不重读」的旧守卫。
+     - 抽出的原因：仓库**没有 React 测试库**（无 `@testing-library`/`jsdom`），组件内状态无法直接单测；
+       纯函数化后角色串号这类状态回归才能被真实断言覆盖。
+  4. `buildQwenReferences` 改为委托该纯函数，并打印最终送出的参考图来源，便于排查同类问题。
+- **验证**：`tsc --noEmit` 509 → **509** 零新增；新增 `qwenReferenceSelection.test.ts` **14 条**
+  （含「切到 Miif dog 但头像是 Lynne 的 → 必须丢弃」「立绘缓存属于其他角色 → 跳过」
+  「换角色必须重读头像」「手动参考图不参与归属校验」「截断与优先级」）；
+  全量 **1973 passed / 16 failed**，失败文件为基线 6 个（另有一次全量多出 `chatHistoryRagUtils` 失败，
+  单跑 14/14 通过、复跑复现基线，判定为基线时序抖动，与本次改动无关）。
+- **另一项诊断增强（针对特征 0/0）**：在特征加载处新增两条日志，用于区分两种成因 ——
+  - `开始加载角色特征` + `角色特征加载完成`：打印「store 内的角色 / 特征条数 / 外观描述长度」。
+    若条数为 0，说明该角色卡在**本应用**的 `traits.json` 里就是空的
+    （角色卡自带的 tag 与本应用的「角色特征」是两套数据，不会自动导入）。
+  - `跳过特征加载（store 已是当前角色）`：若这里打印的特征条数为 0，说明 store 里该角色特征本身为空。
+
+### 人工验收清单（本次）
+
+1. **重启 `npm run dev`**（改动在渲染层）。
+2. **关闭并重新打开**生成弹窗（确保走上新的状态归零逻辑），确认 Console 出现
+   `[AssetGenerateModal] 跳过特征加载` 或 `角色特征加载完成`，并记下**特征条数**。
+3. 先给角色 A 生成立绘 → 关闭弹窗 → 打开角色 B 生成立绘。
+   Console 应出现 `[AssetGenerateModal] Qwen 参考图: avatar(角色卡图片)`，
+   且**不再**出现「检测到角色切换」以外的旧图复用；出图应为角色 B。
+4. 若仍生成角色 A：把 Console 里 `Qwen 参考图:` 与 `检测到角色切换` 两行发我。
+
+## [v1.4.4] - 2026-10-23 - 修复裸体开关把兽人毛皮「洗」成人类皮肤（v1.4.3 回归）
+
+- **用户实测反馈**：开启裸体开关后重新生成立绘，「身上的毛没了」—— 头部仍是兽人（有耳朵、黑色鼻头），身体退化成光滑的人类皮肤。
+- **⚠️【重点标记 - 这是 v1.4.3 引入的回归，不是随机波动】**
+  - v1.4.3 的裸体声明写的是：「胸部与下体都以角色设定图的**解剖结构完整**、清晰地呈现」。
+  - 「解剖结构」在 Qwen 语义里**强烈指向人类身体**；再叠加「全身裸露」，模型收到的是「画一个人体」的强指令。
+  - 当时角色特征数组为空（0/0），**提示词里没有任何一个词说明「这是兽人」** ——
+    唯一的物种线索只有参考图，被这条强指令直接压过去了。
+  - 结果就是「头是兽、身是人」的割裂：头部的兽耳/鼻头是强结构，保住了；身体的毛皮是弱纹理，被覆盖了。
+- **修复**：
+  1. **移除人类解剖导向措辞**：「解剖结构完整」→「清晰完整地呈现」。
+  2. **新增 `inferSpeciesCoat()`**：从特征/外观描述中识别物种（`furry`/`anthro`/`kemono`/兽人/兽耳/尾巴/中文「兽」等），产出明确的皮毛描述：
+     > 兽人毛皮覆盖全身，身体是兽类躯干而不是人类皮肤，毛发的分布与头部自然衔接，身体的物种特征与头部保持一致。
+  3. **无物种信息时的兜底**（关键）：即使 `inferSpeciesCoat` 返回空，也**必须**追加
+     「身体的皮肤或毛皮外观必须与头部保持同一物种，**不要生成人类皮肤**」。
+     这样在特征为空（当前实际状态）时也不会退化成人类。
+  4. **刻意不从发色推断毛色**：首版实现取了 `golden_hair` 生成「金色的兽人毛皮」，但用户角色卡的金色发色与红棕色毛皮不同，该推断会直接把毛色带错。毛色是角色卡里的独立信息，无法安全推导，故只声明「兽类毛皮覆盖全身」。附带删除了因此变成死代码的 `describeHairColorWord`。
+  5. **修复句子粘连**：`bodyState` 与后续景别句直接拼接，缺句号会产出
+     「…与头部保持一致**全身景别**，…」。已补句末标点。
+- **验证**：`tsc --noEmit` 509 → **509** 零新增；新增 `nudeSpeciesRegression.test.ts`（**12 条**，含「特征为空也必须声明同一物种」「不得出现无物种措辞的裸露句」「不发色推断毛色」「不粘连」）；`qwenPromptBuilder.test.ts` 43 条；全量 **1959 passed / 16 failed**，失败文件仍为基线 6 个。
+- **仍未解决（优先级已提升）**：**特征 0/0** 是这个 bug 的放大器 —— 正常情况下特征里有 `furry`/`anthro`，提示词会写「兽人形态」，与裸体声明并存即可；现在特征为空，只能靠兜底措辞。请务必回传上一轮要求的三项证据，定性这个独立 bug。
+
+### 人工验收清单（本次）
+
+1. **重启 `npm run dev`**，确保加载新代码（改动在渲染层 `qwenPromptBuilder.ts`）。
+2. 立绘模式 → 开启「裸体立绘」→ 展开提示词预览，确认包含：
+   - 「兽人毛皮覆盖全身，身体是兽类躯干而不是人类皮肤」**或**「必须与头部保持同一物种，不要生成人类皮肤」；
+   - 不应再出现「解剖结构完整」。
+3. 生成后看身体是否有毛皮/兽类躯干，不再是人皮。
+4. 若仍是人皮：说明兜底措辞压不过参考图，下一步应改为**在提示词最前面**重申物种（当前 bodyState 位于外貌之后），或直接做参考图 + 局部 inpaint。
+
+## [v1.4.3] - 2026-10-23 - 立绘新增裸体开关（修复「下体没有生成」）
+
+- **前置结论**：v1.4.2 的采样参数隔离**见效** —— 用户实跑全身立绘，已能正常出图（构图完整、风格统一、无糊团与色块）。这证实了 `Euler / Simple / 32 / 2.5` 是正确方向。
+- **用户反馈**：立绘大体可用，但有三处问题 —— ① 嘴巴两侧不协调；② 乳头像融化；③ **下体没有生成**。
+- **本次处理的是 ③**（用户确认期望是「裸露的角色设定图」）。
+- **根因**：`illustration` 场景**从未声明任何身体状态**。对比三视图：nude 变体通过 `bodyState` 显式声明「角色未穿任何衣物，全身裸露」——**差别就在这一句**。立绘没有这个概念，模型便自行补默认服装或回避生殖部位细节。
+- **修复**：
+  - `qwenPromptBuilder.ts` 新增单一真源常量 `NUDE_BODY_STATE`，**立绘与三视图 nude 变体共用同一套措辞**（避免两处漂移）：
+    > 角色未穿任何衣物，全身裸露，胸部与下体都以角色设定图的解剖结构完整、清晰地呈现，不要用头发、手部、阴影或遮挡物盖住身体，不要添加衣物
+  - 关键设计：**只写「没穿衣服」不够**。模型仍会回避生殖部位，因此必须显式要求「下体等解剖结构完整呈现」，并显式禁止头发/手部/阴影遮挡。
+  - `QwenPromptContext` 新增 `nude?: boolean`；`buildQwenSceneSpec` 新增第 3 参数 `nude`。
+  - **严格限定生效范围**：`nude` 仅对 `illustration` 生效，`expression` / `general` 传了也会被忽略（有测试守护），避免误把裸体带进表情图。
+  - UI：立绘模式新增「裸体立绘」开关（仅 Qwen 引擎渲染，默认关）。开启后：
+    - 提示词追加裸露声明；
+    - **自动过滤上装/下装/内衣分类特征** —— 否则会同时出现「穿着连衣裙」与「全身裸露」，两者矛盾会让模型在遮挡/暴露之间摇摆（这很可能也是「下体没生成」的表现之一）；
+    - 面板内提示「已开启：本次生成不会携带衣物特征（配饰保留）」。
+  - SDXL 路径**完全不受影响**：SDXL 的裸露由 Danbooru 标签表达（`assetPromptTemplates` 的 `NUDE_FIXED_TAGS`），本开关不参与。
+- **验证**：`tsc --noEmit` 509 → **509** 零新增；`qwenPromptBuilder.test.ts` 扩至 **43 条**（新增 6 条裸体契约：默认不声明、nude 声明完整、与三视图措辞一致、非裸槽位回归、expression/general 忽略 nude、叙述顺序）；全量 **1947 passed / 16 failed**，失败文件仍为基线 6 个。
+- **未处理的两项（需要不同手段，见下）**：
+  - **嘴巴两侧不协调**：Qwen 对兽人「吻部（muzzle）」先验较弱。提示词改善空间有限。
+  - **乳头像融化**：这是**分辨率物理限制** —— 1024 宽时乳头仅占 3~5px，模型没有足够信息画对。SDXL 侧靠 **ADetailer** 自动检测面部/手部区域放大重绘解决，而 **Qwen 路径目前没有任何局部重绘**。要根治需引入 Qwen 侧的局部重绘（参考图 + 局部 inpaint），属于独立功能，需你确认是否要做。
+- **另一个发现（需你确认）**：截图显示「携带角色特征（启用 **0/0**）」。你已确认角色卡里有大量特征 —— 说明**特征没有加载进弹窗**。这是独立 bug，且很可能是细节不稳定的重要原因（大量外观约束根本没进提示词）。排查见下方清单。
+
+### 人工验收清单（本次）
+
+1. **重启 `npm run dev`**（主进程与渲染层都有改动）。
+2. 立绘模式 → 确认出现粉色「裸体立绘」面板 → **打开开关** → 生成。
+3. 看提示词预览：应包含「未穿任何衣物，全身裸露，胸部与下体都以角色设定图的解剖结构完整、清晰地呈现」，且**不应出现任何衣物描述**（上装/下装/内衣已被过滤）。
+4. 检查出图：下体应正常生成，不应再自行补衣物。
+5. **特征 0/0 排查（请回传以下信息）**：
+   - 打开素材管理 → 特征 Tab，看**这里**显示的特征数量是多少？（如果这里也是 0，说明磁盘上没有数据；如果这里有数据，说明是弹窗加载时序 bug）
+   - DevTools Console 是否有 `[characterTraitStore] loadTraits` 相关警告（如 `loadData 不可用`）？
+   - 生成时 `[SDGenerationService] 生成图片请求 [qwen-reference]` 日志里打印的 `prompt` 是否含角色外貌描述？如果 prompt 里没有任何外貌词，就坐实了特征为空。
+
+## [v1.4.2] - 2026-10-23 - 修复 Qwen 出图「糊成一团 + 绿色斑块」：采样参数彻底隔离到官方预设
+
+- **用户实测反馈**：上一版修正提示词后重新生成「钦佩」表情，图像质量依然严重崩坏 —— 脸部糊成白雾、右侧出现边界清晰的**纯绿色不规则色块**、整体像被涂抹。且截图显示「携带角色特征（启用 0/0）」，即本次生成未携带任何外貌特征。
+- **⚠️【重点标记 - 上一版结论需要修正】**：v1.4.1 我把问题归因为「景别缺失导致出全身」。景别确实是真 bug（已修），但**这张图的失败模式超出了提示词能解释的范围**（色块伪影、结构崩坏属于采样层面）。继续调措辞是错误方向。
+- **真正的根因：Qwen 请求直接套用了 SDXL 的采样参数。** `generateQwenWithReferences` 原实现：
+  ```
+  steps: options.steps ?? 25
+  cfg_scale: options.cfgScale ?? 2.5
+  sampler_name: options.sampler ?? DEFAULT_SAMPLER
+  scheduler: options.scheduler ?? DEFAULT_SCHEDULER
+  ```
+  这些 `options.*` 全部来自设置页的 **SDXL 配置区**（`buildSdOptions()` 读 `sdConfig`）。
+  也就是说：**我以为已经隔离好的引擎边界，在采样参数上是破的**。Qwen 的 CFG 恰好也是 2.5 所以蒙对了，但 sampler / scheduler / steps 完全跟着 SDXL 走。
+- **为什么必然崩坏（架构差异）**：Qwen-Image 2.1 是 **flow-matching** 模型，`backend/diffusion_engine/qwen21.py` 的 `set_shift()` 会按 `width*height/256` 动态重算 shift。SDXL 侧常用的 `Euler a`（祖先采样，每步注入随机噪声）或 `DPM++ 2M Karras` 用在 flow-matching 轨迹上会直接破坏采样路径，典型症状就是**画面糊散 + 色彩溢出成块**。
+- **权威取值来源**：本机 Forge 源码 `modules_forge/presets.py` 的 `PresetArch.qwen21` 条目（不是凭经验猜）：
+
+  | 参数 | Forge 官方 Qwen21 预设 | 修复前实际值 |
+  |---|---|---|
+  | sampler | **Euler** | SDXL 设置值（可能 Euler a / DPM++） |
+  | scheduler | **Simple** | SDXL 设置值（可能 Automatic / Karras） |
+  | steps | **32** | SDXL 设置值 |
+  | cfg_scale | 2.5 | 2.5（恰好一致） |
+
+- **修复内容**：
+  - `qwen21ReferenceBuilder.ts` 新增单一真源：`QWEN21_SAMPLER` / `QWEN21_SCHEDULER` / `QWEN21_STEPS` / `QWEN21_CFG_SCALE` + `getQwen21SamplingParams()`（每次返回新对象，防调用方改坏）。
+  - `generateQwenWithReferences` 的请求体**只从该真源取采样参数**，不再读任何 `options.sampler/scheduler/steps/cfgScale`。
+  - 日志修正：`生成图片请求 [qwen-reference]` 原先打印的是 `options.*`（SDXL 设置值），与实际生效值不一致会误导排查；改为在请求体构建后单独打印实际生效的 `sampler/scheduler/steps/cfg/size`。
+- **参考图机制的重要发现**（解释另一部分崩坏风险）：`qwen21.py` 的 `get_learned_conditioning_with_image()` 把参考图做**两件事** —— ① VAE 编码为 `ref_latents`；② 取出 RGB 送 **Qwen3-VL 视觉编码器**并入**文本条件**。这意味着参考图的作用接近「极强的提示」而非「严格约束」：文本与参考图冲突时会照着参考图涂抹。这是后续若要提升参考图稳定性的关键着眼点。
+- **验证**：`tsc --noEmit` 509 → **509** 零新增；`qwen21ReferenceBuilder.test.ts` 扩到 **29 条**（新增 5 条采样参数契约：锁定 Euler/Simple/32/2.5、禁止 Euler a 与 DPM++/Karras、禁止 scheduler=Automatic、防单一真源被改坏）；相关 5 文件 **82 条全通过**；全量 **1941 passed / 16 failed**，失败文件仍为基线 6 个。
+- **仍未验证（关键）**：真实出图质量。采样参数已对齐官方预设，但**必须实跑确认**。
+
+### 人工验收清单（本次二分定位）
+
+按用户选择，用「关闭参考图」做二分，**两条支线都要跑**：
+
+1. **重启开发服务器**（`npm run dev`），确保加载新代码。
+2. **支线 A — 关闭参考图**：素材管理 → 表情 → 钦佩 → 展开「角色参考图」面板 → **关闭总开关** → 生成。
+   - 日志应出现：`采样参数 sampler=Euler scheduler=Simple steps=32 cfg=2.5 size=1024x1024（Qwen 官方预设，不读 SDXL 设置）`
+   - **若图像清晰正常** → 证明是参考图机制导致的崩坏，下一步应做「参考图裁剪成面部特写」或降低参考图数量。
+   - **若图像仍崩坏** → 说明是模型侧或 VAE/文本编码器附加模块问题，需要看日志中的模型加载信息。
+3. **支线 B — 开启参考图**：同样参数再生成一次，对比 A 与 B 的差异，把两张图和日志发我。
+4. **同时请提供**：设置页「图像生成」里你当前的 **采样器 / 调度器 / 步数 / CFG**（用于确认修复前的污染程度）。
+
+## [v1.4.1] - 2026-10-23 - 修复 Qwen 表情生成「照抄全身坐姿照 + 画面模糊」
+
+- **用户实测反馈**：生成 Lynne 的「钦佩」表情，结果不是角色头像/面部特写，而是角色卡的**全身坐姿照**，且图片模糊、外观扭曲；直接使用默认提示词，未做任何修改。
+- **⚠️【重点标记 - 根因：自然语言路径把「景别」这个语义整个丢掉了】**
+  - `QwenAssetSceneMode` 原本只有 `illustration` / `general` / `three-view`，**没有 expression**，表情生成被迫借用 `general` 场景。
+  - `general` 的 framing 原文是「构图完整，人物清晰可见，画面有明确的场景氛围」——**一个景别词都没有**。
+  - 参考图是「角色的坐姿全身照」，Qwen 拿不到任何「要画特写」的指令，只能顺着参考图的构图生成全身。
+  - 全身主体塞进 1024×1024，面部只占很小区域 → 模型没有足够潜空间刻画五官 → 表现为「模糊 + 外观扭曲」。
+- **对比 SDXL 为什么没这个问题**：SDXL 侧表情的景别由显式标签表达 —— `AssetGenerateModal.getCameraDefaultForMode()` 对 `single-expression` 返回 `'portrait, looking_at_viewer'`，经 `{camera}` 占位符注入提示词。Qwen 下该下拉被隐藏（标签控件在自然语言范式下无意义），**但替代它的自然语言景别描述没有补上**，于是语义缺口出现。
+- **修复前复现出的真实提示词**（用临时用例打印，证据可引用）：
+  > 一张带有角色互动的场景插画，画面中只有这一位角色。画面中的角色名叫Lynne。角色的外貌特征包括：兽人形态、anthro、female、golden hair、tall、athletic以及绿色的眼睛。角色的带着仰慕的神情，眼神发亮。构图完整，人物清晰可见，画面有明确的场景氛围。背景与人物协调，不出现其它无关角色。
+  - 景别关键词（特写/近景/半身/面部/头像/胸像/全身）**全部缺失**；另暴露出 3 个次生缺陷（见下）。
+- **修复 1：新增独立 `expression` 场景**（`qwenPromptBuilder.ts`）
+  - intent：「一张角色的表情特写图，画面聚焦于角色的面部和上半身。」
+  - framing：**重复强调**面部特写（「镜头靠近角色」「头部和面部占据画面主体」），并**显式否定**来自参考图的构图延续：「不要出现角色的全身」「不要出现坐姿或站姿的完整身体」「不要照搬原图的构图」。措辞刻意冗余，因为单说一次压不过参考图构图。
+  - 单张表情与批量表情**两条路径同步切换**到 `expression` 场景。
+- **修复 2：`general` 场景补上景别**（原为完全无景别，是根因之一）→ 改为「半身景别，人物的上半身与面部清晰可见，面部表情是画面的重点」。
+- **修复 3：标签泄漏进中文句子**。原词典只覆盖发色/瞳色/服装，基础与体型分类几乎未收录，未知标签走「下划线转空格后原样保留」兜底，于是出现「兽人形态、anthro、female、golden hair、tall、athletic以及绿色的眼睛」这种中英混杂的病句。已补齐：物种（anthro/humanoid/female/male/…）、体型（tall/athletic/muscular/thick_thighs/…）、发型、服装、姿势状态共 **60+ 条**；并补漏 `golden_hair`（用户角色卡实际使用的标签，此前只收录了 `blonde_hair`）。
+- **修复 4：同义标签重复**。`furry` 与 `anthro` 并存时产出「兽人形态、拟人化的兽人」——标签体系里无感，自然语言里非常刺眼。新增 `SYNONYM_GROUPS` 组内去重（兽人/性别/体型三组）。
+- **修复 5：情绪句语病**。原 `角色的${emotion}。` 会拼出「角色的带着仰慕的神情。」，改为神态短语直接作谓语从句。
+- **修复 6：SDXL 参数泄漏到 Qwen 请求**。`generateQwenWithReferences` 原先把 `HARDWARE_OVERRIDE_SETTINGS` 整块展开，其中含 `CLIP_stop_at_last_layers`（以及显式设置的 `options.clipSkip`）。该参数是 SDXL 动漫模型（NoobAI 等）的经验值，语义为「跳过 CLIP 最后 N 层」；Qwen 的文本编码器是 Qwen3-VL-8B，不存在 CLIP 层概念，传入会污染文本条件编码。现在 Qwen 分支只保留与模型无关的硬件优化项。
+- **修复后同一场景的提示词**：
+  > 一张角色的表情特写图，画面聚焦于角色的面部和上半身。…角色的外貌特征包括：兽人形态、女性、金色的头发、身材高挑、体格健壮以及绿色的眼睛。带着仰慕的神情，眼神发亮。面部特写构图，镜头靠近角色，角色的头部和面部占据画面主体…不要出现角色的全身，不要出现坐姿或站姿的完整身体，不要照搬原图的构图…
+  - 景别词已具备、标签全部中文、同义重复消失、语病消失。
+- **验证**：`tsc --noEmit` 509 → **509**（零新增）；新增测试 `expressionFramingRegression.test.ts` + `qwenPromptBuilder.test.ts` 扩充至 **37 条**，相关 4 文件共 **76 条全通过**；全量 **1936 passed / 16 failed**，失败文件与既有基线完全一致（6 个，零新增）。SDXL 分支代码零改动（`generateExpression` 的 img2img 段落未触碰）。
+- **仍待验证（需用户环境）**：剧本提示词已修正，但**真实出图效果无法在沙箱验证**（无 GPU、无法起 Electron）。请按下方清单复验。
+
+### 人工验收清单（表情景别修复）
+
+1. 设置 → 模型类型保持 **Qwen-Image-2.1**。
+2. 素材管理 → 表情 → 对 Lynne 点某个表情（如钦佩）的 **AI 生成**，**不要改动**默认提示词。
+3. 点开提示词预览：确认开头是「一张角色的**表情特写**图」，且包含「**不要出现角色的全身**」；外貌段落应全为中文，**不应出现 `anthro` / `female` / `golden hair` 这类英文标签**。
+4. 生成后检查图片：应为**头部与肩颈以上的胸像/特写**，而非全身坐姿照；五官应清晰可辨，不应再出现全身构图导致的整体糊。
+5. 若仍出全身：说明模型对否定句不敏感，把该表情的提示词末尾手动追加一句「只要面部特写，不要画身体」再生成一次，验证是否为提示词权重问题（此结果请反馈给我，我会加强约束或改用参考图裁剪策略）。
+6. 切回 **SDXL** 生成同一表情：应仍为 `portrait, looking_at_viewer` 的面部特写，确认 SDXL 行为未变。
+
+## [v1.4.0] - 2026-10-23 - Qwen-Image 2.1 原生参考图（图片参考/编辑）集成，与 SDXL 路径严格隔离
+
+- **需求来源**：用户指出「Qwen-Image 2.1 / Flux 3 这类自然语言模型与 SDXL 这种纯抽卡式不同，**具有原生的图片参考和图片编辑能力**，需要集成到系统中」，且要求「与 SDXL 引擎下的代码做严格区分不要互相污染」。
+- **⚠️【重点标记 - 推翻既有错误结论】**：代码原注释写「2.1 无条件走 txt2img（**其引擎不支持 img2img**）」，该结论**不准确**。本机 Forge 源码（`G:\AI\sd-webui-forge-neo`）实证：
+  - `backend/diffusion_engine/qwen21.py` 定义了**两条原生参考通道**：`_get_references()` 返回 `ref_latents`（多参考图）+ `ini_latent`（单初图）；`encode_first_stage()` 依据 `dynamic_args.is_referencing` 决定写入哪个。
+  - `modules/shared_options.py:264`：`"qwen21_do_reference": OptionInfo(True, "[Qwen 2.1] Enable Reference").info("enable Edit ; disable img2img")` —— **默认开启**，且明确说明「Edit 与 img2img 互斥」，与 SDXL 的降噪重绘是两套机制。
+  - Forge 内置扩展 `sd_forge_image_stitch`（`extensions-builtin/.../image_stitch.py`）负责注入：脚本 title=`"ImageStitch Integrated"`、`show()` 为 `AlwaysVisible`、`ui()` 返回 `[enable, references, max_dim]` 且**无 `api_info()`**，故 API 参数顺序即这三项；`extract_images()` 支持 **base64 字符串数组**。
+- **新增独立模块（引擎隔离的核心保障）**：`src/main/services/qwen21ReferenceBuilder.ts`
+  - `stripDataUriPrefix`：Forge 的 `decode_base64_to_image` 走标准 base64 解码，**不接受 `data:` 前缀**，UI 层图片普遍是 data URI，故统一剥离（支持 png/jpeg/webp）。
+  - `normalizeReferenceImages`：剥前缀 → 丢弃空项 → **内容指纹去重** → 截断至 3 张（多图线性吃显存，收益递减）。
+  - `buildQwen21ReferenceScripts`：产出 `{ "ImageStitch Integrated": { args: [true, [b64...], 1024] } }`；无有效参考图时返回 `undefined`（刻意**不**传 `enable=false`，避免空 gallery 报错）。
+  - `shouldUseQwenReference`：三重闸门 —— 引擎必须是 `qwen-image-2.1`、有有效参考图、用户未关闭。**SDXL 在第一个条件就被拒，从函数层面杜绝污染**。
+  - `describeQwenReferences`：日志摘要，**绝不输出 base64 全文**（避免日志文件爆炸）。
+- **新增服务方法（与 SDXL 分支物理隔离）**：`sdGenerationService.generateQwenWithReferences()`
+  - 独立参数类型 `SDQwenReferenceParams`，**不复用** `SDTxt2ImgParams` 字段，从类型层阻断 `denoisingStrength` 等 SDXL 概念误传。
+  - 请求体刻意**不含** `init_images` / `init_features` / `denoising_strength` / ADetailer；参考图是唯一注入点（`alwayson_scripts`）。
+  - 刻意**不调用** `applyTraitsAndLora`（该方法注入 SDXL 的 `{traits}` 占位符与 LoRA 标签语法）。
+  - 参考图被关闭或为空时退化为纯自然语言 txt2img（仍不碰 SDXL 逻辑）。
+- **SDXL 零改动验证**：`generateExpression` 的 img2img + ADetailer 分支内，`references` / `alwayson_scripts` / `generateQwen` 出现次数为 **0**（grep 实测）。
+- **新增 IPC 通道**：`sd:generateQwenWithReferences`（`sdGenerationHandlers.ts` → `preload.ts` → `electron.d.ts`），与 `sd:generateTxt2Img` / `sd:generateExpression` 并列独立。
+- **UI：素材生成弹窗新增「角色参考图」面板**（`AssetGenerateModal.tsx`，**仅在 Qwen 引擎渲染**）：
+  - 总开关（关闭后提示「角色外观可能与角色卡不一致」）；
+  - 参考图来源三种（按用户选择的全部实现）：① 角色卡图片（默认开启，最能锁定身份）；② 已上传的立绘素材（补充全身/服装，默认关闭）；③ 手动追加参考图（缩略图预览 + 单张删除，上限 3 张）；
+  - 面板说明明确写出与 SDXL 的差异：「把参考图编码进提示词条件来锁定角色外观，**而不是像 SDXL 那样重绘原图**」。
+  - 角色卡图片按需懒加载（`file.readAsBase64`），SDXL 路径永不触发该副作用。
+- **生成链路分流**（`AssetGenerateModal.handleSingleGenerate`）：
+  - Qwen → `sd.generateQwenWithReferences`（原生参考图）；
+  - SDXL 表情 → `sd.generateExpression`（img2img，原样不动）；
+  - SDXL 素材 → `sd.generateTxt2Img`（原样不动）。
+- **单元测试（vitest 真实运行）**：新增 `src/main/services/__tests__/qwen21ReferenceBuilder.test.ts`，**24 条断言全部通过**；本次相关 4 个测试文件合计 **66 条全通过**。
+  - 覆盖：data URI 剥离（png/jpeg/webp）、空值处理、去重、上限截断、顺序保持、脚本注册名与参数顺序、纯 base64 不带前缀、以及**引擎隔离矩阵**（SDXL 永不使用参考图；旧值 `qwen-image`/`qwen-image-edit` 不被当作 2.1；用户关闭；无图；未知值）。
+  - **测试过程中发现并修复真实缺陷**：原去重键为「长度 + 前 64 字符」，因 PNG base64 头部固定（`iVBORw0KGgo...`），**两张不同图片若尺寸相同会被误判重复而静默丢弃**（用户会看到「选了两张只生效一张」）。改为多点采样指纹（头/1/4/1/2/3/4/尾 + 长度），并补测试守护。
+- **验证结果**：`npx tsc --noEmit` 509 → **509**（零新增）；全量测试 **1925 passed / 16 failed**，失败文件与既有基线完全一致（`ChatVectorizationService` / `PromptBuilder.chapterBoundary` / `skills` / `tagRagService` / `agentModeService` / `e2e-performance`），与本次改动零引用关系。
+- **未验证（需用户环境）**：真实 GPU 下 Qwen 参考图出图的**视觉一致性效果**（身份是否被锁定、多图权重感受）无法在沙箱内验证，需按下方清单人工确认。
+
+### 人工验收清单（Qwen 原生参考图）
+
+1. 设置 → 图像生成 → 模型类型选 **Qwen-Image-2.1** 并保存，确保 Forge 已加载 2.1 模型与 `qwen3vl-8b-2.1-UC` / `qwen2.1-UC-vae` 附加模块。
+2. 角色编辑 → 素材管理 → 立绘 → **AI 生成**：确认出现紫色「角色参考图」面板，默认已勾选「角色卡图片」，并显示「当前将使用 1 张参考图」。
+3. 点生成。看主进程日志应出现：`[SDGenerationService] generateQwenWithReferences: 注入参考图 #1(角色卡图片) xxxKB`，且 `生成图片请求 [qwen-reference]` 中 `referenceCount: 1`。
+4. **关键效果验证**：生成的立绘在**发色、瞳色、服装**上应与角色卡一致，且**姿势/构图不必与角色卡相同**（这正是参考图与 img2img 的区别）。
+5. 勾选「已上传的立绘素材」+ 手动追加 1 张，确认日志变为 2~3 张参考图、且请求成功（验证多图路径）。
+6. 关闭总开关重新生成，确认日志变为 `未使用参考图（用户已关闭），退化为纯自然语言出图`，且角色外观可能与角色卡不一致。
+7. 切回 **SDXL** 重复步骤 2：**不应出现**参考图面板，且表情生成仍走 img2img（日志 `[SDGenerationService]` 的 img2img 路径），确认两条路径互不干扰。
+
+## [v1.3.0] - 2026-10-23 - 角色卡素材管理与对话出图按引擎切换提示词范式（SDXL 标签 / Qwen-Image 2.1 自然语言）
+
+- **需求来源**：Spec `qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75`（后台已验证 qwen-image 2.1 可用）。
+- **⚠️【重点标记】两种引擎的控制范式不同，不能只换模板文案**：SDXL 用 Danbooru 标签控制（`solo, {traits}, high_quality` + 权重语法 + ADetailer），Qwen-Image 2.1 用自然语言控制。若把标签串包一层句子交给 2.1，既丢失语法也丢失构图语义 —— 这正是 spec AC-10 anchor=1 明确判为不合格的做法。
+- **新增单一真源**：
+  - `src/renderer/components/Character/CharacterDialogueChat/imageEngine.ts`：引擎判定（`isQwenImageEngine` / `normalizeImageEngine` / `describeImageEngine`）。素材管理与对话出图**共用**同一判定，杜绝「一个功能已切换、另一个还在用旧引擎」（AC-9 / NFR-1）。归一规则镜像主进程 `normalizeModelType`（旧值 `qwen-image` / `qwen-image-edit` → 2.1，其余 → sdxl）。
+  - `src/renderer/components/Character/CharacterDialogueChat/qwenPromptBuilder.ts`：自然语言提示词构建，**不 import** 任何标签构建函数（`buildAssetPromptTemplate` / `buildExpressionGenerationPrompt` / `buildNLExpressionPrompt`）。
+- **自然语言路径的设计**（而非「标签换皮」）：
+  - 角色特征 tag → 人类可读短语（`humanizeTraitTag`）：剥离权重语法、词典翻译常见 tag（`silver_hair` → 银色的长发）、**丢弃** `1girl` / `high_quality` 等非视觉标签（数量与画质在自然语言里由句式表达）。
+  - 情绪 key → 中文神态描写（`describeEmotion`，31 个预置情绪全覆盖，自定义情绪用标签兜底）。
+  - 画面类型 → 构图/景别/背景的完整句子（立绘=全身单色背景；三视图=指定角度 + 纯白背景 + 禁止多视角；一般图像=场景插画）。
+  - 负面提示词改为自然语言否定句（`buildQwenNegativePrompt`），不再输出 tag 串；三视图的单视角约束作为结构约束强制追加。
+- **角色卡素材管理（AssetGenerateModal）**：
+  - 批量表情与单张生成均按引擎分叉；qwen 下不调用标签构建器。
+  - UI 同步切换：提示词框改为「画面描述」+ 新增「画面补充描述」输入；**不再渲染视角镜头标签下拉**（`CameraAngleSelector` 输出的是 SDXL 标签）；参数概览移除对 2.1 无意义的「去噪 / ADetailer」并显示「引擎」「挂载：文本编码器 + VAE」；头部模板提示改为自然语言说明；状态提示文案随引擎切换。
+- **对话模式图片生成（useImageGeneration）**：
+  - 「表情标签替换 / LLM 生成上下文 tag / AI 标签优化 / interaction 权重提升」整段是标签机制，qwen 下**完全不执行**（不调用 `generateTraitPrompts`）。
+  - 新增 `ai:rewriteSceneAsNaturalLanguage` IPC + `CharacterTraitAIService.rewriteSceneAsNaturalLanguage`：把对话上下文改写成一段 60~150 字的中文画面描述；失败时**降级为原始对话摘录**，不阻断出图。
+  - 阶段进度新增 `scene-rewriting`：qwen 下进度条显示「画面描述 → 图片生成」，不再显示「标签生成 → 标签审计」。
+  - 生成完成的快照面板：qwen 下显示「查看本次画面描述」（完整描述 + 否定描述），不再渲染标签 chips；`ImageHistoryItem` 新增 `engine` 快照字段，历史图按**生成时的引擎**渲染（引擎切换后旧图展示不乱）。
+- **设置页**：模型类型选择下方新增引擎影响范围说明（两个功能会整体切换形态），满足 NFR-4。
+- **⚠️【重点标记 - 用户反馈修复】素材管理主页面此前对引擎零感知**：用户反馈「进入素材管理页面发现完全没变化」。根因是上一轮只改了 `AssetGenerateModal`（点「AI 生成」才弹出的子弹窗），而用户进入的主页面 `AssetManagerModal` 对引擎**引用数为 0**，各 Tab 的生成入口文案、能力说明全是标签语义。修复：
+  - 主页面顶部新增引擎横幅：显示当前引擎名 + 控制范式标签（`标签控制` / `自然语言控制`）+ 一段能力说明，两套引擎文案完全不同；
+  - 表情 Tab「AI 生成全部表情」、立绘/一般图像 Tab「AI 生成{tabLabel}」、三视图各槽位「AI 生成」按钮文案随引擎切换为 `（自然语言描述）` / `（标签控制）`；
+  - 引擎状态在主页面加载（`loadSdWebuiConfig` → `isQwenImageEngine`），与子弹窗、对话出图共用 `imageEngine.ts` 判定。
+- **废弃代码清理**（入口可达性核实后删除，含 `*.ts/.tsx`/测试/脚本全类型检索）：
+  - 删除 `expressionPrompts.ts` 的 `buildNLExpressionPrompt` —— 它是「英文标签模板外包一句 `The character has {emotion}`」的旧方案，与新的自然语言路径两套并存会互相矛盾；零调用方。
+  - 保留 `EMOTION_NL_PROMPT_MAP`（自定义情绪 nlPrompt 数据源）并抽出 `resolveEmotionNlPhrase` 复用其优先级逻辑。
+- **验证**：
+  - `npx tsc --noEmit`：509 → 509，**零新增错误**（改动前实测基线 509，全为既有问题）。
+  - **单元测试（vitest 真实运行）**：新增 3 个测试文件共 **36 条断言，全部通过**。
+    - `__tests__/qwenPromptBuilder.test.ts`（21 条）：引擎归一（含旧值 `qwen-image`/`qwen-image-edit` → 2.1、未知 → sdxl）、标签人类可读化（丢弃 `1girl`/`high_quality`）、三类画面描述差异、情绪差异、三视图视角与裸体变体、否定句、对话情境三级兜底与截断。
+    - `__tests__/conversationPrompts.engine.test.ts`（10 条）：`buildConversationPrompts` 双引擎分支。SDXL 分支断言正面提示词**逐字等于** `buildAssetPromptTemplate('general')` 且含 `{traits}` 占位符、负面等于 SDXL 默认串（AC-8 回归保障）；Qwen 分支断言无 `{traits}`、无标签残留、不等于 SDXL 模板（AC-10），并含中文外貌/情绪与中文否定句。
+    - `__tests__/assetManagerEngineUi.test.ts`（5 条）：素材管理主页面文案派生。断言 Qwen 下引擎名为 `Qwen-Image 2.1`、范式含「自然语言」、入口文案含「自然语言描述」且**不含**「标签控制」；两套引擎的引擎名/范式/入口文案**两两不相等**（否则用户看不出切换生效）；旧值走 Qwen 分支、未知值回退 SDXL。
+  - **全量回归**：`1890 passed / 16 failed`。16 条失败分布在 6 个**与本次改动无关**的文件（`ChatVectorizationService` / `PromptBuilder.chapterBoundary` / `skills` / `tagRagService` / `agentModeService` / `e2e-performance`），已确认这 6 个文件对本次新增与修改模块的引用数为 **0**。其中 `e2e-performance` 的根因是测试与实现脱节：实现已改为经 `vectorStoreService.getVecstoreStoreForSource()` 搜索，而测试 mock 仍只提供顶层 `search`，`backend` 为 undefined 被 try/catch 吞掉返回 `[]`。
+  - **重构说明**：为让核心分支可测，把对话出图的「按引擎构建正/负提示词」从 hook 内联逻辑抽为纯函数 `buildConversationPrompts`（导出于 `useImageGeneration.ts`），行为不变。
+  - **未验证（需真实桌面环境）**：Electron 主进程启动与无头浏览器界面实测。沙箱禁止 spawn/fork，`vite-plugin-electron` 与 Chrome 多进程通道均无法启动（`spawn EPERM` / mojo `拒绝访问`）；渲染层 dev server 本身可以拉起（HTTP 200），但 vite 依赖扫描同样依赖子进程而不可用。请在真实环境按下方清单验收。
+
+#### 人工验收清单（需要真实 GPU/SD WebUI 环境）
+
+1. 设置 → 图像生成 → 模型类型选 **Qwen-Image-2.1** → 保存 → 重启应用（验证持久化，AC-3）。
+2. 打开角色编辑 → **素材管理**：**页面顶部应出现绿色横幅「当前生成引擎：Qwen-Image 2.1」+「自然语言控制」标签**；表情 Tab 的按钮应为「AI 生成全部表情（自然语言描述）」，立绘/一般图像/三视图的生成按钮应为「AI 生成（自然语言描述）」。若这里仍是「标签控制」，说明引擎没读到，请把设置页截图发我。
+3. 点三视图的「AI 生成」：确认**没有**视角镜头下拉；提示词区标题为「画面描述」；参数概览无「去噪 / ADetailer」。生成后描述应为中文完整句子（含「纯白背景」「同一角色」等约束）。
+3. 对话模式 → 生成图片：进度条显示「画面描述 → 图片生成」；出图后展开面板显示「查看本次画面描述」而非标签 chips。控制台应出现 `[executeImageGeneration] 引擎=qwen-image-2.1，走自然语言提示词路径` 与 `提示词范式=自然语言`。
+4. 对话模式 → 生成图片：进度条显示「画面描述 → 图片生成」；出图后展开面板显示「查看本次画面描述」而非标签 chips。控制台应出现 `[executeImageGeneration] 引擎=qwen-image-2.1，走自然语言提示词路径` 与 `提示词范式=自然语言`。
+5. 切回 **SDXL** 重复 2、3、4：主页面横幅变为「SDXL」+「标签控制」、按钮文案去掉「自然语言描述」；视角镜头下拉、标签 chips、「标签生成 → 标签审计」进度条全部恢复，且控制台显示 `提示词范式=标签`（AC-7/AC-8）。
+6. 检查已有历史图片（切换引擎前生成的）：展开面板仍按原引擎形态展示，不错乱。
+- **版本**：`package.json` 1.2.3 → **1.3.0**（新增功能，minor）。
+
+## [v1.2.3] - 2026-10-23 - 模型类型收敛为 SDXL 与 Qwen-Image-2.1 两项
+
+- **需求**：用户要求「选项只留 SDXL 和 qwen image 2.1，其他的都不要了」。
+- **下拉收敛**：设置 → 图像生成 → 模型类型由 5 项减为 2 项 —— `SDXL (img2img + ADetailer)` 与 `Qwen-Image-2.1 (txt2img, 自然语言)`。
+- **类型收敛**：`SDModelType` 由 `'sdxl' | 'qwen-image' | 'qwen-image-edit' | 'qwen-image-2.1' | 'flux2'` 收为 `'sdxl' | 'qwen-image-2.1'`（`setting.ts` / `sdGenerationService.ts` / `expressionPrompts.ts` 三处同步）。
+- **⚠️【重点标记】旧配置兼容不可省**：已保存配置里可能仍是 `qwen-image` / `qwen-image-edit` / `flux2`。若直接按值分支，这些值会落入 `generateTxt2Img` 的 `else` 而**当作 SDXL 走 img2img**（错误路径），且 `resolveAdditionalModules` 返回 `[]` 导致 2.1 报 state dict 缺失。新增 `normalizeModelType()` 在分流前统一归一：Qwen 系（含 2512 / edit）→ `qwen-image-2.1`；其余（含 `flux2`、`undefined`、`null`、空串）→ `sdxl`。`detectModelType` 输出域同样收敛到这两种。
+- **清理被删类型的遗留代码**（按入口可达性核实后删除，非按文件名匹配）：
+  - `MODEL_TYPE_PRESETS` 移除 3 个预设；
+  - `generateExpression` 的 `qwen-image`/`flux2` 分流条件简化为 `modelType === 'qwen-image-2.1'`；
+  - 删除 `qwen-image-edit` 低去噪警告（含界面 Alert 与 `denoisingStrength` 监听）；
+  - 删除 `buildNLExpressionPrompt` 中永不命中的编辑指令分支，其默认值由 `qwen-image-edit` 改为 `qwen-image-2.1`；
+  - 界面预设表与 `detectModelTypeFromName` 同步收敛（该函数为组件内重复实现，本次仅随类型收敛更新，**重复定义本身仍存在**，见下方待办）。
+- **验证**（运行时证据）：
+  - 从编译产物抽取 `normalizeModelType` / `detectModelType` / `resolveAdditionalModules` 实跑 **19 用例全通过**（含旧值归一、null/undefined/空串、自定义模块覆盖）；
+  - 两模型端到端出图：SDXL `modules=[]` 出图 369KB；2.1 挂载 2 modules 出图 2.19MB，`RESULT: SDXL=PASS Qwen2.1=PASS`；
+  - `npx tsc --noEmit`：509 → 509，**零新增**。
+- **已知待办**（本次未处理，避免超出需求范围）：`MODEL_TYPE_PRESETS` 与 `detectModelType` 在 `SDWebuiSettings.tsx` 中存在**第二份复制**，已出现与主进程不一致的风险（主进程 SDXL sampler 为 `DPM++ 2M Karras`，界面副本为 `DPM++ 3M SDE`），建议后续统一为单一真源。
+- **版本**：`package.json` 1.2.2 → **1.2.3**。
+## [v1.2.2] - 2026-10-23 - 接入 Qwen-Image-2.1 图像生成（与 SD 并列选项）
+
+- **⚠️【重点标记】仅切 checkpoint 会让 2.1 无条件失败**：forge 的 `Qwen21` 引擎（`backend/diffusion_engine/qwen21.py`）只含 transformer，文本编码器（Qwen3-VL-8B）与 VAE（`AutoencoderKLQwenImage21`）必须作为 *additional modules* 挂载，否则依次抛 `You do not have Qwen3 state dict!` / `You do not have VAE state dict!`。原 `switchModel` 只发 `sd_model_checkpoint`，故 2.1 必然报错。新增 `switchModel(endpoint, model, modules?)` 支持同时下发 `forge_additional_modules`。
+- **⚠️【重点标记】2.1 与 2512 的编码器互不通用**：2.1 用 `qwen3vl-8b`，2512 用 `qwen2.5-vl-7b`。切回其他模型时 `resolveAdditionalModules` 返回 `[]` **显式清空** modules，避免残留编码器占显存或污染 SDXL 加载（已实测切回 SDXL 正常出图）。
+- **新增模型类型 `qwen-image-2.1`**（与既有 `sdxl` / `qwen-image` / `qwen-image-edit` / `flux2` 并列，原 4 项行为不变）：
+  - `src/renderer/types/setting.ts` / `src/main/services/sdGenerationService.ts` 的 `SDModelType` 联合类型扩展；
+  - 设置 → 图像生成 下拉新增「Qwen-Image-2.1 (txt2img, 需额外挂载编码器)」，并将原「Qwen-Image (txt2img)」文案明确为「Qwen-Image 2512」以区分；
+  - `MODEL_TYPE_PRESETS` 新增 2.1 预设：txt2img / steps 25 / **cfgScale 2.5** / Euler / Normal / 1024×1024 / 关闭 ADetailer。CFG 取 2.5（低于 2512 的 7）：qwen21 引擎 shift 随分辨率动态计算（seq_len 256→8192 对应 0.5→0.9），高 CFG 会过曝与结构崩坏。
+- **提示词逻辑区分**：2.1 走自然语言提示词（非 SDXL 的 tag 风格），复用既有 `EMOTION_NL_PROMPT_MAP` / `buildNLExpressionPrompt` 紧跟 `qwen-image` 分支；`generateExpression` 的 txt2img 分流纳入 `qwen-image-2.1`。
+- **`detectModelType` 判定顺序修正**：2.1 判定（`2.1` / `2_1` / `qwen21`）必须置于通用 `qwen` 之前，否则 `qwen-image-2.1` 会被误判为 `qwen-image`。已覆盖 `Qwen21_*`、`qwen-image-2.1-UC-*`、`qwen_image_2_1*` 等真实命名。
+- **超时**：新增 `MODEL_LOAD_TIMEOUT_MS = 180s`。挂载 17.5GB 文本编码器远超声查用的 10s，沿用 `SHORT_TIMEOUT_MS` 会被误判为失败。
+- **新增配置项**（均有默认值，旧配置自动兼容）：`qwen21TextEncoder` / `qwen21Vae`，默认空串表示使用服务端常量 `QWEN21_DEFAULT_TEXT_ENCODER` / `QWEN21_DEFAULT_VAE`，仅在微调权重改名时需填写。
+- **验证**（运行时证据，非静态推断）：
+  - transformer / 文本编码器 / VAE 三组件转换并以单 checkpoint + 2 modules 载入 forge，`/sdapi/v1/txt2img` 返回 `http=200`；
+  - 从**编译产物**抽取 `resolveAdditionalModules` 实跑 7 个用例全通过（含自定义覆盖、仅覆盖 TE）；
+  - 抽取 `detectModelType` 实跑真实模型名，2.1 / 2512 / edit / flux2 判定均正确（`flux2-dev` → sdxl 为既有行为，改动前后该行代码逐字相同）；
+  - 端到端：按 app 预设参数（cfg 2.5 / steps 25 / Euler / 1024²）出图成功，`sd_model_name = qwen-image-2.1-UC-forge`，`modules` 精确匹配；
+  - 切回 SDXL：`modules: []` 正确清空且 SDXL 正常出图；
+  - `npx tsc --noEmit`：509 → 509，**零新增**（改动前后用 `git stash` 对照实测）。
+- **版本**：`package.json` 1.2.1 → **1.2.2**。
+## [v1.2.1] - 2026-10-23 - 安卓端 UI 错位/显示不全修复（7 处）
+
+- **⚠️【重点标记】顶栏高度翻倍**：`SafeAreaView edges={['top']}` 与 Paper `Appbar.Header` 二次叠加安全区，实测顶栏 109dp（应 64dp）、标题下坠、首屏少一张卡。列表页与角色编辑页统一改为 `statusBarHeight={0}`。
+- **⚠️【重点标记】底部弹层半透底导致文字重叠**：`SessionConfigSheet` / `MemoryTableSheet` 用 `glassBg`（78% 透明白），背后聊天正文直接透上来与弹层文字糊在一起，是「到处错位」观感的主因。两者改为不透明 `surface`。
+- **⚠️【重点标记】对话页正文画到状态栏上**：`headerWrap` 定位在 `insets.top`，其上方无遮挡层，滚动后消息文字/头像与时钟、电量图标叠加。改为顶部先铺一条 `height: insets.top` 的不透明遮挡带。
+- **角色卡标签被裁切**：`Chip compact` 写死 `height:26` 压扁 32dp 行高，11sp 标签上下截断；去掉固定高度。
+- **末卡操作图标被 FAB 遮挡**：列表 `paddingBottom` 12 → 96，让最后一张卡能滚到「新建角色」之上。
+- **搜索框内嵌直角白块**：Paper `Searchbar` 内部 TextInput 自带 `surface` 底色，半透外壳与它形成直角白矩形；外壳改用同色不透明 surface。
+- **弹层滚动失效**：`SessionConfigSheet.body` 补 `flexShrink:1`；`MemoryTableSheet` 表格补外层纵向 ScrollView（原来只有横向，行多时被裁且不可上下滚动）。
+- **验证**：release APK + 模拟器逐屏截图 + 像素采样（见 `docs/FIX_RECORDS.md §7.75`）；`npx tsc --noEmit` 零错误，`npm test` 15 项全通过。
+- **版本**：`package.json` 1.2.0 → **1.2.1**。
+
+## [v1.2.0] - 2026-10-22 - 安卓客户端躺读体验重构（refactor-mobile-bedside-chat-ux）
+
+- **目标**：让用户「躺在床上也能用手机和角色对话」——单手可达、正文可读、随时停止、回来后接着读。
+- **对话页（重写 `android-client/src/screens/ChatScreen.tsx`）**：
+  - 顶栏滚动收起为 40dp 悬浮胶囊（返回 + 角色名 + ⋯），上滑/点胶囊展开；正文可视高度显著提升。
+  - 底部输入坞：安全区 + 键盘避让、多行 5 行上限、48dp 发送/停止双态；**流式期间输入框仍可编辑**。
+  - ⋯ 菜单替代旧顶栏三图标：会话配置 / 记忆表格 / 阅读外观 / 清空上下文（二次确认）。
+  - 长按 400ms 或气泡右下 ⋯ 打开底部操作表（AI：复制/重新生成/查看立绘/生成图片；用户：复制/卷回），移除旧常驻按钮行。
+  - 离开底部 >80dp 出现「回到最新」浮条；发送/加载强制回底，保留 §7.53 三层滚动防护。
+- **阅读外观**：新增 `readingStore` / `readingTheme` / `ReadingSettingsSheet` / `RichMessageText`：
+  - 字号 14–22sp、行距 1.40–2.20、段距三档、行宽舒适/全宽、系统/衬线字体、跟随全局/暖纸/夜间纯黑、调暗 0–60%、对白/动作高亮开关；实时预览 + 恢复默认；AsyncStorage 持久化。
+  - 语义化正文：对白强调色、`*…*`/`（）` 动作弱化斜体、粗体/行内代码/列表/引用/代码块/分隔线/标题；代码内不二次解析。
+- **停止生成（服务端真中止）**：`dialogue.ts` 新增可选 `externalSignal`；`server.ts` 监听 `res.on('close')` 且 `!res.writableEnded` 后中止上游 fetch，本轮 user/assistant **不落盘、不发 done**。客户端移除本轮气泡、原文回填、700ms 后拉历史对账。
+- **阅读进度**：按角色记录 `{ messageId, index, atBottom, updatedAt }`（上限 50），`scrollToIndex({ viewPosition: 0 })` 恢复，索引失效/`onScrollToIndexFailed` 安全回底。
+- **⚠️【重点标记】阅读进度恢复失效（索引阈值误判）**：初版用 `index < 消息数-2` 推断"是否在底部"，实测索引 7 / 共 9 条时阈值不成立，导致滚到中部退出后永远回底。已改为写入 `atBottom` 标记（直接取滚动状态）并按 `messageId` 重算索引；验证见 `docs/FIX_RECORDS.md §7.73`。
+- **阅读外观弹层可滚动**：`ScrollView` 加 `flexShrink: 1`，修复内容超出 `maxHeight` 时底部「恢复默认」被裁出屏幕且无法滚动（`§7.74`）。
+- **列表页快捷续聊**：新增 `recentChatsStore`，顶部「继续上次对话」大卡片（≥88dp，最多 3 条，摘要 ≤40 字，随搜索过滤；删除角色时清理）。
+- **⚠️【重点标记·实测陷阱】不能用 `req.on('close')` 判断 SSE 断连**：临时 Node 脚本实测 `req` 在请求体读完约 2ms 即触发 close，而 `res.on('close')` 才在客户端断开时触发（`writableEnded=false`）。初版误用 `req` 会导致**每一轮生成都被立刻中止**。已改为 `res.on('close')` + `writableEnded` 守卫。
+- **⚠️【重点标记】运行时验证必须用最新构建**：`npm run electron:prod` 加载的是 `dist/main/*` 而非 `src/`，首次停止生成实测跑的是旧包（mock 上游未收到断连），`npm run build` 后才复现真实行为。验收脚本与证据见 `docs/FIX_RECORDS.md`。
+- **测试**：新增 `android-client/__tests__/bedsideReading.test.ts`（14 项：默认值/持久化/重置/对比度/语义解析/5000 字性能）；修正 `jest.config.js`（AsyncStorage/sse/paper 等 ESM 放行）+ 新增 `jest.setup.js` 原生模块桩，`App.test.tsx` 恢复可运行。`npx tsc --noEmit` 零错误。
+- **版本**：`package.json` 1.1.0 → **1.2.0**；客户端 `versionCode 2` / `versionName 1.1`。
+
 ## [v1.1.0] - 2026-10-20 - 应用版本号统一（package.json 单一真源 + UI 走 app:getVersion）
 
 - **问题**：项目「应用版本」三处长期漂移——UI 侧边栏显示 **1.0.0**（`src/shared/settings.ts` 硬编码 `AppSetting.version`）、打包/运行时为 **1.0.1**（`package.json`，Electron `app.getVersion()` 读此值）、CHANGELOG 最高为 **v1.0.8**（2026-08-01），且 v1.0.8 之后的全部条目只带「[类型]」标签、**无版本号**。

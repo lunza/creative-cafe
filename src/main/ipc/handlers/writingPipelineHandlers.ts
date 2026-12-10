@@ -6,7 +6,8 @@
  * 通道（端点）：writing:pipeline:*，详见 docs/writing-pipeline-api.md
  * 进度事件：writing:pipeline:progress（转发到所有窗口，渲染层按 projectId 过滤）
  */
-import { app, ipcMain, BrowserWindow } from 'electron';
+import { ipcMain, BrowserWindow } from 'electron';
+import { isDevRuntime } from '../../utils/appPath';
 import { writingPipelineService } from '../../services/writing/WritingPipelineService';
 import { ExportFormat } from '../../../shared/types/writing.types';
 import type {
@@ -78,8 +79,9 @@ export function registerWritingPipelineHandlers(): void {
   });
 
   // E2E 执行器：仅开发环境可用（打包后拒绝）
+  // [2026-10-24] 改用 isDevRuntime()：`app.isPackaged` 在 `electron .` 开发模式下为 true，会误拒。
   ipcMain.handle('writing:pipeline:runE2E', async (_event, params: PipelineE2EParams) => {
-    if (app.isPackaged) {
+    if (!isDevRuntime()) {
       return {
         success: false,
         error: 'E2E 执行器仅在开发环境可用',

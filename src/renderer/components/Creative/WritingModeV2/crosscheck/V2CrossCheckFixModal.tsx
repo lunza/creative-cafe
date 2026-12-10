@@ -4,7 +4,9 @@
  * diff 式展示：原文（红删除线）→ 替换文本（绿）+ 修改理由 + 目标章节号。
  */
 import React from 'react';
-import { Alert, Button, Modal, Space, Tag, theme, Typography } from 'antd';
+import { Alert, Button, Space, Tag, theme, Typography } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import { DeleteOutlined, HighlightOutlined } from '@ant-design/icons';
 import type {
   CrossCheckFixSuggestion,

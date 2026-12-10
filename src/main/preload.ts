@@ -86,6 +86,7 @@ import type {
 import { ExportFormat } from '../shared/types/writing.types';
 import type { ModelConfig } from '../shared/types/writing.types';
 import type { CharacterTraitManifestV2 } from '../shared/types/characterTrait.types';
+import type { GroupChatGenerateSetupRequest } from '../shared/types/groupChat.types';
 
 
 // 存储 subscription 映射，以便 off 方法可以正确移除监听器
@@ -298,6 +299,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     reset: (chatId: string, defs: any[]) => ipcRenderer.invoke('characterState:reset', chatId, defs),
     restoreFromVersion: (chatId: string, opts: { versionLinkId?: string; targetTimestamp?: number }) => ipcRenderer.invoke('characterState:restoreFromVersion', chatId, opts)
   },
+  // 随机点数鉴定（主进程产出 1-100 点数，渲染层不传参数）
+  check: {
+    roll: () => ipcRenderer.invoke('check:roll'),
+  },
   avatar: {
     list: () => ipcRenderer.invoke('avatar:list'),
     read: (path: string) => ipcRenderer.invoke('avatar:read', path),
@@ -400,10 +405,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getOrganizingProgress: (chatId: string) => ipcRenderer.invoke('memory:getOrganizingProgress', chatId),
     clearOrganizingProgress: (chatId: string) => ipcRenderer.invoke('memory:clearOrganizingProgress', chatId),
     clearTableData: (chatId: string) => ipcRenderer.invoke('memory:clearTableData', chatId),
+    // [2026-12-07] 清空对话：记忆表格 + 叙事记忆一起清空
+    clearConversation: (chatId: string) => ipcRenderer.invoke('memory:clearConversation', chatId),
     copyTemplate: (sourceTemplateId: string, newTemplateName: string) => ipcRenderer.invoke('memory:copyTemplate', sourceTemplateId, newTemplateName),// 表格数据管理
     getTableData: (chatId: string) => ipcRenderer.invoke('memory:getTableData', chatId),
     saveTableData: (chatId: string, sheetName: string, sheetData: any[]) => ipcRenderer.invoke('memory:saveTableData', chatId, sheetName, sheetData),
     restoreTableFromSnapshot: (chatId: string, versionLinkId: string) => ipcRenderer.invoke('memory:restoreTableFromSnapshot', chatId, versionLinkId),
+    // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆（与旧表格通道并存）
+    narrative: {
+      getContext: (chatId: string, opts?: { maxContextTokens?: number; budgetTokens?: number }) =>
+        ipcRenderer.invoke('memory:narrative:getContext', chatId, opts),
+      ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number }) =>
+        ipcRenderer.invoke('memory:narrative:ingest', chatId, turn, text, level, options),
+      rollback: (chatId: string, cutoffTurn: number) =>
+        ipcRenderer.invoke('memory:narrative:rollback', chatId, cutoffTurn),
+      list: (chatId: string) => ipcRenderer.invoke('memory:narrative:list', chatId),
+      search: (chatId: string, query: { keywords?: string; entity?: string; fromTurn?: number; toTurn?: number; limit?: number }) =>
+        ipcRenderer.invoke('memory:narrative:search', chatId, query),
+      updateEvent: (chatId: string, seq: number, summary: string) =>
+        ipcRenderer.invoke('memory:narrative:updateEvent', chatId, seq, summary),
+      deleteEvent: (chatId: string, seq: number) =>
+        ipcRenderer.invoke('memory:narrative:deleteEvent', chatId, seq),
+      clear: (chatId: string) => ipcRenderer.invoke('memory:narrative:clear', chatId),
+      snapshot: (chatId: string) => ipcRenderer.invoke('memory:narrative:snapshot', chatId),
+      restore: (chatId: string, snapshot: unknown) => ipcRenderer.invoke('memory:narrative:restore', chatId, snapshot),
+      migrateFromTable: (chatId: string) => ipcRenderer.invoke('memory:narrative:migrateFromTable', chatId),
+    },
     autoInitializeSession: (chatId: string) => ipcRenderer.invoke('memory:autoInitializeSession', chatId),
 
     getCharacterChatRecords: () => ipcRenderer.invoke('memory:getCharacterChatRecords'),
@@ -471,6 +498,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
       traits: Array<{ text: string; weight?: number; categoryId?: string }>;
       conversationContext: string;
     }) => ipcRenderer.invoke('ai:optimizeTraitsForContext', args),
+    // [2026-10-23] 对话上下文 → Qwen-Image 2.1 自然语言画面描述
+    // Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8）
+    // 与 generateTraitPrompts（输出标签）互斥：引擎为 qwen-image-2.1 时使用本通道。
+    // 入参：{ conversationContext, characterName?, emotionLabel? }
+    // 返回：{ success, scene?（一段中文自然语言描述）, error? }
+    rewriteSceneAsNaturalLanguage: (args: {
+      conversationContext: string;
+      characterName?: string;
+      emotionLabel?: string;
+    }) => ipcRenderer.invoke('ai:rewriteSceneAsNaturalLanguage', args),
     // 图片生成阶段进度事件订阅（Spec: enhance-conversation-image-bubble / Task 3）
     // 主进程在 ai:generateTraitPrompts handler 内推送 { phase } 进度事件，
     // 渲染进程据此切换占位文案（「标签生成中…」/「标签审核中…」）。
@@ -526,6 +563,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteTestChat: (creativeId: string, characterCardId: string) => ipcRenderer.invoke('characterChat:deleteTestChat', creativeId, characterCardId),
     getAllTestChats: () => ipcRenderer.invoke('characterChat:getAllTestChats'),
     clearCache: () => ipcRenderer.invoke('characterChat:clearCache')
+  },
+  // [2026-10-29] Spec: build-human-style-sample-calibration / Task 7
+  // 人类表达基线 API（采集状态 / 样本分页 / 提示词预览 / 分析 / 人工验收 / 清除）
+  // 本期边界：基线不注入对话提示词
+  humanStyle: {
+    getStatus: () => ipcRenderer.invoke('humanStyle:getStatus'),
+    listSamples: (page?: number, pageSize?: number) => ipcRenderer.invoke('humanStyle:listSamples', page, pageSize),
+    buildPrompt: () => ipcRenderer.invoke('humanStyle:buildPrompt'),
+    analyze: () => ipcRenderer.invoke('humanStyle:analyze'),
+    approve: (summary: string, trial: string) => ipcRenderer.invoke('humanStyle:approve', summary, trial),
+    reject: (note?: string) => ipcRenderer.invoke('humanStyle:reject', note),
+    clear: () => ipcRenderer.invoke('humanStyle:clear')
   },
   // 【Phase 4 / L4 - conversation-mode-optimization-report】对话质量检查与人设一致性检查 API
   characterQuality: {
@@ -1295,7 +1344,110 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 获取指定素材的图像绝对路径；不存在返回 null。
     // 【重点标记 - CSP 兼容】渲染进程应通过 file.readAsBase64 转 data URL 后再用于 <img src>
     getImagePath: (args: { characterCardId: string; assetType: string; assetId: string }) =>
-      ipcRenderer.invoke('asset:getImagePath', args)
+      ipcRenderer.invoke('asset:getImagePath', args),
+    // [2026-10-24] 素材生成设置（固定 seed，用于稳定画风）。seed = -1 表示随机
+    getGenerationSettings: (args: { characterCardId: string }) =>
+      ipcRenderer.invoke('asset:getGenerationSettings', args),
+    saveGenerationSettings: (args: { characterCardId: string; seed: number }) =>
+      ipcRenderer.invoke('asset:saveGenerationSettings', args)
+  },
+  // ============================================================================
+  // 角色信息审计 API（Spec: audit-character-info-from-images / Task 3）
+  // ============================================================================
+  // 用已有图片素材反向推导角色外观特征，与「角色信息」字段比对后返回可审核的建议。
+  // - run：收集图片 → 逐图多模态分析 → 聚合共性 → 生成建议（含审计日志）
+  // - cancel：取消正在运行的分析（AbortController）
+  // - merge：把用户确认的条目交给 AI 自然融合进描述/标签（[2026-10-24] 新增）
+  // - logApply：记录用户对建议的采用/编辑/驳回决策与字段前后值
+  // 进度事件 character-info-audit:progress 由 run 期间主进程主动推送。
+  characterInfoAudit: {
+    run: (args: {
+      characterCardId: string;
+      characterName?: string;
+      fields: { description: string; tags: string };
+      runId?: string;
+    }) => ipcRenderer.invoke('character-info-audit:run', args),
+    cancel: (runId: string) => ipcRenderer.invoke('character-info-audit:cancel', { runId }),
+    // [2026-10-24] AI 自然融合应用：输入当前字段 + 已确认条目，返回整段改写后的字段
+    merge: (args: {
+      characterCardId?: string;
+      characterName?: string;
+      fields: { description: string; tags: string };
+      accepted: Array<{
+        id: string;
+        field: 'description' | 'tags';
+        kind: 'conflict' | 'missing';
+        original: string;
+        suggested: string;
+      }>;
+    }) => ipcRenderer.invoke('character-info-audit:merge', args),
+    logApply: (args: {
+      characterCardId: string;
+      runId: string;
+      decisions: Array<{
+        id: string;
+        field: 'description' | 'tags';
+        kind: 'conflict' | 'missing';
+        action: 'accept' | 'edit' | 'reject';
+        original: string;
+        suggested: string;
+      }>;
+      before: { description: string; tags: string };
+      after: { description: string; tags: string };
+      /** [2026-10-24] 应用方式：ai-merge = AI 自然融合；local-apply = 本地替换兜底 */
+      strategy?: 'ai-merge' | 'local-apply';
+    }) => ipcRenderer.invoke('character-info-audit:logApply', args),
+    // 标准订阅模式：返回 unsubscribe 函数，组件卸载时精确移除本次监听器
+    onProgress: (callback: (data: {
+      runId: string;
+      phase: 'collecting' | 'analyzing' | 'aggregating' | 'done' | 'cancelled';
+      current: number;
+      total: number;
+      imageLabel?: string;
+      message?: string;
+    }) => void): (() => void) => {
+      const listener = (
+        _event: Electron.IpcRendererEvent,
+        data: {
+          runId: string;
+          phase: 'collecting' | 'analyzing' | 'aggregating' | 'done' | 'cancelled';
+          current: number;
+          total: number;
+          imageLabel?: string;
+          message?: string;
+        }
+      ) => callback(data);
+      ipcRenderer.on('character-info-audit:progress', listener);
+      return () => {
+        ipcRenderer.removeListener('character-info-audit:progress', listener);
+      };
+    }
+  },
+  // ============================================================================
+  // [2026-10-24] 角色形态 / 画风锚点 + 提示词融合 API（Spec: fix-qwen-nonhuman-face-and-style-drift）
+  // ============================================================================
+  // 点击「生成」时调用（所有 Qwen 素材生成统一走这里），4 步管线：
+  //   ① 画面描述 = basePrompt；② AI 分析参考图 + 角色描述 + 性格；
+  //   ③ AI 融合出完整提示词；④ 渲染层用 prompt + 参考图调 Qwen 生图。
+  // 分析结果带缓存；失败时返回 success=false，调用方沿用原画面描述继续生成。
+  characterForm: {
+    compose: (args: {
+      characterCardId: string;
+      characterName?: string;
+      basePrompt: string;
+      referenceImages?: string[];
+      forceRefresh?: boolean;
+      // [2026-10-25] 一般图像：允许 AI 对用户的简略描述做背景/动作/表情等细节润色
+      allowEnrich?: boolean;
+    }) => ipcRenderer.invoke('character-form:compose', args),
+    // [2026-10-25] 反馈驱动重生成：AI 根据用户反馈修正上一次的提示词
+    revise: (args: {
+      basePrompt: string;
+      feedback: string;
+      parameters?: string;
+      mode?: string;
+      promptFormat?: 'natural' | 'tags';
+    }) => ipcRenderer.invoke('character-form:revise', args)
   },
   // ============================================================================
   // SD 表情生成 API（Spec: add-ai-expression-generation / Task 2 + integrate-nl-driven-sd-models / Task 5）
@@ -1305,7 +1457,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 注意：本命名空间合并了 Task 6 的 checkStatus / getModels（改用 { endpoint } 包装），
   //       sdHandlers.ts 不再注册，由 sdGenerationHandlers.ts 统一提供全部 6 个通道
   sd: {
-    checkStatus: (endpoint: string) => ipcRenderer.invoke('sd:checkStatus', { endpoint }),
+    // [2026-11-13] Task 3：入参扩为联合（向后兼容字符串 endpoint）。契约形状见
+    // sdGenerationHandlers.ts 的 sd:checkStatus：string | { endpoint?, modelType?, animaCheckpoint?, minimaxComfyUrl? }
+    checkStatus: (
+      input?:
+        | string
+        | {
+            endpoint?: string;
+            modelType?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
+            animaCheckpoint?: string;
+            minimaxComfyUrl?: string;
+          },
+    ) => ipcRenderer.invoke('sd:checkStatus', input),
     getModels: (endpoint: string) => ipcRenderer.invoke('sd:getModels', { endpoint }),
     generateExpression: (args: {
       characterCardPath: string;
@@ -1320,23 +1483,36 @@ contextBridge.exposeInMainWorld('electronAPI', {
       negativePrompt?: string;
       options?: any;
     }) => ipcRenderer.invoke('sd:generateTxt2Img', args),
-    generateAllExpressions: (args: {
-      characterCardPath: string;
-      emotions: Array<{ key: string; prompt: string; negativePrompt: string }>;
+    /**
+     * [2026-10-23] Qwen-Image 2.1 原生参考图生成（独立通道，与 SDXL 的 img2img 互不干扰）。
+     * references 可传纯 base64 或 data URI，主进程会统一剥离前缀后交给 Forge ImageStitch。
+     */
+    generateQwenWithReferences: (args: {
+      endpoint: string;
+      prompt: string;
+      negativePrompt?: string;
+      references: Array<{ base64: string; role?: 'avatar' | 'asset' | 'manual'; label?: string }>;
+      referenceEnabled?: boolean;
       options?: any;
-    }) => ipcRenderer.invoke('sd:generateAllExpressions', args),
-    cancelGeneration: () => ipcRenderer.invoke('sd:cancelGeneration'),
-    onGenerationProgress: (callback: (data: any) => void) => {
-      ipcRenderer.on('sd:generationProgress', (_event, data) => callback(data));
-    },
-    onGenerationComplete: (callback: (data: any) => void) => {
-      ipcRenderer.on('sd:generationComplete', (_event, data) => callback(data));
-    },
-    removeProgressListeners: () => {
-      ipcRenderer.removeAllListeners('sd:generationProgress');
-      ipcRenderer.removeAllListeners('sd:generationComplete');
-    }
+    }) => ipcRenderer.invoke('sd:generateQwenWithReferences', args),
+    // [2026-10-24] 批量表情改由渲染层逐张复用单个表情管线，
+    // generateAllExpressions / cancelGeneration / 进度事件监听已无调用方，一并移除。
   },
+  // ============================================================================
+  // 群聊模式 API（Spec: add-group-chat-mode / Task 1.4）
+  // ============================================================================
+  // 会话独立落盘到 {userData}/data/groupChats，与既有角色对话 chats 隔离
+  groupChat: {
+    listSessions: () => ipcRenderer.invoke('groupChat:listSessions'),
+    loadSession: (id: string) => ipcRenderer.invoke('groupChat:loadSession', id),
+    saveSession: (session: unknown) => ipcRenderer.invoke('groupChat:saveSession', session),
+    deleteSession: (id: string) => ipcRenderer.invoke('groupChat:deleteSession', id),
+    generateOutline: (request: unknown) => ipcRenderer.invoke('groupChat:generateOutline', request),
+    directSpeaker: (request: unknown) => ipcRenderer.invoke('groupChat:directSpeaker', request),
+    generateSetup: (request: GroupChatGenerateSetupRequest) =>
+      ipcRenderer.invoke('groupChat:generateSetup', request),
+  },
+
   // ============================================================================
   // LoRA 模型列表 API（Spec: add-lora-model-selection / Task 3）
   // ============================================================================
@@ -1372,6 +1548,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const subscription = (_event: unknown, data: { chunk: string; timestamp: number }) => callback(data);
       ipcRenderer.on('agent:token', subscription);
       return () => ipcRenderer.removeListener('agent:token', subscription);
+    },
+
+    // [2026-10-29] 订阅思考增量事件（agent 路径的 delta.reasoning_content）
+    // 缺少此通道时，智能体模式下「思考内容处理=折叠」的折叠块永远收不到内容。
+    onReasoning: (callback: (data: { reasoning: string; timestamp: number }) => void) => {
+      const subscription = (_event: unknown, data: { reasoning: string; timestamp: number }) => callback(data);
+      ipcRenderer.on('agent:reasoning', subscription);
+      return () => ipcRenderer.removeListener('agent:reasoning', subscription);
     },
 
     // 订阅工具调用事件（返回取消订阅函数）

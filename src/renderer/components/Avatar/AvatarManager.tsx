@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Card, Button, Space, message, Input, Upload, Avatar, Typography, Form, Modal, Popconfirm, Row, Col, Empty, Tag, Spin, Tooltip, Switch, Divider } from 'antd';
+import { Card, Button, Space, message, Input, Upload, Avatar, Typography, Form, Popconfirm, Row, Col, Empty, Tag, Spin, Tooltip, Switch, Divider } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { PlusOutlined, UploadOutlined, UserOutlined, SaveOutlined, EditOutlined, DeleteOutlined, ArrowLeftOutlined, FolderOpenOutlined, CopyOutlined, ExperimentOutlined, PictureOutlined, ThunderboltOutlined, UserSwitchOutlined } from '@ant-design/icons';
 import { useDataStore } from '../../stores/dataStore';
 import { useLogStore } from '../../stores/logStore';

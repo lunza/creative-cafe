@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { Form, Button, Space, message, Divider, Tabs, Modal } from 'antd';
+import { Form, Button, Space, message, Divider, Tabs } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { SaveOutlined, ReloadOutlined, FileTextOutlined, HistoryOutlined } from '@ant-design/icons';
 import { useSettingStore } from '../../stores/settingStore';
 import { useLogStore } from '../../stores/logStore';
@@ -33,7 +35,6 @@ import {
 const Settings: React.FC = () => {
   const [form] = Form.useForm();
   const setting = useSettingStore(s => s.setting);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   const saveSetting = useSettingStore(s => s.saveSetting);
   const restoreDefault = useSettingStore(s => s.restoreDefault);
   // Spec: settings-feature-optimization-report / H-11（N1 版本历史 + 回滚）
@@ -70,9 +71,7 @@ const Settings: React.FC = () => {
     return engines.find(e => e.id === setting?.activeEngineId) ?? engines[0] ?? null;
   }, [setting?.aiEngines, setting?.activeEngineId]);
 
-  useEffect(() => {
-    fetchSetting();
-  }, [fetchSetting]);
+  // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
 
   // Spec: M-9 — 表单/顶层 state 与 setting 的同步抽为独立函数：
   // 初始化、保存失败回滚、重置、回滚后复用同一路径，避免多处映射漂移。

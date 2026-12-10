@@ -18,6 +18,8 @@
 import path from 'path';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { buildChatCompletionsUrl } from '../../../shared/utils/apiUrl';
 import { tableTemplateService } from './tableTemplateService';
 // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格读写改道 SQLite 行级存储
 import { memoryTableStore } from './MemoryTableStore';
@@ -376,10 +378,9 @@ export async function processChat(
     addLog(`  API 模式: ${aiConfig.apiMode}`, 'debug');
 
     // 根据 API 模式设置正确的 API 端点
-    let apiEndpoint = aiConfig.apiUrl;
-    if (!apiEndpoint.endsWith('/v1/chat/completions')) {
-      apiEndpoint += '/v1/chat/completions';
-    }
+    // [2026-11-29] 原实现只判「是否已含 /v1/chat/completions」，地址写成 .../proxy/v1 时会拼出
+    // /v1/v1/chat/completions（404）；统一走共享构建器
+    const apiEndpoint = buildChatCompletionsUrl(aiConfig.apiUrl);
     addLog(`最终 API 端点: ${apiEndpoint}`, 'debug');
 
     // 7. 调用 AI API

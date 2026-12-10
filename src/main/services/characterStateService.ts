@@ -144,6 +144,8 @@ export class CharacterStateService {
     );
     const logs: string[] = [];
     const values: Record<string, number> = { ...current.values };
+    // [2026-12-07] 本轮 AI 明确调整过的键不参与自然回落（回落只作用于“未被提及”的状态）
+    const updatedKeys = new Set<string>();
     for (const upd of deltas ?? []) {
       if (!upd || typeof upd.key !== 'string') {
         logs.push(`忽略未知键 ${upd ? String(upd.key) : 'null'}`);
@@ -157,10 +159,11 @@ export class CharacterStateService {
       }
       const r = clampDeltaForDef(def, values[def.key] ?? 0, upd.delta, maxDelta);
       values[def.key] = r.newValue;
+      updatedKeys.add(def.key);
       logs.push(`${def.key}: ${r.log}`);
     }
-    // 可选衰减（Task 12.4）：先剧情增量、后自然回归默认值；关闭时原样通过
-    const decayResult = applyStateDecay(values, defs, decay ?? DEFAULT_DECAY);
+    // 自然回落：先剧情增量、后回归；本轮已调整的键跳过（updatedKeys）
+    const decayResult = applyStateDecay(values, defs, decay ?? DEFAULT_DECAY, updatedKeys);
     const finalValues = decayResult.values;
     for (const key of decayResult.decayedKeys) {
       logs.push(`${key}: 衰减 → ${finalValues[key]}`);

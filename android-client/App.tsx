@@ -11,11 +11,11 @@ import { StatusBar } from 'react-native';
 import { PaperProvider } from 'react-native-paper';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { useAppStore } from './src/store';
+import { useReadingStore } from './src/readingStore';
 import { themeOf } from './src/theme';
 import { ConnectScreen } from './src/screens/ConnectScreen';
 import { CharacterListScreen } from './src/screens/CharacterListScreen';
 import { ChatScreen } from './src/screens/ChatScreen';
-import { CharacterEditScreen } from './src/screens/CharacterEditScreen';
 
 function Root() {
   const screen = useAppStore(s => s.screen);
@@ -28,20 +28,20 @@ function Root() {
   if (screen === 'chat' && activeCharacter) {
     return <ChatScreen />;
   }
-  if (screen === 'edit') {
-    return <CharacterEditScreen />;
-  }
   return <CharacterListScreen />;
 }
 
 export default function App() {
   const themeMode = useAppStore(s => s.themeMode);
   const initTheme = useAppStore(s => s.initTheme);
+  // [2026-10-22] 阅读外观偏好（字号/行距/主题/调暗）启动时恢复
+  const initReading = useReadingStore(s => s.init);
   const { theme, palette } = themeOf(themeMode);
 
   useEffect(() => {
     initTheme();
-  }, [initTheme]);
+    initReading();
+  }, [initTheme, initReading]);
 
   return (
     <PaperProvider theme={theme}>

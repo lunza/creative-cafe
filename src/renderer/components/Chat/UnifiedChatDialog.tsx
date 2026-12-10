@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { Spin, message, Modal } from 'antd';
+import { Spin, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { LoadingOutlined } from '@ant-design/icons';
 import { CharacterDialogueChat } from '../Character/CharacterDialogueChat';
 import { CharacterSelectorPanel } from '../Character/CharacterDialogueChat';

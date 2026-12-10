@@ -4,26 +4,9 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import {
-  Card,
-  Button,
-  Table,
-  Modal,
-  Form,
-  Input,
-  Space,
-  message,
-  Popconfirm,
-  Tabs,
-  Tag,
-  Divider,
-  Row,
-  Col,
-  Typography,
-  List,
-  Empty,
-  Select
-} from 'antd';
+import { Card, Button, Table, Form, Input, Space, message, Popconfirm, Tabs, Tag, Divider, Row, Col, Typography, List, Empty, Select } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   PlusOutlined,
   EditOutlined,

@@ -1,8 +1,7 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import {
-  Card, Button, Space, Tag, Progress, Table, Typography, Divider,
-  Row, Col, Upload, message, Popconfirm, Modal, Descriptions, Empty, Tabs, Input, Select, Alert, Tooltip
-} from 'antd';
+import { Card, Button, Space, Tag, Progress, Table, Typography, Divider, Row, Col, Upload, message, Popconfirm, Descriptions, Empty, Tabs, Input, Select, Alert, Tooltip } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   UploadOutlined,
   FileTextOutlined,

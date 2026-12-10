@@ -44,6 +44,8 @@ import { userSynonymMapService } from './userSynonymMapService';
 import {
   SYSTEM_TRAIT_CATEGORIES,
   UNCATEGORIZED_CATEGORY_ID,
+  // [2026-10-23] Qwen 模式特征提取收窄：只保留衣物 + 饰品分类（与渲染层同源）
+  QWEN_EXTRACT_TRAIT_CATEGORY_IDS,
   type CategorizedTrait,
   type TraitCategory,
 } from '../../shared/types/characterTrait.types';
@@ -124,6 +126,14 @@ export interface GenerateCharacterTraitsParams {
   scenario?: string;
   /** 是否附带角色卡图片（多模态模型综合文本+图片提取特征） */
   includeImage?: boolean;
+  /**
+   * [2026-10-23] 当前图像生成引擎。用于决定「特征」的产出重心：
+   *  - 'sdxl'（默认）：以 Danbooru 标签为主（SDXL 标签控制），描述为附属产物；
+   *  - 'qwen-image-2.1'：以**中文自然语言外观描述为主**，标签退为辅助数据源。
+   *    Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75 / AC-10
+   * 缺省视为 'sdxl'，保证旧调用方行为不变。
+   */
+  imageEngine?: 'sdxl' | 'qwen-image-2.1';
 }
 
 /**
@@ -512,6 +522,8 @@ class CharacterTraitAIService {
     params: GenerateCharacterTraitsParams
   ): Promise<GenerateCharacterTraitsResult> {
     const { characterCardId, description, personality, scenario, includeImage } = params;
+    // [2026-10-23] Qwen 引擎下产出重心从「标签为主」改为「自然语言描述为主」
+    const preferDescription = params.imageEngine === 'qwen-image-2.1';
 
     try {
       // 入参校验
@@ -586,11 +598,51 @@ class CharacterTraitAIService {
       // 生成完成后对 AI 输出的 tag 做标签库验证，返回 ragDebug 供 UI 展示质检报告。
       const ragDebugInfo = await this.buildRagReferenceWithDebug(description);
       const ragSection = ragDebugInfo.prompt;
-      const systemPromptWithRag = ragSection
+      // [2026-10-23] Qwen 引擎下不拼 RAG 标签库参考段：RAG 的作用是「让标签命中 Danbooru 标签库」，
+      // 而自然语言路径不查标签库。拼进去只会诱导 LLM 继续产出标签语料，与「描述为主」相反。
+      const systemPromptWithRag = (ragSection && !preferDescription)
         ? `${dynamicSystemPrompt}\n\n${ragSection}`
         : dynamicSystemPrompt;
 
       const userContent = this.buildUserMessage(description, personality, scenario);
+
+      /**
+       * [2026-10-23] Qwen-Image 2.1 引擎专属的产出要求（**第二版，收窄为衣物+饰品**）。
+       *
+       * 用户实测结论（推翻上一版）：
+       * 「Qwen 模式下不携带角色特征的提示词更好，因为角色卡的内容和角色卡图片的内容不一定完全一致。」
+       *
+       * 上一版的处理是「保留全部标签，只把描述写成自然语言」—— 方向错了：
+       * 只要提取了外观（basic/head/body），它就会进提示词，进而与参考图打架。
+       *
+       * 本版改为**收窄提取范围**：
+       *  - 外观（basic / head / body）：**不提取**，完全由参考图决定；
+       *  - 衣物（top / bottom / underwear）与饰品（accessories）：提取；
+       *  - 动作 / 表情 / 背景：不提取，交由用户在特征面板自行设置。
+       *
+       * 注意：提示词只是「请求」，LLM 未必遵守。真正的保证在下方
+       * `QWEN_EXTRACT_TRAIT_CATEGORY_IDS` 的**代码级后置过滤**。
+       */
+      const qwenEmphasis = preferDescription
+        ? '\n\n[引擎适配 - Qwen-Image 2.1] This engine uses a REFERENCE IMAGE as the identity source. '
+          + 'The character\'s appearance (species, gender, body type, hair, eyes, colors, fur/skin) is taken '
+          + 'ENTIRELY from the reference image, so DO NOT extract or output any appearance tags.\n'
+          + 'Therefore you MUST follow these rules strictly:\n'
+          + '1. ONLY output tags in these four categories, nothing else:\n'
+          + '   - top: upper-body clothing (shirt, jacket, coat, uniform, armor, ...)\n'
+          + '   - bottom: lower-body clothing (skirt, pants, shorts, ...)\n'
+          + '   - underwear: underwear / lingerie\n'
+          + '   - accessories: accessories worn on the body (glasses, earrings, necklace, hat, gloves, belt, ...)\n'
+          + '2. NEVER output basic:, head:, body:, pose:, expression:, or background: tags. '
+          + 'Appearance comes from the image; pose/expression/background are chosen by the user, not by you.\n'
+          + '3. Output 3-10 core clothing/accessory tags. No weight segments.\n'
+          + '4. After the "---DESCRIPTION---" separator, write the Chinese description in 2-3 complete sentences '
+          + 'describing ONLY the clothing and accessories (what is worn on the body). '
+          + 'Do NOT describe face, hair, eyes, body shape, species, fur, pose, expression, or background.\n'
+          + '5. Keep the "category:tag" line first and the separator format unchanged so downstream parsing still works.'
+        : '';
+
+      const systemPromptFinal = systemPromptWithRag + qwenEmphasis;
 
       let messages: Array<{ role: 'system' | 'user'; content: string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> }>;
 
@@ -601,7 +653,7 @@ class CharacterTraitAIService {
           const base64Image = imageBuffer.toString('base64');
           const dataUri = `data:image/png;base64,${base64Image}`;
           messages = [
-            { role: 'system', content: systemPromptWithRag + '\n\nIn addition to the text description, a character image is provided. Please analyze BOTH the image and the text description to extract comprehensive visual feature tags with category prefixes (format: `category:tag`) AND write a Chinese appearance description. Prioritize features visible in the image, and use the text description to fill in any gaps. Remember to output the categorized tags first, then the "---DESCRIPTION---" separator, then the Chinese description.' },
+            { role: 'system', content: systemPromptFinal + '\n\nIn addition to the text description, a character image is provided. Please analyze BOTH the image and the text description to extract comprehensive visual feature tags with category prefixes (format: `category:tag`) AND write a Chinese appearance description. Prioritize features visible in the image, and use the text description to fill in any gaps. Remember to output the categorized tags first, then the "---DESCRIPTION---" separator, then the Chinese description.' },
             {
               role: 'user',
               content: [
@@ -614,13 +666,13 @@ class CharacterTraitAIService {
         } catch (imgError) {
           console.warn('[CharacterTraitAI] Failed to read character card image, falling back to text-only:', imgError);
           messages = [
-            { role: 'system', content: systemPromptWithRag },
+            { role: 'system', content: systemPromptFinal },
             { role: 'user', content: userContent },
           ];
         }
       } else {
         messages = [
-          { role: 'system', content: systemPromptWithRag },
+          { role: 'system', content: systemPromptFinal },
           { role: 'user', content: userContent },
         ];
       }
@@ -698,9 +750,37 @@ class CharacterTraitAIService {
         { temperature, maxTokens }
       );
 
+      /**
+       * [2026-10-23] 【重点标记 - Qwen 模式特征提取收窄】代码级后置过滤。
+       *
+       * 需求（用户实测结论）：Qwen 模式下**不提取角色特征**（外观完全取自参考图），
+       * 只提取**角色衣物**与**角色饰品**；动作/表情/背景由用户自行决定。
+       *
+       * 为什么必须在代码里过滤，而不是只靠提示词：
+       * LLM 不保证遵守指令，且 tag 审计链（`applyTagAudit` 的 L3 拆分 / L5 AI 兜底）
+       * 会**在解析之后继续追加新 tag**。如果只改提示词，审计阶段补出来的外观标签
+       * 仍会进入结果，需求就静默失效了。
+       * 所以过滤必须放在**审计之后、返回之前**，作为最后一道闸门。
+       */
+      let finalTraits = traits;
+      if (preferDescription) {
+        const allowed = new Set(QWEN_EXTRACT_TRAIT_CATEGORY_IDS);
+        const before = traits.length;
+        finalTraits = traits.filter((t) => allowed.has(t.categoryId));
+        console.log(
+          '[CharacterTraitAI] Qwen 模式特征收窄：仅保留衣物/饰品分类',
+          {
+            过滤前: before,
+            过滤后: finalTraits.length,
+            保留分类: QWEN_EXTRACT_TRAIT_CATEGORY_IDS,
+            丢弃条数: before - finalTraits.length,
+          }
+        );
+      }
+
       return {
         success: true,
-        traits,
+        traits: finalTraits,
         appearanceDescription,
         ragDebug: {
           enabled: ragDebugInfo.enabled,
@@ -2762,6 +2842,147 @@ Rules:
       };
     } catch (error) {
       console.error('[CharacterTraitAI] generateEmotionPrompts failed:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
+  }
+
+  /**
+   * [2026-10-23] 把对话上下文改写为 Qwen-Image 2.1 可用的**自然语言画面描述**。
+   *
+   * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8 / NFR-3）
+   *
+   * 【重点标记 - 为什么不是「生成标签」的变体】
+   * 标签路径（generateTraitPrompts）要求模型输出 Danbooru tag（`disembodied_hand` 等），
+   * 再交给 SDXL 做标签加权与 ADetailer。Qwen-Image 2.1 走自然语言控制，
+   * 标签串对它来说是「一串被逗号分开的词语」，既丢失语法也不利于构图理解。
+   * 因此本方法输出的是一段**可直接阅读与编辑的中文描述性文字**：
+   * 只描述「此刻画面里有什么、人物在做什么、处于什么场景」，不输出任何标签、
+   * 不要求数字/权重语法，也不做标签库审计（审计链只服务于标签库）。
+   *
+   * 失败时渲染进程降级为「原始对话摘录」（见 qwenPromptBuilder.buildQwenConversationScene），
+   * 不阻断出图。
+   *
+   * @param params.conversationContext 最近的对话内容（用户/角色台词拼接文本）
+   * @param params.characterName       角色名（用于第三人称叙述）
+   * @param params.emotionLabel        当前情绪的中文标签（可选，用于神态描写）
+   */
+  async rewriteSceneAsNaturalLanguage(params: {
+    conversationContext: string;
+    characterName?: string;
+    emotionLabel?: string;
+  }): Promise<{ success: boolean; scene?: string; error?: string }> {
+    const { conversationContext, characterName, emotionLabel } = params;
+
+    try {
+      // 1. 入参校验：没有上下文就没法改写（渲染进程会走摘录兜底）
+      if (!conversationContext || !conversationContext.trim()) {
+        return { success: false, error: '对话上下文为空' };
+      }
+
+      // 2. 读取 AI 引擎配置
+      const aiConfig = aiConfigProvider.getAIConfig({ defaultTransmission: 'header' });
+      const baseUrl = aiConfig.baseUrl;
+      const apiKey = aiConfig.apiKey;
+      const apiKeyTransmission = aiConfig.apiKeyTransmission;
+      const engineSystemPrompt = aiConfig.systemPrompt || '';
+      const modelName = aiConfig.modelName;
+
+      if (!baseUrl || !modelName) {
+        return { success: false, error: 'AI 引擎未配置，请先在设置中配置 API' };
+      }
+
+      // 3. 读取引擎运行时参数
+      const runtimeConfig = this.getEngineRuntimeConfig();
+      if (!runtimeConfig) {
+        return { success: false, error: 'AI 引擎未配置 temperature 或 max_tokens 参数，请在设置中配置 AI 引擎' };
+      }
+      const { temperature, maxTokens } = runtimeConfig;
+
+      // 4. 构建系统提示词：只要求自然语言画面描述
+      const systemPrompt = `你是一名分镜与画面构图写手，正在为图像生成模型撰写「画面描述」。
+
+任务：阅读给定的对话片段，用**中文自然语言**写一段 60~150 字的画面描述，说明此刻画面中正在发生什么。
+
+硬性要求：
+1. 只输出描述文字本身，不要标题、不要解释、不要任何标签或关键词列表。
+2. 严禁使用逗号分隔的关键词串、下划线命名（如 long_hair）、权重语法（如 (smile:1.2)）。
+3. 以完整的句子叙述：谁在做什么、动作幅度与姿态、所处环境与光线、镜头如何取景（远景/中景/特写）。
+4. 画面中只出现一位主要角色；不描写对话中未提及的其它人物。
+5. 描述要具体可视：用「她靠在窗边，午后阳光从左侧照进来」而不是「氛围很好」。
+6. 不要写台词原文，不要写心理活动，只写看得见的东西。`;
+
+      const userContent = [
+        characterName ? `主要角色：${characterName}` : '',
+        emotionLabel ? `角色此刻的神态：${emotionLabel}` : '',
+        '对话片段：',
+        conversationContext.trim().slice(-1500),
+        '',
+        '请输出这一段画面描述。',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const messages: Array<{ role: 'system' | 'user'; content: string }> = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent },
+      ];
+      const enrichedMessages = this.enrichSystemPrompt(messages, engineSystemPrompt || '');
+
+      // 5. 构建 LLM 请求
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const requestBody: Record<string, any> = {
+        model: modelName,
+        messages: enrichedMessages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: false,
+      };
+      if (apiKey) {
+        if (apiKeyTransmission === 'header') {
+          const authValue = apiKey.trim().startsWith('Bearer ') ? apiKey : `Bearer ${apiKey}`;
+          headers['Authorization'] = authValue;
+        } else {
+          requestBody.api_key = apiKey;
+        }
+      }
+
+      // 6. 非流式调用
+      const response = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(requestBody),
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        console.error('[CharacterTraitAI] rewriteSceneAsNaturalLanguage LLM failed:', response.status, response.statusText, errorText);
+        return { success: false, error: `AI 调用失败: ${response.status} ${response.statusText}` };
+      }
+
+      const data = await response.json();
+      const content: string | undefined = data?.choices?.[0]?.message?.content;
+      if (!content || !content.trim()) {
+        return { success: false, error: 'AI 返回内容为空' };
+      }
+
+      // 7. 清洗：去掉可能出现的 markdown 包裹与多行拆分，压成一段
+      const scene = content
+        .replace(/^```[\s\S]*?\n|```$/g, '')
+        .replace(/^#+\s*/gm, '')
+        .replace(/\s*\n+\s*/g, ' ')
+        .trim();
+
+      if (!scene) {
+        return { success: false, error: 'AI 返回内容为空' };
+      }
+
+      console.log('[CharacterTraitAI] rewriteSceneAsNaturalLanguage: success, length:', scene.length);
+      return { success: true, scene };
+    } catch (error) {
+      console.error('[CharacterTraitAI] rewriteSceneAsNaturalLanguage failed:', error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',

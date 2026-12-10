@@ -157,4 +157,41 @@ export function registerAssetHandlers() {
       }
     }
   );
+
+  /**
+   * [2026-10-24] 读取角色卡的素材生成设置（固定 seed）。
+   * 未配置时 service 返回 `{ seed: -1 }`（随机）。
+   */
+  ipcMain.handle(
+    'asset:getGenerationSettings',
+    async (_event, args: { characterCardId: string }) => {
+      try {
+        return await assetService.getGenerationSettings(args?.characterCardId ?? '');
+      } catch (error) {
+        console.error('[AssetHandler] getGenerationSettings failed:', error);
+        return { seed: -1 };
+      }
+    }
+  );
+
+  /**
+   * [2026-10-24] 保存角色卡的素材生成设置（固定 seed）。
+   * 写入 `{assetRoot}/{hash}/generation-settings.json`，跨 assetType 生效。
+   */
+  ipcMain.handle(
+    'asset:saveGenerationSettings',
+    async (_event, args: { characterCardId: string; seed: number }) => {
+      try {
+        return await assetService.saveGenerationSettings(args?.characterCardId ?? '', {
+          seed: args?.seed,
+        });
+      } catch (error) {
+        console.error('[AssetHandler] saveGenerationSettings failed:', error);
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    }
+  );
 }

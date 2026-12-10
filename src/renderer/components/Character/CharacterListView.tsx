@@ -1,5 +1,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
-import { Card, Table, Button, Space, Modal, message, Popconfirm, Tag, Typography } from 'antd';
+import { Card, Table, Button, Space, message, Popconfirm, Tag, Typography } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import type { ColumnsType } from 'antd/es/table';
 import {
   PlusOutlined,

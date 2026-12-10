@@ -1,14 +1,17 @@
 {
   "name": "creative-cafe",
-  "version": "1.1.0",
+  "version": "1.44.0",
   "description": "创想咖啡厅 Creative Café - AI 驱动的 SillyTavern 创意工坊",
   "main": "dist/main/index.js",
   "author": "",
   "license": "MIT",
   "scripts": {
+    "predev": "node scripts/clean-dist-main.js",
     "dev": "vite",
+    "prebuild": "node scripts/clean-dist-main.js",
     "build": "vite build",
     "preview": "vite preview",
+    "preelectron:dev": "node scripts/clean-dist-main.js",
     "electron:dev": "vite",
     "electron:prod": "electron .",
     "electron:build": "npm run build && electron-builder",

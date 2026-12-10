@@ -8,7 +8,9 @@
  *  4. 提交时显示 loading 状态，消息提示由父组件处理
  */
 import React, { useState, useEffect } from 'react';
-import { Modal, Form, Input } from 'antd';
+import { Form, Input } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 
 /** 技能表单参数 */
 interface SkillFormParams {

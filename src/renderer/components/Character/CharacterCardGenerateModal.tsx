@@ -1,20 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import {
-  Modal,
-  Form,
-  Input,
-  Button,
-  Checkbox,
-  Card,
-  Typography,
-  message,
-  Steps,
-  Space,
-  Tag,
-  Spin,
-  Descriptions,
-  Divider
-} from 'antd';
+import { Form, Input, Button, Checkbox, Card, Typography, message, Steps, Space, Tag, Spin, Descriptions, Divider } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   ThunderboltOutlined,
   CheckCircleOutlined,
@@ -77,13 +64,11 @@ const CharacterCardGenerateModal: React.FC<CharacterCardGenerateModalProps> = ({
   const [editingCard, setEditingCard] = useState<CharacterCardData | null>(null);
   const [isLoadingWorldBooks, setIsLoadingWorldBooks] = useState(false);
   const setting = useSettingStore(s => s.setting);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   const isGeneratingRef = useRef(false);
 
   useEffect(() => {
     if (open) {
       loadWorldBooks();
-      fetchSetting();
     }
   }, [open]);
 

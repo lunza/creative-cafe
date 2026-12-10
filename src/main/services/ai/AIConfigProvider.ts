@@ -6,6 +6,8 @@ import type { FallbackProvider } from '../agent/failoverPolicy';
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
 // Spec: settings-feature-optimization-report / M-18/N7（统一参数解析，三级合并）
 import { resolveEngineParams } from '../../../shared/parameterResolver';
+// [2026-11-29] 端点 URL 单一真源：修复「地址已含 /v1 时下游拼成 /v1/v1/chat/completions → 404」
+import { normalizeApiBaseUrl } from '../../../shared/utils/apiUrl';
 
 /**
  * AIConfigProvider 返回的 AI 调用配置视图。
@@ -69,12 +71,36 @@ export interface AIServiceConfig {
   presencePenalty?: number;
   /** 引擎配置的 enable_chain_of_thought */
   enableChainOfThought?: boolean;
+  /**
+   * [2026-10-29] 引擎的思维链开关三态（与渲染层 AIEngineConfig.thinking_mode 同源）。
+   * 'on' / 'off' 显式指定，'auto' / undefined 走 enableChainOfThought + capabilities 推断。
+   */
+  thinkingMode?: 'on' | 'off' | 'auto';
+  /** [2026-10-29] 引擎能力探测结果（supportsThinking 决定是否注入思考参数） */
+  capabilities?: { supportsThinking?: boolean };
+  /**
+   * [2026-11-10] 模型真实上下文窗口（token）。
+   *
+   * 跑团上下文预算 = `contextWindow − maxTokens`；缺省 / 0 = 未知 → 不裁剪。
+   */
+  contextWindow?: number;
 }
 
 /** 引擎运行时配置（温度、最大 token 等） */
 export interface EngineConfig {
   temperature: number;
   maxTokens?: number;
+  /** [2026-11-10] 模型真实上下文窗口（token）；缺省 / 0 = 未知 → 不裁剪 */
+  contextWindow?: number;
+}
+
+/**
+ * [2026-11-10] 读取引擎的上下文窗口：只接受正整数，其余（缺省 / 0 / 非数字）→ undefined（未知）。
+ */
+function readContextWindow(engine: any): number | undefined {
+  const value = engine?.context_window;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.floor(value);
 }
 
 /**
@@ -146,7 +172,11 @@ export class AIConfigProvider {
       // 无引擎配置：回退到 legacy settings.ai.* 字段（与原 ContentGenerator
       // 等私有方法行为一致）
       return {
-        baseUrl: settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl,
+        // [2026-11-29] 统一规范化：下游一律按「基础地址 + /v1/chat/completions」拼接，
+        // 若用户地址本身已含 /v1（如 http://host/proxy/v1），不剥掉就会拼成 /v1/v1/... → 404
+        baseUrl: normalizeApiBaseUrl(
+          settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl || ''
+        ) || undefined,
         apiKey: settings?.ai?.apiKey || settings?.ai?.apiToken || settings?.apiKey,
         apiKeyTransmission: defaultTransmission,
         systemPrompt: '',
@@ -155,7 +185,9 @@ export class AIConfigProvider {
     }
 
     return {
-      baseUrl: engine.api_url || settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl,
+      baseUrl: normalizeApiBaseUrl(
+        engine.api_url || settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl || ''
+      ) || undefined,
       apiKey: engine.api_key || settings?.ai?.apiKey || settings?.ai?.apiToken || settings?.apiKey,
       apiKeyTransmission: engine.api_key_transmission || defaultTransmission,
       systemPrompt: engine.system_prompt || '',
@@ -180,7 +212,10 @@ export class AIConfigProvider {
 
     return {
       // CR-1 ③：api_url 异质回退对齐默认值单一来源（原回退空串导致下游拿到无意义 URL）
-      baseUrl: engine?.api_url || settings?.ai?.baseUrl || DEFAULT_ENGINE_PARAMS.apiBaseUrl,
+      // [2026-11-29] 规范化后再交给下游（下游统一追加 /v1/chat/completions）
+      baseUrl: normalizeApiBaseUrl(
+        engine?.api_url || settings?.ai?.baseUrl || DEFAULT_ENGINE_PARAMS.apiBaseUrl
+      ),
       apiKey: engine?.api_key || settings?.ai?.apiKey || '',
       apiKeyTransmission: engine?.api_key_transmission || 'header',
       model: engine.model_name,
@@ -194,7 +229,13 @@ export class AIConfigProvider {
       topP: engine?.top_p,
       frequencyPenalty: engine?.frequency_penalty,
       presencePenalty: engine?.presence_penalty,
-      enableChainOfThought: engine?.enable_chain_of_thought
+      enableChainOfThought: engine?.enable_chain_of_thought,
+      // [2026-10-29] 思考参数与渲染层对齐：智能体/非 Agent 主进程请求此前拿不到
+      // thinking_mode 与 capabilities，导致「引擎开了思考但 agent 路径不带思考参数」
+      thinkingMode: engine?.thinking_mode,
+      capabilities: engine?.capabilities,
+      // [2026-11-10] 上下文窗口透出：调用方据此推导输入预算（不做任何默认猜测）
+      contextWindow: readContextWindow(engine)
     };
   }
 
@@ -214,7 +255,9 @@ export class AIConfigProvider {
       temperature: engine.temperature,
       // 【重点标记 - FL-2 分链路失效修复 + M-18/N7】resolveEngineParams 三级合并，
       // 缺省回退 DEFAULT_ENGINE_PARAMS.maxTokens。
-      maxTokens: resolveEngineParams(engine).max_tokens
+      maxTokens: resolveEngineParams(engine).max_tokens,
+      // [2026-11-10] 模型上下文窗口（未知则 undefined → 调用方不裁剪）
+      contextWindow: readContextWindow(engine)
     };
   }
 
@@ -252,14 +295,15 @@ export class AIConfigProvider {
 
   /**
    * 获取已剔除后缀的 Base URL，未配置时抛错。
-   * 与原 getBaseUrl 行为一致：去除 /v1/chat/completions 与 /v1/completions 后缀。
+   * 与原 getBaseUrl 行为一致：去除端点后缀；[2026-11-29] 同时剔除末尾 `/v1`，
+   * 保证调用方再追加 `/v1/chat/completions` 时不会重复。
    */
   getBaseUrl(): string {
     const engine = this.getActiveEngine();
     if (!engine?.api_url) {
       throw new Error('未配置 AI 服务地址，请在设置 → AI引擎设置中配置');
     }
-    return engine.api_url.replace(/\/v1\/chat\/completions$/, '').replace(/\/v1\/completions$/, '');
+    return normalizeApiBaseUrl(engine.api_url);
   }
 
   /**
@@ -347,7 +391,8 @@ export class AIConfigProvider {
       // api_url 已包含 API 路径后缀，直接使用，避免重复拼接
       this.logger.info(`[buildApiEndpoint] api_url 已包含 API 路径后缀，直接使用: ${apiUrl}`);
     } else {
-      apiUrl += suffix;
+      // [2026-11-29] 先剥掉末尾 /v1 再追加，避免用户把地址写成 .../proxy/v1 时拼出 /v1/v1/...
+      apiUrl = `${normalizeApiBaseUrl(apiUrl)}${suffix}`;
       this.logger.info(`[buildApiEndpoint] api_url 未包含 API 路径后缀，按 apiMode=${apiMode} 追加 "${suffix}": ${apiUrl}`);
     }
 

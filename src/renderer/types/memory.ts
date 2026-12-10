@@ -95,6 +95,8 @@ export interface MemoryAPI {
   ) => Promise<AIProcessingResult[]>;
   applyAIResults: (chatId: string, results: AIProcessingResult[]) => Promise<string>;
   deleteChatSession: (chatId: string) => Promise<boolean>;
+  /** [2026-12-07] 清空对话：同时清空记忆表格与叙事记忆 */
+  clearConversation: (chatId: string) => Promise<{ tableCleared: boolean; narrativeCleared: boolean; errors: string[] }>;
   associateTemplate: (chatId: string, templateId: string) => Promise<void>;
   getAssociatedTemplate: (chatId: string) => Promise<string | null>;
 

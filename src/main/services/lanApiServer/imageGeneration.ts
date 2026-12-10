@@ -103,6 +103,20 @@ function detectGenderTag(
 }
 
 /**
+ * [2026-11-13] Task 7：解析 Anima 附加模块配置串（逗号分隔文件名）为数组，
+ * 对齐渲染进程 buildSdOptions.parseAnimaAdditionalModules（此处内联，避免跨进程别名依赖）。
+ * 留空 / 无有效项返回 undefined → 主进程回退 ANIMA_DEFAULT_ADDITIONAL_MODULES。
+ */
+function parseAnimaAdditionalModulesCsv(raw: unknown): string[] | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return list.length > 0 ? list : undefined;
+}
+
+/**
  * 构建 SD 生成选项（对齐渲染进程 buildSdOptionsFromConfig 的精简版）。
  * 差异：无视角镜头（dynamicCamera 恒 undefined，{camera} 由 applyTraitsAndLora 置空）。
  */
@@ -164,6 +178,13 @@ function buildLanSdOptions(params: {
     adNoiseMultiplier: sdConfig.adNoiseMultiplier,
     adModelClasses: sdConfig.adModelClasses,
     modelType: sdConfig.modelType,
+    // [2026-11-13] MiniMax-H3 / Anima 接入（Spec: integrate-minimax-h3-and-anima-image-models Task 4.4）：
+    // 透传两个新引擎配置（值域四值：sdxl / qwen-image-2.1 / anima / minimax-h3，
+    // 旧值归一仍由主进程 sdGenerationService.normalizeModelType 负责，本层不校验不改写）。
+    animaCheckpoint: sdConfig.animaCheckpoint,
+    // [2026-11-13] Task 7：Anima 附加模块（denoiser-only 底模必需），逗号分隔串解析为数组透传
+    animaAdditionalModules: parseAnimaAdditionalModulesCsv(sdConfig.animaAdditionalModules),
+    minimaxComfyUrl: sdConfig.minimaxComfyUrl,
     txt2imgWidth: width,
     txt2imgHeight: height,
     width,
@@ -343,13 +364,29 @@ async function generateConversationImageInner(
   const settings = getStorageService().getSettings() as Record<string, any>;
   const sdConfig: Record<string, any> = settings?.sdWebui || {};
   const endpoint: string = sdConfig.endpoint || '';
-  if (!endpoint) {
+  // [2026-11-13] 引擎感知状态检查（Spec: integrate-minimax-h3-and-anima-image-models Task 4.4）：
+  // minimax-h3 走 ComfyUI 后端，不依赖 Forge endpoint（用户可能根本没开 Forge），
+  // 因此仅非 minimax 引擎才强制要求 endpoint；sdxl / qwen 的旧字符串调用逐字不变。
+  const modelType: string = sdConfig.modelType || 'sdxl';
+  if (!endpoint && modelType !== 'minimax-h3') {
     return fail(characterFilePath, messageId, baseline, 'SD_NOT_CONFIGURED', 'SD WebUI 未配置，请先在桌面端设置中配置端点');
   }
 
   let sdAvailable = false;
   try {
-    const status = await sdGenerationService.checkStatus(endpoint);
+    const status =
+      modelType === 'minimax-h3'
+        ? await sdGenerationService.checkStatus({
+            modelType: 'minimax-h3',
+            minimaxComfyUrl: sdConfig.minimaxComfyUrl || 'http://127.0.0.1:8188',
+          })
+        : modelType === 'anima'
+          ? await sdGenerationService.checkStatus({
+              endpoint,
+              modelType: 'anima',
+              animaCheckpoint: sdConfig.animaCheckpoint,
+            })
+          : await sdGenerationService.checkStatus(endpoint);
     sdAvailable = status?.available === true;
   } catch { /* 视为不可用 */ }
   if (!sdAvailable) {

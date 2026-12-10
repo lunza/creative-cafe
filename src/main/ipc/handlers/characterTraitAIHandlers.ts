@@ -254,4 +254,35 @@ export function registerCharacterTraitAIHandlers() {
       }
     }
   );
+
+  /**
+   * [2026-10-23] 对话上下文 → Qwen-Image 2.1 自然语言画面描述。
+   *
+   * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8）
+   *
+   * 与 ai:generateTraitPrompts（输出 Danbooru 标签）互为**互斥分支**：
+   * 引擎为 qwen-image-2.1 时渲染进程调用本通道，引擎为 sdxl 时调用标签通道，
+   * 两者不会同时出现在一次生成流程中（NFR-3：自然语言路径不得复用标签拼装规则）。
+   *
+   * 入参：{ conversationContext, characterName?, emotionLabel? }
+   * 出参：{ success, scene?（一段中文自然语言画面描述）, error? }
+   * 失败时渲染进程降级为原始对话摘录，不阻断出图。
+   */
+  ipcMain.handle(
+    'ai:rewriteSceneAsNaturalLanguage',
+    async (
+      _event,
+      args: { conversationContext: string; characterName?: string; emotionLabel?: string }
+    ): Promise<{ success: boolean; scene?: string; error?: string }> => {
+      try {
+        return await characterTraitAIService.rewriteSceneAsNaturalLanguage(args);
+      } catch (error) {
+        console.error('[CharacterTraitAIHandler] rewriteSceneAsNaturalLanguage failed:', error);
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Unknown error',
+        };
+      }
+    }
+  );
 }

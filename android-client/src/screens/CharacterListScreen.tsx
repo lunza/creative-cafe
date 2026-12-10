@@ -4,6 +4,11 @@
  * V3：主题切换按钮 + 亮/暗主题适配。
  * V6：收藏功能 + 排序对齐 PC 端（CharacterSelectorPanel）——收藏置顶（组内保持服务端
  *     返回顺序），非收藏在后；搜索先过滤再分组；收藏经服务端持久化与 PC 端数据互通。
+ * [2026-10-22] 躺读快捷续聊（Spec: refactor-mobile-bedside-chat-ux / Task 8）：
+ *     顶部"继续上次对话"大卡片（≥88dp，最多 3 条，随搜索过滤，角色删除时自动清理）。
+ * [2026-12-08] 收敛为纯对话瘦客户端（Spec: redesign-mobile-minimal-chat-client / Task 2）：
+ *     移除角色卡编辑/删除/新建入口（配置能力回归 PC 端），仅保留搜索、收藏置顶、进入对话；
+ *     顶部新增轻量连接状态条（重连中 / 已断开 + 重试）；空态改为引导到 PC 端创建并刷新。
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -24,42 +29,43 @@ import {
   Button,
   Avatar,
   IconButton,
-  FAB,
-  Dialog,
-  Portal,
   Snackbar,
+  Icon,
 } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   ApiError,
   assetUrl,
+  checkHealth,
   fetchCharacters,
   fetchFavorites,
   saveFavorites,
-  deleteCharacter,
   type FavoriteItem,
 } from '../api/client';
 import { useAppStore } from '../store';
 import { themeOf, type Palette } from '../theme';
 import type { CharacterSummary } from '../types';
+import { loadRecentChats, removeRecentChat, type RecentChat } from '../recentChatsStore';
+import { clearReadingProgress } from '../readingStore';
 
 export function CharacterListScreen() {
   const baseUrl = useAppStore(s => s.baseUrl)!;
   const disconnect = useAppStore(s => s.disconnect);
   const openChat = useAppStore(s => s.openChat);
-  const openCardEditor = useAppStore(s => s.openCardEditor);
+  const connectionState = useAppStore(s => s.connectionState);
+  const setConnectionState = useAppStore(s => s.setConnectionState);
   const themeMode = useAppStore(s => s.themeMode);
   const toggleTheme = useAppStore(s => s.toggleTheme);
   const { palette } = themeOf(themeMode);
 
   const [characters, setCharacters] = useState<CharacterSummary[]>([]);
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const [recents, setRecents] = useState<RecentChat[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [deleteTarget, setDeleteTarget] = useState<CharacterSummary | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [snack, setSnack] = useState<string | null>(null);
 
   const styles = useMemo(() => createStyles(palette), [palette]);
@@ -70,13 +76,24 @@ export function CharacterListScreen() {
       else setLoading(true);
       setError(null);
       try {
-        // 并行拉取角色列表与收藏（收藏失败不阻断列表：收藏为空仅影响置顶）
-        const [list, favs] = await Promise.all([
+        // 并行拉取角色列表、收藏与最近会话（收藏/最近失败不阻断列表）
+        const [list, favs, recent] = await Promise.all([
           fetchCharacters(baseUrl),
           fetchFavorites(baseUrl).catch(() => [] as FavoriteItem[]),
+          loadRecentChats().catch(() => [] as RecentChat[]),
         ]);
         setCharacters(list);
         setFavorites(favs);
+        // 角色已删除的记录自动清理（同时清理其阅读进度）
+        const idSet = new Set(list.map(c => c.id));
+        const valid = recent.filter(r => idSet.has(r.id));
+        setRecents(valid);
+        recent
+          .filter(r => !idSet.has(r.id))
+          .forEach(r => {
+            removeRecentChat(r.id).catch(() => {});
+            clearReadingProgress(r.id).catch(() => {});
+          });
       } catch (err) {
         const e = err instanceof ApiError ? err : null;
         setError(e ? e.message : `加载失败：${String(err)}`);
@@ -92,6 +109,21 @@ export function CharacterListScreen() {
     load('initial');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** [2026-12-08] 断开条上的「重试」：健康检查通过则恢复连接态并刷新列表 */
+  const retryConnection = useCallback(async () => {
+    setRetrying(true);
+    try {
+      await checkHealth(baseUrl);
+      setConnectionState('connected');
+      await load('refresh');
+    } catch {
+      // 失败保持断开态（不改变 disconnected / failed 语义），仅提示
+      setSnack('仍无法连接，请确认电脑端已启动');
+    } finally {
+      setRetrying(false);
+    }
+  }, [baseUrl, setConnectionState, load]);
 
   const favoriteNames = useMemo(
     () => new Set(favorites.map(f => f.fileName)),
@@ -117,6 +149,22 @@ export function CharacterListScreen() {
     return [...favs, ...rest];
   }, [characters, query, favoriteNames]);
 
+  /** [2026-10-22] 最近会话：随搜索词过滤，仅保留角色仍在列表中的记录 */
+  const characterMap = useMemo(() => {
+    const map = new Map<string, CharacterSummary>();
+    characters.forEach(c => map.set(c.id, c));
+    return map;
+  }, [characters]);
+
+  const visibleRecents = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return recents.filter(r => {
+      if (!characterMap.has(r.id)) return false;
+      if (!q) return true;
+      return r.name.toLowerCase().includes(q) || r.summary.toLowerCase().includes(q);
+    });
+  }, [recents, query, characterMap]);
+
   /** 收藏切换：乐观更新 + 全量 PUT（与 PC 端共用服务端持久化） */
   const toggleFavorite = useCallback(
     (item: CharacterSummary) => {
@@ -134,22 +182,6 @@ export function CharacterListScreen() {
     },
     [baseUrl, favorites, favoriteNames]
   );
-
-  const doDelete = useCallback(async () => {
-    if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      await deleteCharacter(baseUrl, deleteTarget.id);
-      setCharacters(prev => prev.filter(c => c.id !== deleteTarget.id));
-      setDeleteTarget(null);
-    } catch (err) {
-      const e = err instanceof ApiError ? err : null;
-      setError(e ? `删除失败：${e.message}` : `删除失败：${String(err)}`);
-      setDeleteTarget(null);
-    } finally {
-      setDeleting(false);
-    }
-  }, [baseUrl, deleteTarget]);
 
   const renderItem = ({ item }: { item: CharacterSummary }) => {
     const isFav = favoriteNames.has(item.id);
@@ -169,27 +201,15 @@ export function CharacterListScreen() {
                 style={styles.avatar}
               />
             )}
-            right={props => (
-              <View style={styles.cardActions}>
-                <IconButton
-                  icon={isFav ? 'heart' : 'heart-outline'}
-                  size={18}
-                  onPress={() => toggleFavorite(item)}
-                  iconColor={isFav ? '#EC4899' : palette.onSurfaceVariant}
-                />
-                <IconButton
-                  icon="pencil"
-                  size={18}
-                  onPress={() => openCardEditor(item.id)}
-                  iconColor={palette.onSurfaceVariant}
-                />
-                <IconButton
-                  icon="delete-outline"
-                  size={18}
-                  onPress={() => setDeleteTarget(item)}
-                  iconColor={palette.error}
-                />
-              </View>
+            right={() => (
+              <IconButton
+                icon={isFav ? 'heart' : 'heart-outline'}
+                size={22}
+                onPress={() => toggleFavorite(item)}
+                iconColor={isFav ? '#EC4899' : palette.onSurfaceVariant}
+                style={styles.favBtn}
+                accessibilityLabel={isFav ? '取消收藏' : '收藏'}
+              />
             )}
           />
           {item.description ? (
@@ -218,9 +238,14 @@ export function CharacterListScreen() {
     );
   };
 
+  /** [2026-12-08] 顶部轻量连接状态条：disconnected/failed 提示断开并提供重试 */
+  const showDisconnected = connectionState === 'disconnected' || connectionState === 'failed';
+
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
-      <Appbar.Header style={styles.appbar}>
+      {/* [2026-10-23] statusBarHeight={0}：外层 SafeAreaView 已消费顶部安全区，
+          Paper 的 Appbar 默认再叠加一次 insets.top，导致顶栏高度翻倍（实测 109dp） */}
+      <Appbar.Header style={styles.appbar} statusBarHeight={0}>
         <Appbar.Content title="角色列表" titleStyle={styles.appbarTitle} />
         <Appbar.Action
           icon={themeMode === 'dark' ? 'white-balance-sunny' : 'weather-night'}
@@ -228,6 +253,30 @@ export function CharacterListScreen() {
         />
         <Appbar.Action icon="link-off" onPress={disconnect} />
       </Appbar.Header>
+
+      {/* [2026-12-08] 连接状态条：普通流式布局，不覆盖列表内容 */}
+      {connectionState === 'discovering' ? (
+        <View style={styles.statusBar}>
+          <ActivityIndicator animating size={14} color={palette.primary} />
+          <Text style={styles.statusText}>正在重新连接…</Text>
+        </View>
+      ) : showDisconnected ? (
+        <View style={[styles.statusBar, styles.statusBarWarn]}>
+          <Text style={[styles.statusText, styles.statusTextWarn]}>已断开连接</Text>
+          <Button
+            mode="text"
+            compact
+            onPress={retryConnection}
+            loading={retrying}
+            disabled={retrying}
+            style={styles.statusRetry}
+            contentStyle={styles.statusRetryContent}
+            labelStyle={styles.statusRetryLabel}
+          >
+            重试
+          </Button>
+        </View>
+      ) : null}
 
       <View style={styles.searchWrap}>
         <Searchbar
@@ -265,44 +314,83 @@ export function CharacterListScreen() {
               colors={[palette.primary]}
             />
           }
+          ListHeaderComponent={
+            visibleRecents.length > 0 ? (
+              <View style={styles.recentSection}>
+                <Text style={styles.sectionTitle}>继续上次对话</Text>
+                {visibleRecents.map(r => {
+                  const char = characterMap.get(r.id);
+                  if (!char) return null;
+                  return (
+                    <TouchableOpacity
+                      key={`recent-${r.id}`}
+                      activeOpacity={0.75}
+                      onPress={() => openChat(char)}
+                    >
+                      <View style={styles.recentCard}>
+                        <Avatar.Image
+                          size={48}
+                          source={{ uri: assetUrl(baseUrl, r.avatarUrl || char.avatarUrl) }}
+                          style={styles.recentAvatar}
+                        />
+                        <View style={styles.recentInfo}>
+                          <View style={styles.recentTitleRow}>
+                            <Text style={styles.recentName} numberOfLines={1}>
+                              {r.name}
+                            </Text>
+                            <Text style={styles.recentTime}>{formatRelative(r.updatedAt)}</Text>
+                          </View>
+                          <Text style={styles.recentSummary} numberOfLines={2}>
+                            {r.summary}
+                          </Text>
+                        </View>
+                        <Icon source="chevron-right" size={20} color={palette.onSurfaceVariant} />
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : undefined
+          }
           ListEmptyComponent={
-            <View style={styles.center}>
-              <Text style={styles.centerText}>
-                {query ? `没有匹配“${query}”的角色` : '服务端暂无角色卡，请先在桌面端导入'}
-              </Text>
-            </View>
+            query ? (
+              <View style={styles.empty}>
+                <Text style={styles.centerText}>没有匹配“{query}”的角色</Text>
+              </View>
+            ) : (
+              <View style={styles.empty}>
+                <Text style={styles.emptyTitle}>还没有角色卡</Text>
+                <Text style={styles.centerText}>请在电脑端创建角色卡后下拉刷新</Text>
+                <Button
+                  mode="contained-tonal"
+                  onPress={() => load('refresh')}
+                  loading={refreshing}
+                  style={styles.retryBtn}
+                >
+                  刷新
+                </Button>
+              </View>
+            )
           }
         />
       )}
-
-      {/* 新建角色 FAB */}
-      <FAB
-        icon="plus"
-        label="新建角色"
-        onPress={() => openCardEditor(null)}
-        style={styles.fab}
-        color={palette.onPrimary}
-      />
-
-      {/* 删除确认对话框 */}
-      <Portal>
-        <Dialog visible={deleteTarget !== null} onDismiss={() => setDeleteTarget(null)}>
-          <Dialog.Title>确认删除</Dialog.Title>
-          <Dialog.Content>
-            <Text>删除「{deleteTarget?.name || deleteTarget?.fileName}」角色卡？{'\n'}仅删除卡文件，历史对话不受影响。</Text>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setDeleteTarget(null)}>取消</Button>
-            <Button onPress={doDelete} loading={deleting} textColor={palette.error}>删除</Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
 
       <Snackbar visible={snack !== null} onDismiss={() => setSnack(null)} duration={2000}>
         {snack}
       </Snackbar>
     </SafeAreaView>
   );
+}
+
+/** [2026-10-22] 最近会话时间：刚刚 / x分钟前 / x小时前 / x天前 */
+function formatRelative(ts: number): string {
+  const diff = Date.now() - ts;
+  if (!Number.isFinite(diff) || diff < 60_000) return '刚刚';
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
 }
 
 function createStyles(p: Palette) {
@@ -317,9 +405,56 @@ function createStyles(p: Palette) {
       elevation: 3,
     },
     appbarTitle: { color: p.onAppbar, fontWeight: '700' },
+    // [2026-12-08] 连接状态条（流式布局，不遮挡列表）
+    statusBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingHorizontal: 16,
+      paddingVertical: 4,
+      backgroundColor: p.surfaceVariant,
+    },
+    statusBarWarn: { backgroundColor: p.surface },
+    statusText: { fontSize: 12, color: p.onSurfaceVariant },
+    statusTextWarn: { color: p.error },
+    statusRetry: { marginLeft: 'auto' },
+    // 触控区 ≥48dp，符合单手操作下限
+    statusRetryContent: { minHeight: 48, paddingHorizontal: 8 },
+    statusRetryLabel: { fontSize: 12, marginVertical: 0 },
     searchWrap: { padding: 12, paddingBottom: 4 },
-    search: { borderRadius: 14, backgroundColor: p.glassBg },
-    list: { padding: 12, paddingTop: 8 },
+    // [2026-10-23] 用不透明 surface 而不是半透 glassBg：Paper Searchbar 内部的
+    // TextInput 自带 theme.colors.surface 底色，半透外壳会露出一块直角白色方块，
+    // 看起来像「圆角药丸里嵌了张白纸」（实机截图可见）
+    search: { borderRadius: 14, backgroundColor: p.surface },
+    list: { padding: 12, paddingTop: 8, paddingBottom: 24 },
+    // [2026-10-22] 继续上次对话（≥88dp 大卡片）
+    recentSection: { marginBottom: 14 },
+    sectionTitle: {
+      color: p.onSurfaceVariant,
+      fontSize: 13,
+      fontWeight: '600',
+      marginBottom: 8,
+      marginLeft: 4,
+    },
+    recentCard: {
+      minHeight: 88,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+      backgroundColor: p.surface,
+      borderRadius: 18,
+      borderWidth: 1,
+      borderColor: p.outline,
+      paddingHorizontal: 12,
+      paddingVertical: 12,
+      marginBottom: 10,
+    },
+    recentAvatar: { backgroundColor: p.surfaceVariant },
+    recentInfo: { flex: 1, minWidth: 0 },
+    recentTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    recentName: { color: p.onSurface, fontSize: 15, fontWeight: '700', flexShrink: 1 },
+    recentTime: { color: p.onSurfaceVariant, fontSize: 11, marginLeft: 'auto' },
+    recentSummary: { color: p.onSurfaceVariant, fontSize: 13, lineHeight: 19, marginTop: 4 },
     card: {
       marginBottom: 10,
       borderRadius: 20,
@@ -334,25 +469,18 @@ function createStyles(p: Palette) {
     avatar: { backgroundColor: p.surfaceVariant },
     desc: { color: p.onSurfaceVariant, marginTop: 2 },
     tagRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginTop: 8, gap: 6 },
-    tag: { backgroundColor: p.surfaceVariant, height: 26 },
+    // [2026-10-23] 去掉固定 height:26：compact Chip 标签行高约 32dp，
+    // 硬压到 26dp 会把 11sp 文字底部裁掉（实测室机截图标签下半截被切）
+    tag: { backgroundColor: p.surfaceVariant },
     tagText: { fontSize: 11, color: p.onSurfaceVariant },
     tagMore: { color: p.onSurfaceVariant },
     center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10 },
     centerText: { color: p.onSurfaceVariant, textAlign: 'center', lineHeight: 20 },
+    empty: { alignItems: 'center', justifyContent: 'center', paddingVertical: 56, paddingHorizontal: 24, gap: 10 },
+    emptyTitle: { color: p.onSurface, fontSize: 16, fontWeight: '600' },
     errorText: { color: p.error, textAlign: 'center', lineHeight: 20 },
     retryBtn: { borderRadius: 12 },
-    cardActions: { flexDirection: 'row', alignItems: 'center', marginRight: -4 },
-    fab: {
-      position: 'absolute',
-      right: 16,
-      bottom: 16,
-      backgroundColor: p.primary,
-      borderRadius: 20,
-      shadowColor: '#000',
-      shadowOpacity: 0.12,
-      shadowRadius: 8,
-      shadowOffset: { width: 0, height: 4 },
-      elevation: 4,
-    },
+    // [2026-12-08] 收藏是卡片上唯一保留的操作，触控区 48dp（IconButton 容器自身尺寸）
+    favBtn: { width: 48, height: 48, margin: 0 },
   });
 }

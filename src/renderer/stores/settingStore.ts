@@ -6,6 +6,8 @@ import { useLogStore } from './logStore';
 import { redactSecrets } from '../../shared/utils/redactSecrets';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../shared/settingDefaults';
+// [2026-11-29] 端点 URL 单一真源：修复「地址已含 /v1 时连通性测试拼成 /v1/v1/... → 404」
+import { buildChatCompletionsUrl } from '../../shared/utils/apiUrl';
 // Spec: settings-feature-optimization-report / H-3（重置白名单合并：保留接口外键，防 DC-4 数据丢失）
 import { mergePreservedKeys, appendSettingSnapshot } from '../components/Settings/settingMapper';
 // Spec: settings-feature-optimization-report / N6, M-17（渲染层禁裸调 electronAPI.setting，统一封装）
@@ -49,6 +51,14 @@ interface SettingState {
   rollbackToVersion: (versionId: string) => Promise<void>;
 }
 
+// 【重点标记 - 页面进入性能】设置加载去重：
+// - setting 已存在时直接复用（不再重复读盘 1.4MB settings.json + IPC 克隆）；
+// - 并发调用共享同一个 Promise（进入页面的多个组件同时触发也只加载一次）。
+// 背景：App 启动已全局加载设置，但 Dashboard/Settings/Character/WorldBook/ChatManager/
+// MarkdownEditor 等页面挂载时又各自 fetchSetting 一次，一次会话累计 8 次全量加载。
+// 失败时 setting 仍为 null，下次调用会重新尝试（保留重试语义）。
+let settingFetchPromise: Promise<void> | null = null;
+
 export const useSettingStore = create<SettingState>((set, get) => ({
   setting: null,
   loading: false,
@@ -57,41 +67,53 @@ export const useSettingStore = create<SettingState>((set, get) => ({
   setLoading: (loading) => set({ loading }),
   setError: (error) => set({ error }),
   fetchSetting: async () => {
-    set({ loading: true, error: null });
-    try {
-      addLog('开始从主进程加载设置', 'info');
+    if (get().setting) return;
+    if (settingFetchPromise) return settingFetchPromise;
 
-      // 使用 IPC 从主进程加载设置（Spec: N6/M-17 统一封装）
-      const result = await getSettingAPI()?.load() ?? { success: false, error: 'setting API 不可用' };
-      addLog(`设置加载结果: ${redactSecrets(JSON.stringify(result))}`, 'debug');
+    settingFetchPromise = (async () => {
+      set({ loading: true, error: null });
+      try {
+        addLog('开始从主进程加载设置', 'info');
 
-      if (result.success && result.setting) {
-        addLog('设置加载成功', 'info');
-        set({ setting: result.setting, loading: false });
-        return;
+        // 使用 IPC 从主进程加载设置（Spec: N6/M-17 统一封装）
+        const result = await getSettingAPI()?.load() ?? { success: false, error: 'setting API 不可用' };
+        // 仅记录摘要：整包 JSON.stringify（1.4MB）+ 脱敏正则会在渲染层主线程同步阻塞
+        addLog(`设置加载结果: success=${result.success}`, 'debug');
+
+        if (result.success && result.setting) {
+          addLog('设置加载成功', 'info');
+          set({ setting: result.setting, loading: false });
+          return;
+        }
+
+        // 如果没有保存的设置，使用默认设置
+        addLog('没有找到保存的设置，使用默认设置', 'info');
+        const defaultSetting = AppSetting.defaultSetting as unknown as AppSettingType;
+
+        // 保存默认设置到主进程
+        const saveResult = await getSettingAPI()?.save(defaultSetting) ?? { success: false, error: 'setting API 不可用' };
+        addLog(`保存默认设置结果: ${saveResult.success}`, 'debug');
+
+        set({ setting: defaultSetting, loading: false });
+      } catch (error) {
+        addLog('加载设置失败', 'error', {
+          category: 'setting',
+          error: error instanceof Error ? error : undefined,
+          context: {
+            errorType: error instanceof Error ? error.name : 'UnknownError',
+            errorLocation: 'settingStore.ts:74:fetchSetting',
+            errorMessage: error instanceof Error ? error.message : 'Unknown error'
+          },
+          details: '加载设置时发生错误，请检查文件系统权限和设置文件是否存在。'
+        });
+        set({ error: 'Failed to fetch setting', loading: false });
       }
+    })();
 
-      // 如果没有保存的设置，使用默认设置
-      addLog('没有找到保存的设置，使用默认设置', 'info');
-      const defaultSetting = AppSetting.defaultSetting as unknown as AppSettingType;
-
-      // 保存默认设置到主进程
-      const saveResult = await getSettingAPI()?.save(defaultSetting) ?? { success: false, error: 'setting API 不可用' };
-      addLog(`保存默认设置结果: ${saveResult.success}`, 'debug');
-
-      set({ setting: defaultSetting, loading: false });
-    } catch (error) {
-      addLog('加载设置失败', 'error', {
-        category: 'setting',
-        error: error instanceof Error ? error : undefined,
-        context: {
-          errorType: error instanceof Error ? error.name : 'UnknownError',
-          errorLocation: 'settingStore.ts:74:fetchSetting',
-          errorMessage: error instanceof Error ? error.message : 'Unknown error'
-        },
-        details: '加载设置时发生错误，请检查文件系统权限和设置文件是否存在。'
-      });
-      set({ error: 'Failed to fetch setting', loading: false });
+    try {
+      await settingFetchPromise;
+    } finally {
+      settingFetchPromise = null;
     }
   },
   saveSetting: async (setting) => {
@@ -205,12 +227,9 @@ export const useSettingStore = create<SettingState>((set, get) => ({
       let testUrl;
       const apiUrl = activeEngine.api_url;
 
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        testUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        testUrl = baseUrl + 'v1/chat/completions';
-      }
+      // [2026-11-29] 原实现无条件拼 `v1/chat/completions`，地址已含 `/v1` 时会得到
+      // `.../proxy/v1/v1/chat/completions` → HTTP 404；统一走共享构建器（与模型列表口径一致）。
+      testUrl = buildChatCompletionsUrl(apiUrl, activeEngine.api_mode === 'text_completion' ? 'text_completion' : 'chat_completion');
 
       testRequest = {
         url: testUrl,

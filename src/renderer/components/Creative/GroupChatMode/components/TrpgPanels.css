@@ -1,0 +1,106 @@
+/* 跑团面板：法官日志 + 隔离检查器（v1.23.0） */
+
+.trpg-judge-panel,
+.trpg-isolation-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 2px;
+}
+
+.trpg-panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.trpg-judge-round {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trpg-judge-round-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+}
+
+.trpg-judge-entry {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-left-width: 3px;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.trpg-judge-entry.is-public {
+  border-left-color: #22c55e;
+}
+
+.trpg-judge-entry.is-hidden {
+  border-left-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.trpg-judge-entry-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.trpg-judge-entry-content {
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.trpg-inspector-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.trpg-inspector-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.trpg-inspector-entry {
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(148, 163, 184, 0.05);
+}
+
+.trpg-inspector-entry-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.trpg-inspector-entry-content {
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  opacity: 0.9;
+}
+
+@media (max-width: 720px) {
+  .trpg-inspector-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

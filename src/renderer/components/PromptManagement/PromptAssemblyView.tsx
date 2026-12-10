@@ -9,8 +9,8 @@ import {
 } from '@ant-design/icons';
 import { useUIStore } from '../../stores/uiStore';
 import type { PromptTemplate } from '../../../shared/types/promptTemplate.types';
-// Spec: settings-feature-optimization-report / N6, M-17（统一封装）
-import { getSettingAPI } from '../../services/settingServiceClient';
+import { useSettingStore } from '../../stores/settingStore';
+import type { AppSetting as AppSettingType } from '../../types/setting';
 
 const { Text } = Typography;
 
@@ -20,28 +20,23 @@ interface PromptAssemblyViewProps {
 
 const CONTENT_PREVIEW_LENGTH = 200;
 
-const loadEngineSystemPrompt = async (): Promise<string> => {
-  try {
-    const result = await getSettingAPI()?.load() ?? { success: false, error: 'setting API 不可用' };
-    if (result.success && result.setting) {
-      const engines = result.setting.aiEngines || [];
-      const activeEngineId = result.setting.activeEngineId;
-      // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底）
-      const activeEngine = engines.find((e: any) => e.id === activeEngineId);
-      return activeEngine?.system_prompt?.trim() || '';
-    }
-  } catch {}
-  return '';
+// 【页面进入性能】改为复用 settingStore 的全局设置，不再每个组件各发一次 setting:load
+const getEngineSystemPrompt = (setting: AppSettingType | null): string => {
+  const engines = setting?.aiEngines || [];
+  // 【P2 修复 UI-05/O-11】只认 activeEngineId，无活跃引擎则不显示（去掉 || engines[0] 兜底）
+  const activeEngine = engines.find((e: any) => e.id === setting?.activeEngineId);
+  return activeEngine?.system_prompt?.trim() || '';
 };
 
 const PromptAssemblyView: React.FC<PromptAssemblyViewProps> = ({ template }) => {
   const theme = useUIStore(s => s.theme);
   const isDark = theme === 'dark';
 
+  const setting = useSettingStore(s => s.setting);
   const [engineSystemPrompt, setEngineSystemPrompt] = useState('');
   useEffect(() => {
-    loadEngineSystemPrompt().then(setEngineSystemPrompt);
-  }, []);
+    setEngineSystemPrompt(getEngineSystemPrompt(setting));
+  }, [setting]);
 
   const sortedParts = useMemo(() => {
     return [...template.parts].sort((a, b) => a.order - b.order);

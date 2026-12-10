@@ -17,6 +17,12 @@ import * as fsSync from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { getUserDataPath } from '../../utils/appPath';
+import {
+  readCharacterMemorySettings,
+  writeCharacterMemorySettings,
+  type MemoryMode,
+  type MemoryWriteLevel,
+} from './characterMemorySettings';
 
 // ==================== 类型定义 ====================
 
@@ -61,8 +67,16 @@ export interface LanSessionConfig {
   customParameters: LanCustomParameters;
   /** 绑定的知识库文档 ID 列表 */
   boundKnowledgeBaseIds: string[];
-  /** 记忆表格开关 */
+  /** 记忆表格开关（旧字段；memoryMode 缺失时用于回落） */
   memoryTableEnabled: boolean;
+  /** 记忆模式（Spec: improve-mobile-chat-memory-parity；与桌面端角色配置同一真源） */
+  memoryMode?: MemoryMode;
+  /** 叙事记忆自动记录（每轮让模型输出 <memoryEdit>） */
+  memoryTableAutoOrganize: boolean;
+  /** 叙事记忆写入档位 */
+  memoryWriteLevel: MemoryWriteLevel;
+  /** 叙事记忆摘要间隔（轮） */
+  memoryCompactEveryTurns: number;
   /** 自定义停止序列开关 */
   customStopSequencesEnabled: boolean;
   /** 自定义停止序列数组（每行一个） */
@@ -97,6 +111,9 @@ const NUM_RANGES: Record<string, { min: number; max: number; integer?: boolean }
 
 const LANGUAGES = new Set(['zh', 'en', 'ja']);
 const THINK_TAG_MODES = new Set(['strip', 'strip_render', 'fold']);
+// Spec: improve-mobile-chat-memory-parity —— 记忆模式与叙事写入档位
+const MEMORY_MODES = new Set(['narrative', 'table', 'off']);
+const MEMORY_WRITE_LEVELS = new Set(['lite', 'structured']);
 const BOOL_KEYS = new Set(['expression_display', 'image_gen_enabled', 'assist_mode']);
 // 【Phase 4 / L9】Token 管理顶层数值字段范围（对齐桌面端 TokenManagementPanel InputNumber min/max）
 const TOKEN_MGMT_NUM_RANGES: Record<string, { min: number; max: number; integer?: boolean }> = {
@@ -214,13 +231,37 @@ export function validateAndNormalizeSessionConfig(
   }
 
   // 布尔开关
-  for (const key of ['memoryTableEnabled', 'customStopSequencesEnabled', 'tokenManagementEnabled'] as const) {
+  for (const key of ['memoryTableEnabled', 'memoryTableAutoOrganize', 'customStopSequencesEnabled', 'tokenManagementEnabled'] as const) {
     if (key in raw) {
       if (typeof raw[key] !== 'boolean') {
         issues.push({ field: key, reason: '必须是布尔值' });
       } else {
         normalized[key] = raw[key] as boolean;
       }
+    }
+  }
+
+  // 记忆模式 / 叙事写入档位 / 摘要间隔（Spec: improve-mobile-chat-memory-parity）
+  if ('memoryMode' in raw) {
+    if (typeof raw.memoryMode !== 'string' || !MEMORY_MODES.has(raw.memoryMode)) {
+      issues.push({ field: 'memoryMode', reason: "仅支持 'narrative' | 'table' | 'off'" });
+    } else {
+      normalized.memoryMode = raw.memoryMode as MemoryMode;
+    }
+  }
+  if ('memoryWriteLevel' in raw) {
+    if (typeof raw.memoryWriteLevel !== 'string' || !MEMORY_WRITE_LEVELS.has(raw.memoryWriteLevel)) {
+      issues.push({ field: 'memoryWriteLevel', reason: "仅支持 'lite' | 'structured'" });
+    } else {
+      normalized.memoryWriteLevel = raw.memoryWriteLevel as MemoryWriteLevel;
+    }
+  }
+  if ('memoryCompactEveryTurns' in raw) {
+    const value = raw.memoryCompactEveryTurns;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 2 || value > 50) {
+      issues.push({ field: 'memoryCompactEveryTurns', reason: '必须是 2-50 的整数' });
+    } else {
+      normalized.memoryCompactEveryTurns = value;
     }
   }
 
@@ -279,6 +320,9 @@ function defaultConfig(characterCardId: string): LanSessionConfig {
     customParameters: {},
     boundKnowledgeBaseIds: [],
     memoryTableEnabled: false,
+    memoryTableAutoOrganize: false,
+    memoryWriteLevel: 'lite',
+    memoryCompactEveryTurns: 10,
     customStopSequencesEnabled: false,
     customStopSequences: [],
     // 【Phase 4 / L9】Token 管理缺省（对齐桌面端 TokenManagementPanel 默认值）
@@ -309,51 +353,95 @@ class SessionConfigStore {
     return path.join(this.dir, `${sanitizeCardId(characterCardId)}.json`);
   }
 
-  /** 读取配置；不存在/损坏时返回安全默认值（不抛异常） */
+  /**
+   * 读取配置；不存在/损坏时返回安全默认值（不抛异常）。
+   * [Spec: improve-mobile-chat-memory-parity] 记忆字段以角色同目录 `.json`（桌面端配置）为真源，
+   * LAN 配置只作缺省回退，避免手机与 PC 各存一份记忆设置。
+   */
   async load(characterCardId: string): Promise<LanSessionConfig> {
-    const fallback = defaultConfig(characterCardId);
+    let local = defaultConfig(characterCardId);
     try {
       const file = this.fileOf(characterCardId);
-      if (!fsSync.existsSync(file)) return fallback;
-      const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<LanSessionConfig>;
-      // 字段级兜底（防止手工编辑产生缺字段 JSON）
-      return {
-        characterCardId,
-        version: 1,
-        selectedPersonaId: typeof parsed.selectedPersonaId === 'string' ? parsed.selectedPersonaId : null,
-        customParameters:
-          typeof parsed.customParameters === 'object' && parsed.customParameters !== null
-            ? parsed.customParameters
-            : {},
-        boundKnowledgeBaseIds: Array.isArray(parsed.boundKnowledgeBaseIds)
-          ? parsed.boundKnowledgeBaseIds.filter((x): x is string => typeof x === 'string')
-          : [],
-        memoryTableEnabled: parsed.memoryTableEnabled === true,
-        customStopSequencesEnabled: parsed.customStopSequencesEnabled === true,
-        customStopSequences: Array.isArray(parsed.customStopSequences)
-          ? parsed.customStopSequences.filter((x): x is string => typeof x === 'string')
-          : [],
-        // 【Phase 4 / L9】Token 管理字段级兜底（缺省对齐桌面端默认值）
-        tokenManagementEnabled: parsed.tokenManagementEnabled === true,
-        maxContextTokens: typeof parsed.maxContextTokens === 'number' ? parsed.maxContextTokens : 256000,
-        reservedForResponse: typeof parsed.reservedForResponse === 'number' ? parsed.reservedForResponse : 4096,
-        minMessagesToKeep: typeof parsed.minMessagesToKeep === 'number' ? parsed.minMessagesToKeep : 3,
-        maxMessagesToKeep: typeof parsed.maxMessagesToKeep === 'number' ? parsed.maxMessagesToKeep : 60,
-        lastUpdated: typeof parsed.lastUpdated === 'number' ? parsed.lastUpdated : 0,
-      };
+      if (fsSync.existsSync(file)) {
+        const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<LanSessionConfig>;
+        // 字段级兜底（防止手工编辑产生缺字段 JSON）
+        local = {
+          characterCardId,
+          version: 1,
+          selectedPersonaId: typeof parsed.selectedPersonaId === 'string' ? parsed.selectedPersonaId : null,
+          customParameters:
+            typeof parsed.customParameters === 'object' && parsed.customParameters !== null
+              ? parsed.customParameters
+              : {},
+          boundKnowledgeBaseIds: Array.isArray(parsed.boundKnowledgeBaseIds)
+            ? parsed.boundKnowledgeBaseIds.filter((x): x is string => typeof x === 'string')
+            : [],
+          memoryTableEnabled: parsed.memoryTableEnabled === true,
+          ...(parsed.memoryMode === 'narrative' || parsed.memoryMode === 'table' || parsed.memoryMode === 'off'
+            ? { memoryMode: parsed.memoryMode }
+            : {}),
+          memoryTableAutoOrganize: parsed.memoryTableAutoOrganize === true,
+          memoryWriteLevel: parsed.memoryWriteLevel === 'structured' ? 'structured' : 'lite',
+          memoryCompactEveryTurns:
+            typeof parsed.memoryCompactEveryTurns === 'number' && parsed.memoryCompactEveryTurns >= 2
+              ? Math.floor(parsed.memoryCompactEveryTurns)
+              : 10,
+          customStopSequencesEnabled: parsed.customStopSequencesEnabled === true,
+          customStopSequences: Array.isArray(parsed.customStopSequences)
+            ? parsed.customStopSequences.filter((x): x is string => typeof x === 'string')
+            : [],
+          // 【Phase 4 / L9】Token 管理字段级兜底（缺省对齐桌面端默认值）
+          tokenManagementEnabled: parsed.tokenManagementEnabled === true,
+          maxContextTokens: typeof parsed.maxContextTokens === 'number' ? parsed.maxContextTokens : 256000,
+          reservedForResponse: typeof parsed.reservedForResponse === 'number' ? parsed.reservedForResponse : 4096,
+          minMessagesToKeep: typeof parsed.minMessagesToKeep === 'number' ? parsed.minMessagesToKeep : 3,
+          maxMessagesToKeep: typeof parsed.maxMessagesToKeep === 'number' ? parsed.maxMessagesToKeep : 60,
+          lastUpdated: typeof parsed.lastUpdated === 'number' ? parsed.lastUpdated : 0,
+        };
+      }
     } catch (error) {
-      console.error('[LanSessionConfig] 读取失败，返回默认配置:', error);
-      return fallback;
+      console.error('[LanSessionConfig] 读取失败，使用默认配置:', error);
+    }
+
+    try {
+      const pc = await readCharacterMemorySettings(characterCardId);
+      const memoryMode = pc.memoryMode ?? local.memoryMode;
+      // 没有显式 memoryMode 时沿用旧表格开关（PC 优先，其次 LAN 本地），避免老配置被误关
+      const mergedTableEnabled = memoryMode
+        ? memoryMode === 'table'
+        : (pc.memoryTableEnabled ?? local.memoryTableEnabled);
+      return {
+        ...local,
+        ...(memoryMode ? { memoryMode } : {}),
+        memoryTableEnabled: mergedTableEnabled,
+        memoryTableAutoOrganize: pc.memoryTableAutoOrganize ?? local.memoryTableAutoOrganize,
+        memoryWriteLevel: pc.memoryWriteLevel ?? local.memoryWriteLevel,
+        memoryCompactEveryTurns: pc.memoryCompactEveryTurns ?? local.memoryCompactEveryTurns,
+      };
+    } catch {
+      return local;
     }
   }
 
-  /** 原子保存：tmp 写入 → rename */
+  /** 原子保存：tmp 写入 → rename；记忆字段同步写回角色配置文件（PC 单一真源） */
   async save(characterCardId: string, config: LanSessionConfig): Promise<void> {
     const file = this.fileOf(characterCardId);
     const tmp = `${file}.${process.pid}.tmp`;
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(tmp, JSON.stringify(config, null, 2), 'utf8');
     await fs.rename(tmp, file);
+
+    try {
+      await writeCharacterMemorySettings(characterCardId, {
+        ...(config.memoryMode !== undefined ? { memoryMode: config.memoryMode } : {}),
+        memoryTableAutoOrganize: config.memoryTableAutoOrganize,
+        memoryWriteLevel: config.memoryWriteLevel,
+        memoryCompactEveryTurns: config.memoryCompactEveryTurns,
+      });
+    } catch (error) {
+      // 写回失败不阻断 LAN 配置保存：记录日志，PC 端下次保存会覆盖
+      console.error('[LanSessionConfig] 写回角色记忆配置失败:', error);
+    }
   }
 }
 

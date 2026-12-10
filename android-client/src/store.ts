@@ -11,17 +11,26 @@ import type { ThemeMode } from './theme';
 const ADDRESS_KEY = '@creative_cafe/server_address';
 const THEME_KEY = '@creative_cafe/theme_mode';
 
-export type Screen = 'connect' | 'list' | 'chat' | 'edit';
+export type Screen = 'connect' | 'list' | 'chat';
+
+/**
+ * 连接生命周期（Spec: redesign-mobile-minimal-chat-client / 自动发现优先）
+ * idle：尚未开始；discovering：自动发现中；connected：已连接；
+ * disconnected：用户主动断开；failed：发现或连接失败。
+ */
+export type ConnectionState = 'idle' | 'discovering' | 'connected' | 'disconnected' | 'failed';
 
 interface AppState {
   /** 形如 192.168.1.100:8787（不含协议） */
   baseUrl: string | null;
   screen: Screen;
   activeCharacter: CharacterSummary | null;
-  /** 编辑模型：null = 新建模式，string = 已有角色卡 id */
-  editingCharacterId: string | null;
   /** 启动自动重连中 */
   autoConnecting: boolean;
+  /** 连接状态（列表页顶部轻量提示条与连接页共用） */
+  connectionState: ConnectionState;
+  /** 自动发现的扫描进度；null 表示当前没有可展示的进度 */
+  discoveryProgress: { done: number; total: number } | null;
   /** 界面主题模式（纯外观偏好，本地持久化；默认亮色） */
   themeMode: ThemeMode;
 
@@ -29,8 +38,9 @@ interface AppState {
   disconnect: () => void;
   openChat: (c: CharacterSummary) => void;
   backToList: () => void;
-  openCardEditor: (characterId: string | null) => void;
   setAutoConnecting: (v: boolean) => void;
+  setConnectionState: (s: ConnectionState) => void;
+  setDiscoveryProgress: (p: { done: number; total: number } | null) => void;
   loadSavedAddress: () => Promise<string | null>;
   /** 启动时恢复上次主题 */
   initTheme: () => Promise<void>;
@@ -42,25 +52,43 @@ export const useAppStore = create<AppState>((set, get) => ({
   baseUrl: null,
   screen: 'connect',
   activeCharacter: null,
-  editingCharacterId: null,
   autoConnecting: false,
+  connectionState: 'idle',
+  discoveryProgress: null,
   themeMode: 'light',
 
+  // 连接成功即清空发现进度，避免下次回到连接页时残留上次的扫描数字
   setConnected: async (baseUrl: string) => {
     await AsyncStorage.setItem(ADDRESS_KEY, baseUrl);
-    set({ baseUrl, screen: 'list', activeCharacter: null });
+    set({
+      baseUrl,
+      screen: 'list',
+      activeCharacter: null,
+      connectionState: 'connected',
+      discoveryProgress: null,
+    });
   },
 
-  disconnect: () => set({ baseUrl: null, screen: 'connect', activeCharacter: null }),
+  // 断开后回到连接页（会自动重新发现），同时标记为已断开供界面提示
+  disconnect: () =>
+    set({
+      baseUrl: null,
+      screen: 'connect',
+      activeCharacter: null,
+      connectionState: 'disconnected',
+      discoveryProgress: null,
+    }),
 
   openChat: (c: CharacterSummary) => set({ activeCharacter: c, screen: 'chat' }),
 
   backToList: () => set({ activeCharacter: null, screen: 'list' }),
 
-  openCardEditor: (characterId: string | null) =>
-    set({ editingCharacterId: characterId, screen: 'edit' }),
-
   setAutoConnecting: (v: boolean) => set({ autoConnecting: v }),
+
+  setConnectionState: (s: ConnectionState) => set({ connectionState: s }),
+
+  setDiscoveryProgress: (p: { done: number; total: number } | null) =>
+    set({ discoveryProgress: p }),
 
   loadSavedAddress: async () => {
     try {

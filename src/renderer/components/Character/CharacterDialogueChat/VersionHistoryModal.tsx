@@ -8,7 +8,9 @@
  * - 删除：移除版本文件
  */
 import React, { useCallback, useEffect, useState } from 'react';
-import { Button, Input, List, Modal, Popconfirm, Space, Spin, Tag, message } from 'antd';
+import { Button, Input, List, Popconfirm, Space, Spin, Tag, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { CameraOutlined, DeleteOutlined, RollbackOutlined } from '@ant-design/icons';
 import { ChatMessage } from './CharacterDialogueChat.types';
 import { ChatVersionEntry, chatVersion as chatVersionService } from '../../../services/characterChatService';

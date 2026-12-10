@@ -41,6 +41,8 @@ export interface StyleFingerprint {
   openingTypes: OpeningType[];
   /** 各回复的动作短语（小写化） */
   actionPhrases: string[];
+  /** 各回复是否以问句收尾（按时间顺序） */
+  questionEndings: boolean[];
 }
 
 // ==================== 指纹提取 ====================
@@ -59,6 +61,17 @@ export function detectOpeningType(reply: string): OpeningType {
 }
 
 /**
+ * 判定单条回复是否以问句收尾。
+ * 允许结尾带引号/括号/省略号（如 `……吗？"`），只看最后一个有效字符。
+ */
+export function endsWithQuestion(reply: string): boolean {
+  const tail = String(reply ?? '')
+    .replace(/[\s"'”’」』）)】\]]+$/g, '')
+    .replace(/[…\.]+$/g, '');
+  return /[？?]$/.test(tail);
+}
+
+/**
  * 从最近 N 条 assistant 回复提取风格指纹。
  *
  * @param replies 按时间顺序排列的 assistant 回复（旧 → 新）
@@ -70,6 +83,7 @@ export function extractStyleFingerprint(replies: string[]): StyleFingerprint {
   return {
     openingTypes: valid.map(detectOpeningType),
     actionPhrases: valid.flatMap(extractActionPhrases),
+    questionEndings: valid.map(endsWithQuestion),
   };
 }
 
@@ -95,10 +109,22 @@ const OPENING_TYPE_LABEL: Record<OpeningType, string> = {
  * 避免模型把规避指令当作必须执行的硬规则反而生硬。
  */
 export function buildStyleAvoidancePrompt(fingerprint: StyleFingerprint): string {
-  const { openingTypes, actionPhrases } = fingerprint;
+  const { openingTypes, actionPhrases, questionEndings } = fingerprint;
   if (openingTypes.length < MIN_REPLIES_FOR_AVOIDANCE) return '';
 
   const hints: string[] = [];
+
+  // 信号 0（2026-12-04 新增）：连续以问句收尾
+  // 用户实测「每轮回复都以『…吗？』结束」：剧情推进层的"主动提问"与状态描述里的
+  // "经常使用询问句"叠加，模型把提问当成每轮固定收尾。这里做确定性检测，
+  // 只在最近 3 条里有 ≥2 条问句收尾时注入，问题消失后自动不触发。
+  const recentEndings = (questionEndings ?? []).slice(-3);
+  const questionCount = recentEndings.filter(Boolean).length;
+  if (recentEndings.length >= 2 && questionCount >= 2) {
+    hints.push(
+      '你最近几次回复都以问句结尾（"……吗？""……呢？"），读起来像在连续追问，很机械。这次请用动作、事实陈述、环境变化或未完成的动作收尾，不要再用问句收尾。'
+    );
+  }
 
   // 信号 1：开场类型单一化
   const typeCounts = new Map<OpeningType, number>();

@@ -1,5 +1,7 @@
 import React, { useState, useCallback, useEffect } from 'react';
-import { Switch, Tooltip, Button, Radio, Select, Modal, message } from 'antd';
+import { Switch, Tooltip, Button, Radio, Select, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { DownOutlined, RightOutlined, TableOutlined, QuestionCircleOutlined, EyeOutlined, LinkOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import TablePreviewModal from './TablePreviewModal';
 import '../../../styles/shared/ConfigPanel.css';

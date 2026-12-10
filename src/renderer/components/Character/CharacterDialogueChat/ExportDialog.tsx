@@ -7,7 +7,9 @@
  * - 保存为文件（经调用方 onSave 回调走 fileService）+ 复制到剪贴板
  */
 import React, { useMemo, useState } from 'react';
-import { Button, Checkbox, Modal, Radio, Space, Tag, message } from 'antd';
+import { Button, Checkbox, Radio, Space, Tag, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { CopyOutlined } from '@ant-design/icons';
 import { ChatMessage } from './CharacterDialogueChat.types';
 import { buildExportContent, DialogueExportFormat } from './exportContent';

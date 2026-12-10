@@ -19,6 +19,8 @@ import {
   buildSamplingExtras
 } from './ChatEngine.types';
 import { resolveEngineParams } from '../../../../shared/parameterResolver';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { buildChatCompletionsUrl } from '../../../../shared/utils/apiUrl';
 
 export class ChatEngine implements IChatEngine {
   private streamCallback: StreamCallback | null = null;
@@ -106,9 +108,8 @@ export class ChatEngine implements IChatEngine {
       if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
         throw new Error(`Invalid API URL: ${config.api_url}`);
       }
-      const apiUrl = baseUrl.endsWith('/v1/chat/completions') || baseUrl.endsWith('/v1/completions')
-        ? baseUrl
-        : `${baseUrl}/v1/chat/completions`;
+      // [2026-11-29] 统一走共享构建器：地址已含 `/v1` 时不再拼成 `/v1/v1/chat/completions`（404）
+      const apiUrl = buildChatCompletionsUrl(baseUrl);
 
       const requestHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -157,7 +158,11 @@ export class ChatEngine implements IChatEngine {
       }
       if (config.top_k !== undefined) {
         const parsedTopK = Number(config.top_k);
-        if (!isNaN(parsedTopK)) requestBody.top_k = parsedTopK;
+        // [2026-10-24 修复] top_k=0 被部分 OpenAI 兼容后端直接判 400：
+        //   "top_k must be -1 (disable) or at least 1, got 0."（实测 crec/deepseek-flash，
+        //   导致首轮人设匹配请求整条失败 → 选了人设数值也不变）。
+        // 设置面板/预设用 0 表示「关闭 top-k」，此类后端要求 -1 表示关闭，故写入前归一化。
+        if (!isNaN(parsedTopK)) requestBody.top_k = parsedTopK <= 0 ? -1 : parsedTopK;
       }
       if (config.min_p !== undefined) {
         const parsedMinP = Number(config.min_p);
@@ -339,6 +344,8 @@ export class ChatEngine implements IChatEngine {
   private removeAgentTokenListener: (() => void) | null = null;
   /** agent:done 事件取消订阅函数 */
   private removeAgentDoneListener: (() => void) | null = null;
+  /** [2026-10-29] agent:reasoning 事件取消订阅函数 */
+  private removeAgentReasoningListener: (() => void) | null = null;
 
   /**
    * 通过 AgentCore 运行对话（智能体模式）。
@@ -378,6 +385,16 @@ export class ChatEngine implements IChatEngine {
       }
     );
 
+    // [2026-10-29] 订阅思考增量：智能体路径的 delta.reasoning_content 由主进程
+    // 通过 agent:reasoning 单独送达。此前该路径只订 onToken（正文），
+    // 导致「思考内容处理=折叠」时折叠块永远为空。
+    this.removeAgentReasoningListener = electronAPI.agent.onReasoning?.(
+      (data: { reasoning: string; timestamp: number }) => {
+        if (this.isCancelled) return;
+        if (data.reasoning) this.reasoningCallback?.(data.reasoning, false);
+      }
+    ) ?? null;
+
     // 订阅完成事件（用于日志与异常检测，主要完成逻辑在 agent:run 返回后处理）
     this.removeAgentDoneListener = electronAPI.agent.onDone(
       (data: { finishReason: string; iterations: number; error?: string; timestamp: number }) => {
@@ -413,6 +430,9 @@ export class ChatEngine implements IChatEngine {
         this.streamCallback?.(finalContent, false);
       }
 
+      // 思考结束信号（与普通路径 onReasoning('', true) 语义一致）
+      this.reasoningCallback?.('', true);
+
       // 回调完成
       this.completeCallback?.({
         content: finalContent,
@@ -425,8 +445,10 @@ export class ChatEngine implements IChatEngine {
       // 清理事件订阅
       this.removeAgentTokenListener?.();
       this.removeAgentDoneListener?.();
+      this.removeAgentReasoningListener?.();
       this.removeAgentTokenListener = null;
       this.removeAgentDoneListener = null;
+      this.removeAgentReasoningListener = null;
     }
   }
 

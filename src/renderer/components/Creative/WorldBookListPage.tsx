@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Table, Button, Modal, Form, Input, Select, Space, Typography, Breadcrumb, Popconfirm, message, Radio, Card } from 'antd';
+import { Table, Button, Form, Input, Select, Space, Typography, Breadcrumb, Popconfirm, message, Radio, Card } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { BookOutlined, PlusOutlined, EditOutlined, DeleteOutlined, CloudServerOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { useCreativeStore, type WorldBook } from '../../stores/creativeStore';

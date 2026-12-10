@@ -118,6 +118,68 @@ describe('validateMatchedInitialValues 匹配偏移校验（Task 10.4）', () =>
   });
 });
 
+// [2026-10-24 修复] 绝对型数值边界回归：默认值已顶在 min/max 的键不可移动，
+// 旧实现会因此整体回退，导致「选了人设但数值毫无变化」。
+function makeBoundedDef(key: string, label: string, defaultValue: number, min: number, max: number): CharacterStateDef {
+  const width = (max - min) / 20;
+  const stages = Array.from({ length: 20 }, (_, i) => ({
+    index: i + 1,
+    anchorValue: min + i * width,
+    name: `${i + 1}阶段`,
+    behavior: `阶段 ${i + 1} 的默认行为描述`,
+  }));
+  return { key, label, defaultValue, isBuiltin: false, min, max, stages } as CharacterStateDef;
+}
+
+describe('validateMatchedInitialValues 不可移动键（[2026-10-24] 边界回归）', () => {
+  // 复刻真实角色卡（Reina）：理智值已顶上限、受孕程度已顶下限
+  const SANITY_DEF = makeBoundedDef('custom_3', '理智值', 200, 0, 200);
+  const CONCEPTION_DEF = makeBoundedDef('custom_4', '受孕程度', 0, 0, 200);
+  const AFFINITY_DEF = makeBoundedDef('affinity', '好感度', 0, -100, 100);
+
+  it('compatible：默认值已在上限的键保留默认值，其他键正常偏移', () => {
+    const result = validateMatchedInitialValues(
+      [AFFINITY_DEF, SANITY_DEF], 'compatible', { affinity: 20, custom_3: 200 }
+    );
+    expect(result).toEqual({ affinity: 20, custom_3: 200 });
+  });
+
+  it('conflict：默认值已在下限的键保留默认值，其他键正常偏移', () => {
+    const result = validateMatchedInitialValues(
+      [AFFINITY_DEF, CONCEPTION_DEF], 'conflict', { affinity: -20, custom_4: 0 }
+    );
+    expect(result).toEqual({ affinity: -20, custom_4: 0 });
+  });
+
+  it('不可移动键即使 AI 给出离谱值也不触发整体回退（该键被跳过）', () => {
+    const result = validateMatchedInitialValues(
+      [AFFINITY_DEF, SANITY_DEF], 'compatible', { affinity: 20, custom_3: 150 }
+    );
+    expect(result).toEqual({ affinity: 20, custom_3: 200 });
+  });
+
+  it('可移动键越界时仍整体回退（即使存在不可移动键）', () => {
+    const result = validateMatchedInitialValues(
+      [AFFINITY_DEF, SANITY_DEF], 'compatible', { affinity: 5, custom_3: 200 }
+    );
+    expect(result).toEqual({ affinity: 0, custom_3: 200 });
+  });
+
+  it('部分可移动键：clamp 到剩余余量后偏移落在规则内 → 采纳', () => {
+    // 默认 190 / 上限 200 → compatible 只能到 200（偏移 +10，恰在规则下界）
+    const NEAR_MAX_DEF = makeBoundedDef('energy', '精力', 190, 0, 200);
+    expect(validateMatchedInitialValues([NEAR_MAX_DEF], 'compatible', { energy: 205 }))
+      .toEqual({ energy: 200 });
+  });
+
+  it('绝对型数值的常规偏移仍按原规则校验', () => {
+    const EXP_DEF = makeBoundedDef('custom_2', '性经验', 100, 0, 200);
+    expect(validateMatchedInitialValues([EXP_DEF], 'conflict', { custom_2: 80 })).toEqual({ custom_2: 80 });
+    expect(validateMatchedInitialValues([EXP_DEF], 'compatible', { custom_2: 125 })).toEqual({ custom_2: 125 });
+    expect(validateMatchedInitialValues([EXP_DEF], 'compatible', { custom_2: 100 })).toEqual({ custom_2: 100 });
+  });
+});
+
 describe('parsePersonaMatchResult 容错解析（Task 10.4）', () => {
   it('合法严格 JSON → 解析成功', () => {
     const result = parsePersonaMatchResult('{"kind":"conflict","values":{"affinity":40,"trust":10}}');

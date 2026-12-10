@@ -2,7 +2,8 @@ import React, { useState, useCallback, useRef, useEffect, lazy } from 'react';
 import {
   MessageOutlined,
   EditOutlined,
-  HeartFilled
+  HeartFilled,
+  TeamOutlined
 } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 
@@ -28,7 +29,12 @@ const SingleChatDialogLazy = lazy(
   () => import('./SingleChatDialog').then(m => ({ default: m.SingleChatDialog }))
 );
 
-type ChatPanelType = 'chat' | 'creative-v2';
+// Spec: add-group-chat-mode / Task 7 —— 群聊模式独立模块，仅在打开对话框时加载
+const GroupChatEntryLazy = lazy(
+  () => import('../Creative/GroupChatMode').then(m => ({ default: m.GroupChatEntry }))
+);
+
+type ChatPanelType = 'chat' | 'creative-v2' | 'group-chat';
 
 interface PanelConfig {
   label: string;
@@ -58,11 +64,20 @@ const panelConfig: Record<ChatPanelType, PanelConfig> = {
     versionBadge: '2.0',
     devBadge: true,
   },
+  'group-chat': {
+    label: '群聊模式',
+    description: '多角色自主推进对话，可配置规则、状态、记忆与大纲',
+    icon: <TeamOutlined />,
+    color: '#8b5cf6',
+    activeColor: '#a78bfa',
+    devBadge: true,
+  },
 };
 
 const colorMap: Record<ChatPanelType, string> = {
   chat: '#6366f1',
   'creative-v2': '#06b6d4',
+  'group-chat': '#8b5cf6',
 };
 
 interface Ripple {
@@ -135,11 +150,13 @@ export const CreationCenter: React.FC = () => {
   const [activePanel, setActivePanel] = useState<ChatPanelType>('chat');
   const [showChatDialog, setShowChatDialog] = useState(false);
   const [showWritingV2Dialog, setShowWritingV2Dialog] = useState(false);
+  const [showGroupChatDialog, setShowGroupChatDialog] = useState(false);
   const [selectedCharacterPath, setSelectedCharacterPath] = useState<string | undefined>(undefined);
   const [flashingPanel, setFlashingPanel] = useState<ChatPanelType | null>(null);
   const [ripples, setRipples] = useState<Record<ChatPanelType, Ripple[]>>({
     chat: [],
     'creative-v2': [],
+    'group-chat': [],
   });
   const rippleCounter = useRef(0);
   const characters = useDataStore(s => s.characters);
@@ -266,6 +283,8 @@ export const CreationCenter: React.FC = () => {
       setShowChatDialog(true);
     } else if (panel === 'creative-v2') {
       setShowWritingV2Dialog(true);
+    } else if (panel === 'group-chat') {
+      setShowGroupChatDialog(true);
     }
   }, []);
 
@@ -276,6 +295,10 @@ export const CreationCenter: React.FC = () => {
 
   const handleCloseWritingV2 = useCallback(() => {
     setShowWritingV2Dialog(false);
+  }, []);
+
+  const handleCloseGroupChat = useCallback(() => {
+    setShowGroupChatDialog(false);
   }, []);
 
   return (
@@ -386,6 +409,17 @@ export const CreationCenter: React.FC = () => {
       >
         <React.Suspense fallback={<div style={{ padding: 24 }}>加载中...</div>}>
           <WritingV2Entry />
+        </React.Suspense>
+      </FullscreenDialog>
+
+      {/* Spec: add-group-chat-mode / Task 7 —— 群聊模式第三面板 */}
+      <FullscreenDialog
+        visible={showGroupChatDialog}
+        title="群聊模式"
+        onClose={handleCloseGroupChat}
+      >
+        <React.Suspense fallback={<div style={{ padding: 24 }}>加载中...</div>}>
+          <GroupChatEntryLazy />
         </React.Suspense>
       </FullscreenDialog>
 

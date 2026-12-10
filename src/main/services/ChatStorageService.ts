@@ -13,6 +13,13 @@ interface ChatMessage {
   emotion?: string;
   /** AI 思考过程全文（Spec: reasoning-content-display-for-llamacpp / Task 2，推理后端 reasoning_content 独立通道） */
   reasoning?: string;
+  /** [2026-12-08] 角色自驱标记（Spec: add-character-self-drive）：存在表示该条为 AI 自主叙述时间轴 */
+  selfDrive?: {
+    hours: number;
+    fromStoryTime?: string;
+    segmentIndex?: number;
+    segmentTotal?: number;
+  };
 }
 
 interface ChatData {

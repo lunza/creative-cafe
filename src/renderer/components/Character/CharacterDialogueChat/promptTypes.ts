@@ -12,6 +12,8 @@ export interface CharacterInfoForPrompt {
   characterCardContent?: string;
   scenario?: string;
   mes_example?: string;
+  /** [2026-10-25] 角色卡内置初始消息：非空时并入语音画像作为角色台词证据 */
+  first_mes?: string;
   system_prompt?: string;
   creator_notes?: string;
 }

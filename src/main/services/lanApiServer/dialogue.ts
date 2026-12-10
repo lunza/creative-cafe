@@ -21,6 +21,8 @@ import { expressionService } from '../expressionService';
 import { getStorageService } from '../storageService';
 // Spec: settings-feature-optimization-report / M-18, N7（统一参数解析三级合并，FL-4 收口）
 import { resolveEngineParams } from '../../../shared/parameterResolver';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { buildChatCompletionsUrl } from '../../../shared/utils/apiUrl';
 import {
   buildPromptCore,
   buildExpressionPrompt,
@@ -39,6 +41,11 @@ import { contextManager } from '../ContextManager';
 import { chatVectorizationService } from '../ChatVectorizationService';
 import { chatLogService } from '../memory/chatLogService';
 import { tableEditParser } from '../memory/tableEditParser';
+// Spec: improve-mobile-chat-memory-parity —— 移动端叙事记忆复用桌面端构建器与写入协议
+import { buildMemoryContext } from '../memory/memoryContextBuilder';
+import { ingestNarrativeMemory } from '../memory/narrativeIngest';
+import { buildMemoryWriteInstruction } from '../../../shared/utils/narrativeMemoryProtocol';
+import { resolveMemoryMode } from './characterMemorySettings';
 // 【Phase 4 / L9 - conversation-mode-optimization-report】Token 管理：主进程精确计数服务（cl100k_base，失败自动降级字节估算）
 import { getTokenCountService } from '../TokenCountService';
 import { applyContextWindowManagement } from './contextWindowManager';
@@ -386,16 +393,35 @@ function extractReasoningFromSSELine(line: string): string {
 /**
  * 执行一轮对话：发送用户消息 → 流式生成 AI 回复 → 持久化。
  * 任何失败路径都不会写入消息存储（spec：AI 失败不写入 assistant 消息）。
+ *
+ * [2026-10-22] 新增可选 externalSignal（Spec: refactor-mobile-bedside-chat-ux / Task 6）：
+ * 客户端断开 SSE（点"停止"）时由 server 传入中止信号，本轮上游请求被中止且**不落盘**，
+ * 也不回调 onError/onDone。不传 signal 时行为与旧版完全一致。
  */
 export async function runDialogueTurn(
   characterFilePath: string,
   userContent: string,
-  handlers: DialogueStreamHandlers
+  handlers: DialogueStreamHandlers,
+  externalSignal?: AbortSignal
 ): Promise<void> {
   let bufferTail = ''; // AI 原始 SSE 缓冲（跨 chunk 行）
   let streamTimeoutId: NodeJS.Timeout | undefined;
   let connectionTimeoutId: NodeJS.Timeout | undefined;
   let controller: AbortController | undefined;
+  let externalAborted = false;
+
+  const onExternalAbort = () => {
+    externalAborted = true;
+    try {
+      controller?.abort();
+    } catch {
+      /* 已中止 */
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
   const cleanupTimers = () => {
     if (streamTimeoutId) clearTimeout(streamTimeoutId);
@@ -438,6 +464,11 @@ export async function runDialogueTurn(
 
     // ---- 3.5 加载 LAN 会话配置 + 解析选中人设（Spec: fix-android-chat-feature-parity / Task 2） ----
     const sessionConfig = await sessionConfigStore.load(characterFilePath);
+    // [Spec: improve-mobile-chat-memory-parity] 记忆设置以 PC 角色配置为真源（load 内已合并）
+    const memoryMode = resolveMemoryMode(sessionConfig);
+    const memoryAutoRecord = sessionConfig.memoryTableAutoOrganize === true;
+    const memoryWriteLevel = sessionConfig.memoryWriteLevel ?? 'lite';
+    const memoryCompactEveryTurns = sessionConfig.memoryCompactEveryTurns ?? 10;
     const cp = sessionConfig.customParameters || {};
     const personaRecord = sessionConfig.selectedPersonaId
       ? await findPersonaById(sessionConfig.selectedPersonaId)
@@ -557,7 +588,7 @@ export async function runDialogueTurn(
     systemPrompt += ragSections;
 
     // 记忆表格注入（区域 3 数据 + 区域 4 编辑指令；Spec: fix-android-chat-feature-parity / Task 4）
-    if (sessionConfig.memoryTableEnabled) {
+    if (memoryMode === 'table') {
       try {
         const tableResult = chatLogService.getTableData(charName);
         const tableMarkdown = buildMemoryTableMarkdown(tableResult);
@@ -588,6 +619,28 @@ export async function runDialogueTurn(
       }
     }
 
+    // [Spec: improve-mobile-chat-memory-parity] 叙事记忆注入：复用桌面端预算化构建器，
+    // 输出结构与桌面端 promptAssembly 的 <reference_materials readonly type="memory"> 一致。
+    if (memoryMode === 'narrative') {
+      try {
+        const narrative = buildMemoryContext(charName, {
+          maxContextTokens: sessionConfig.maxContextTokens,
+        });
+        if (narrative.text && narrative.text.trim()) {
+          systemPrompt += `\n\n<reference_materials readonly type="memory">`
+            + `\n（以下为已记录的叙事记忆，只读参考——不要逐字引用或复述，用它保证角色关系与事实的一致性）`
+            + `\n${narrative.text}`
+            + `\n</reference_materials>`;
+          console.log(`[LanDialogue] 叙事记忆注入: tokens=${narrative.tokens}/${narrative.budget}, events=${narrative.includedEvents}, arcs=${narrative.includedArcs}, facts=${narrative.includedFacts}`);
+        }
+      } catch (error) {
+        console.warn('[LanDialogue] 叙事记忆注入失败（跳过，不阻塞对话）:', error);
+      }
+      if (memoryAutoRecord) {
+        systemPrompt += '\n\n' + buildMemoryWriteInstruction(memoryWriteLevel);
+      }
+    }
+
     // 字数下限约束（对齐桌面端默认 300；<=0 不注入）
     const minResponseChars = cp.min_response_chars ?? 300;
     if (minResponseChars > 0) {
@@ -601,7 +654,8 @@ export async function runDialogueTurn(
     // 辅助模式提示词（Spec: fix-android-chat-parity-v3；对齐桌面端 AssistModeProvider）
     const assistModeEnabled = cp.assist_mode === true;
     if (assistModeEnabled) {
-      systemPrompt += buildAssistModePrompt(charName);
+      // [2026-12-07] 传入用户名：选项必须以用户第一人称书写，不能变成角色台词
+      systemPrompt += buildAssistModePrompt(charName, personaName);
     }
 
     // 标签输出提醒（对齐桌面端 hooks：注入到最后一条 user 消息末尾，
@@ -610,7 +664,7 @@ export async function runDialogueTurn(
     if (messagesToSend.length > 0) {
       const reminderParts: string[] = ['\n\n【系统提醒】请在回复正文末尾严格按格式输出 <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>> 标签。'];
       if (assistModeEnabled) {
-        reminderParts.push('并在表情标签之前输出 <<<SUGGESTED_OPTIONS>>> 选项块（3个选项，含 <<<END_OPTIONS>>> 结束标记）。');
+        reminderParts.push('并在表情标签之前输出 <<<SUGGESTED_OPTIONS>>> 选项块（3个选项，必须以用户第一人称写，不能替角色说话，含 <<<END_OPTIONS>>> 结束标记）。');
       }
       const tagReminder = reminderParts.join('');
       let lastUserIdx = -1;
@@ -635,9 +689,8 @@ export async function runDialogueTurn(
       handlers.onError({ code: 'AI_NOT_CONFIGURED', message: `无效的 API URL: ${engine.api_url}` });
       return;
     }
-    const apiUrl = baseUrl.endsWith('/v1/chat/completions') || baseUrl.endsWith('/v1/completions')
-      ? baseUrl
-      : `${baseUrl}/v1/chat/completions`;
+    // [2026-11-29] 原实现只识别已含端点的地址，`.../proxy/v1` 会拼成 `/v1/v1/chat/completions`（404）
+    const apiUrl = buildChatCompletionsUrl(baseUrl);
 
     // 【重点标记 - FL-4 引擎级采样字段不消费修复 + M-18/N7 统一参数解析】
     // 此前仅消费会话级 customParameters（cp.*），引擎配置的 frequency_penalty /
@@ -734,6 +787,8 @@ export async function runDialogueTurn(
 
     // ---- 6. 流式调用（超时策略对齐主进程 aiHandlers） ----
     controller = new AbortController();
+    // 外部已请求停止（或客户端已断开）：不再发起上游请求
+    if (externalAborted) controller.abort();
     const connectionTimeout = typeof engine.connection_timeout === 'number' ? engine.connection_timeout : 120000;
     const requestTimeout = typeof engine.request_timeout === 'number' ? engine.request_timeout : 300000;
     if (connectionTimeout > 0) {
@@ -854,7 +909,7 @@ export async function runDialogueTurn(
 
     // ---- 8.5 记忆表格编辑指令：剥离 → 解析 → 执行（Spec Task 4；失败忽略不中断） ----
     let tableEditResult: { executed: number; errors: string[] } | null = null;
-    if (sessionConfig.memoryTableEnabled) {
+    if (memoryMode === 'table') {
       try {
         const extracted = extractTableEdit(finalContent);
         if (extracted.matched) {
@@ -875,6 +930,51 @@ export async function runDialogueTurn(
         }
       } catch (error) {
         console.warn('[LanDialogue] 表格编辑指令处理异常（忽略）:', error);
+      }
+    }
+
+    // ---- 8.6 叙事记忆写入（Spec: improve-mobile-chat-memory-parity） ----
+    // 与桌面端一致：先剥离 <memoryEdit> 再落盘；未按协议输出时写一条低优先级兜底事件。
+    if (memoryMode === 'narrative' && memoryAutoRecord) {
+      const memoryTurn = contextMessages.filter(m => m.role === 'user').length;
+      const memoryMatch = finalContent.match(/<memoryEdit[^>]*>([\s\S]*?)<\/memoryEdit>/i);
+      try {
+        if (memoryMatch) {
+          finalContent = finalContent
+            .replace(/<memoryEdit[^>]*>[\s\S]*?<\/memoryEdit>/gi, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+          const result = ingestNarrativeMemory(
+            charName,
+            memoryTurn,
+            memoryMatch[1],
+            memoryWriteLevel,
+            memoryCompactEveryTurns
+          );
+          console.log(
+            `[LanDialogue] 叙事记忆写入: success=${result.success}, events+${result.insertedEvents}, facts+${result.upsertedFacts}, skipped=${result.skipped}`
+          );
+        } else {
+          const fallbackText = finalContent
+            .replace(/\s+/g, ' ')
+            .replace(/^[*"'“「]+|[*"'”」]+$/g, '')
+            .trim();
+          if (fallbackText.length >= 10) {
+            const summary = `本轮：${fallbackText.slice(0, 80)}`;
+            const result = ingestNarrativeMemory(
+              charName,
+              memoryTurn,
+              JSON.stringify({ events: [{ summary, importance: 0 }] }),
+              'lite',
+              memoryCompactEveryTurns
+            );
+            console.log(
+              `[LanDialogue] 叙事记忆兜底写入: success=${result.success}, events+${result.insertedEvents}`
+            );
+          }
+        }
+      } catch (error) {
+        console.warn('[LanDialogue] 叙事记忆写入失败（忽略，不阻塞对话）:', error);
       }
     }
 
@@ -944,6 +1044,11 @@ export async function runDialogueTurn(
       ...(reasoningFull ? { reasoning: reasoningFull } : {}),
     });
   } catch (error) {
+    // 客户端主动停止：本轮不落盘、不回调（Spec Task 6）
+    if (externalAborted) {
+      console.log('[LanDialogue] 客户端中止生成，本轮不写入历史');
+      return;
+    }
     const isAbort = error instanceof Error && error.name === 'AbortError';
     const message = isAbort
       ? 'AI 请求超时（连接或响应超时，可在服务端引擎设置中调整）'
@@ -951,6 +1056,9 @@ export async function runDialogueTurn(
     handlers.onError({ code: isAbort ? 'AI_TIMEOUT' : 'AI_REQUEST_FAILED', message });
   } finally {
     cleanupTimers();
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
     try { controller?.abort(); } catch { /* 已完成/已中止时忽略 */ }
   }
 }

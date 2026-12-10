@@ -31,6 +31,15 @@ import type {
 import type { VectorDefaults } from '../renderer/types/vectorConfig';
 import type { ForbiddenWordsConfig } from './types/forbiddenWords';
 import { DEFAULT_FORBIDDEN_WORDS_CONFIG, DEFAULT_ENFORCEMENT, DEFAULT_REPLACEMENT_TEXT, DEFAULT_MAX_RETRIES } from './types/forbiddenWords';
+// [2026-10-29] Spec: build-human-style-sample-calibration / Task 1（人类表达基线设置默认值）
+import type { HumanStyleConfig } from './types/humanStyle';
+import { HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS } from './types/humanStyle';
+
+/** 人类表达基线默认配置（采集默认开、样本预算 6000） */
+export const DEFAULT_HUMAN_STYLE_CONFIG: HumanStyleConfig = {
+  collectEnabled: true,
+  sampleBudgetChars: HUMAN_STYLE_DEFAULT_SAMPLE_BUDGET_CHARS,
+};
 
 /** 引擎级默认参数（全仓唯一定义，所有 UI 层/保存映射层/服务消费层引用必须指向这里） */
 export const DEFAULT_ENGINE_PARAMS = {
@@ -42,6 +51,14 @@ export const DEFAULT_ENGINE_PARAMS = {
   connectionTimeout: 120000,
   /** 请求超时（毫秒）：整体请求完成 */
   requestTimeout: 300000,
+  /**
+   * 模型真实上下文窗口（token）。
+   *
+   * [2026-11-10] 跑团上下文预算以它为准（`context_window − max_tokens`），不再用固定的
+   * 4000 / 12000。**必须与本地 / 云端模型的实际窗口一致**：改模型或改量化版本时同步调整，
+   * 否则会误判可容纳的上下文（填小 → 无谓裁剪；填大 → 服务端截断）。
+   */
+  contextWindow: 32768,
   /** 默认 api_url（本地 llama.cpp 服务） */
   apiBaseUrl: 'http://127.0.0.1:5000',
 } as const;
@@ -97,6 +114,8 @@ export function buildDefaultEngine(): AIEngineSetting {
     useAgent: false,
     connection_timeout: DEFAULT_ENGINE_PARAMS.connectionTimeout,
     request_timeout: DEFAULT_ENGINE_PARAMS.requestTimeout,
+    // [2026-11-10] 模型上下文窗口：跑团上下文预算以它为准（见 DEFAULT_ENGINE_PARAMS.contextWindow）
+    context_window: DEFAULT_ENGINE_PARAMS.contextWindow,
     api_key_transmission: 'header'
   };
 }
@@ -161,6 +180,14 @@ export const DEFAULT_SD_WEBUI_CONFIG: SDWebuiConfig = {
   nlPromptTemplate: 'A portrait of a character. {traits} The character has {emotion}, looking at the viewer. High quality, detailed.',
   txt2imgWidth: 1024,
   txt2imgHeight: 1024,
+  // [2026-10-23] qwen-image-2.1 专用模块名。留空表示使用服务端常量默认值
+  // （QWEN21_DEFAULT_TEXT_ENCODER / QWEN21_DEFAULT_VAE），仅在微调权重改名时需要填写。
+  qwen21TextEncoder: '',
+  qwen21Vae: '',
+  // [2026-11-13] MiniMax-H3-Image ComfyUI 后端地址默认值（Spec: integrate-minimax-h3-and-anima-image-models / Task 4.1）。
+  // animaCheckpoint 不写入默认值：留 undefined 表示由主进程使用内置缺省底模
+  // （molKeunMix_anima38B_denoiser-only-bf16.safetensors）。
+  minimaxComfyUrl: 'http://127.0.0.1:8188',
   selectedLoras: [],
   // 【Hires.fix】默认开启修复与放大，4x-AnimeSharp 放大器
   hrFixEnabled: true,
@@ -178,6 +205,12 @@ export const DEFAULT_SD_WEBUI_CONFIG: SDWebuiConfig = {
   // 【重点标记 - img2img 高清模式（2026-07-29）】
   // Forge Neo img2img 不支持 Hires.fix，通过两种替代方案实现高清修复
   img2imgHiresMode: 'two-step',
+  // [2026-10-30] 角色一致性默认值（Spec: implement-sdxl-character-consistency-pipeline / Task 5）
+  // [2026-10-31] 不含场景预设：预设按生成功能（弹窗 mode）内置，见 AssetGenerateModal
+  // 的 getConsistencyPresetDefaultForMode()，不再作为全局设置项。
+  // [2026-10-31] 也不含 enable 开关：实测开启后画风 / 颜色 / 人物相似度反而下降，
+  // 一致性统一为「默认关闭、生成弹窗内手动开启」。
+  consistencyWeight: 0.7,
 };
 
 /**
@@ -350,6 +383,9 @@ export function buildDefaultSetting(): DefaultSetting {
       // 数值状态可选衰减：每轮 AI 更新后各数值向角色卡默认值回归 step 点（默认关闭）
       stateDecay: { enabled: false, step: 2 },
     },
+    // [2026-10-29] Spec: build-human-style-sample-calibration / Task 1
+    // 人类表达基线：仅采集与分析相关配置；本期不注入对话提示词。
+    humanStyle: { ...DEFAULT_HUMAN_STYLE_CONFIG },
     webSearch: { ...DEFAULT_WEB_SEARCH_CONFIG },
     // 主进程实存键：__USER_DATA__ 占位符（消费方读取时解析）
     characterPath: '__USER_DATA__/data/characters',

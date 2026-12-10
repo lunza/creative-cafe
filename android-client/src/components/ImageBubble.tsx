@@ -25,6 +25,12 @@ import { useAppStore } from '../store';
 import { themeOf, type Palette } from '../theme';
 import type { ImageAttachment } from '../types';
 
+/**
+ * [2026-12-08] 骨架期占位宽高比（宽/高，与 RN `aspectRatio` 语义一致）= 3:4 竖图。
+ * 对齐服务端默认出图尺寸 768×1024，加载完成前后高度基本一致，避免列表纵向跳动。
+ */
+const PLACEHOLDER_ASPECT_RATIO = 0.75;
+
 interface Props {
   baseUrl: string;
   characterId: string;
@@ -56,8 +62,8 @@ export function ImageBubble({
   const [fullscreen, setFullscreen] = useState(false);
   /** 图片加载完成前显示骨架 */
   const [loaded, setLoaded] = useState(false);
-  /** 当前展示项的实际宽高比（骨架期给保守高度） */
-  const [ratio, setRatio] = useState<number>(1);
+  /** 当前展示项的实际宽高比（骨架期用保守常量占位，避免高度骤变） */
+  const [ratio, setRatio] = useState<number>(PLACEHOLDER_ASPECT_RATIO);
   /** 淡入动画 */
   const fadeAnim = useRef(new Animated.Value(0)).current;
   /** 骨架脉冲动画 */
@@ -79,7 +85,7 @@ export function ImageBubble({
     setViewIndex(attachment?.currentIndex ?? -1);
     setLoaded(false);
     fadeAnim.setValue(0);
-    setRatio(1);
+    setRatio(PLACEHOLDER_ASPECT_RATIO);
   }, [attachment?.currentIndex, attachment?.history.length, fadeAnim]);
 
   const item = useMemo(() => {
@@ -138,24 +144,19 @@ export function ImageBubble({
   const url = conversationImageUrl(baseUrl, characterId, item.assetId);
   const idx = viewIndex >= 0 && viewIndex < attachment!.history.length ? viewIndex : attachment!.currentIndex;
   const total = attachment!.history.length;
-  // 尺寸策略：限宽 = maxImageWidth；限高（纵向长图压缩到气泡可用高度 60%）
+  // 尺寸策略：限宽 = maxImageWidth；高度统一由 aspectRatio 控制（纵向图收窄宽度以限制高度）
   const availableW = maxImageWidth;
-  const maxH = availableW * 1.4;
-  const imgW = ratio >= 1 ? availableW : Math.max(120, availableW * ratio);
-  const imgH = ratio >= 1 ? Math.min(availableW, maxH) : availableW;
-  // 未加载前给方形骨架位，加载后按真实比例过渡
-  const displayW = loaded || ratio > 0 ? imgW : availableW;
-  const displayH = loaded || /* placeholder */ true ? (loaded ? imgH : availableW * 0.8) : availableW;
+  const imgW = Math.min(availableW, ratio >= 1 ? availableW : Math.max(120, availableW * ratio));
 
   return (
     <View style={styles.wrap}>
-      {/* 骨架（未加载完成时） */}
+      {/* 骨架（未加载完成时）：与图片盒同宽同比例，加载完成前后不产生纵向跳动 */}
       {!loaded && (
         <Animated.View
           style={[
             styles.skeletonBlock,
             styles.skeletonOverlay,
-            { opacity: pulseAnim, width: availableW, height: availableW * 0.8 },
+            { opacity: pulseAnim, width: imgW, aspectRatio: ratio },
           ]}
         />
       )}
@@ -166,12 +167,14 @@ export function ImageBubble({
           style={[
             styles.image,
             {
-              width: Math.min(displayW, availableW),
+              width: imgW,
               aspectRatio: ratio,
               opacity: fadeAnim,
             },
           ]}
           resizeMode="cover"
+          // [2026-12-08] Android 原生渐进式解码：先出低清再补全，降低大图一次性解码的掉帧
+          progressiveRenderingEnabled
           onLoad={e => {
             const { width: w, height: h } = e.nativeEvent.source;
             if (w && h) {

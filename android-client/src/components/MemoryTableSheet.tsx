@@ -92,7 +92,7 @@ export function MemoryTableSheet({ visible, onDismiss, baseUrl, characterId }: P
           </View>
         ) : !table?.enabled ? (
           <View style={styles.center}>
-            <Text style={styles.centerText}>记忆表格未启用（可在会话配置中开启）</Text>
+            <Text style={styles.centerText}>记忆表格未启用（可在电脑端角色配置中开启）</Text>
           </View>
         ) : table.sheets.length === 0 ? (
           <View style={styles.center}>
@@ -112,31 +112,40 @@ export function MemoryTableSheet({ visible, onDismiss, baseUrl, characterId }: P
             {table.sheetDescriptions?.[sheet] ? (
               <RNText style={styles.desc}>{table.sheetDescriptions[sheet]}</RNText>
             ) : null}
-            <ScrollView horizontal style={styles.tableScroll} contentContainerStyle={styles.tableContent}>
-              <View>
-                <View style={styles.row}>
-                  {headers.map((h, i) => (
-                    <View key={i} style={styles.cellHeader}>
-                      <RNText style={styles.cellHeaderText}>{h}</RNText>
-                    </View>
-                  ))}
+            {/* [2026-10-23] 表格改为「外层纵向 + 内层横向」双 ScrollView：
+                此前只有横向滚动，行数多时表格被 maxHeight 裁掉且无法上下滚动（显示不全） */}
+            <ScrollView
+              style={styles.tableVScroll}
+              contentContainerStyle={styles.tableVContent}
+              nestedScrollEnabled
+              showsVerticalScrollIndicator
+            >
+              <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={styles.tableContent}>
+                <View>
+                  <View style={styles.row}>
+                    {headers.map((h, i) => (
+                      <View key={i} style={styles.cellHeader}>
+                        <RNText style={styles.cellHeaderText}>{h}</RNText>
+                      </View>
+                    ))}
+                  </View>
+                  {rows.length === 0 ? (
+                    <RNText style={styles.emptyRow}>（空表）</RNText>
+                  ) : (
+                    rows.map((row, ri) => (
+                      <View key={ri} style={[styles.row, ri % 2 === 1 && styles.rowAlt]}>
+                        {headers.map((_h, ci) => (
+                          <View key={ci} style={styles.cell}>
+                            <RNText style={styles.cellText}>
+                              {row[ci] !== undefined && row[ci] !== null ? String(row[ci]) : ''}
+                            </RNText>
+                          </View>
+                        ))}
+                      </View>
+                    ))
+                  )}
                 </View>
-                {rows.length === 0 ? (
-                  <RNText style={styles.emptyRow}>（空表）</RNText>
-                ) : (
-                  rows.map((row, ri) => (
-                    <View key={ri} style={[styles.row, ri % 2 === 1 && styles.rowAlt]}>
-                      {headers.map((_h, ci) => (
-                        <View key={ci} style={styles.cell}>
-                          <RNText style={styles.cellText}>
-                            {row[ci] !== undefined && row[ci] !== null ? String(row[ci]) : ''}
-                          </RNText>
-                        </View>
-                      ))}
-                    </View>
-                  ))
-                )}
-              </View>
+              </ScrollView>
             </ScrollView>
           </>
         )}
@@ -154,7 +163,8 @@ function createStyles(p: Palette) {
       right: 0,
       bottom: 0,
       maxHeight: '80%',
-      backgroundColor: p.glassBg,
+      // [2026-10-23] 弹层一律用不透明底，避免背后聊天正文透上来造成「文字重叠」
+      backgroundColor: p.surface,
       borderTopLeftRadius: 24,
       borderTopRightRadius: 24,
       paddingTop: 8,
@@ -180,7 +190,9 @@ function createStyles(p: Palette) {
     segment: { marginHorizontal: 16, marginBottom: 4 },
     desc: { color: p.onSurfaceVariant, fontSize: 12, marginHorizontal: 16, marginTop: 6 },
 
-    tableScroll: { maxHeight: 420, marginHorizontal: 12, marginBottom: 8 },
+    // [2026-10-23] 外层纵向滚动容器（flexShrink 保证在 maxHeight 80% 内被压缩而非溢出）
+    tableVScroll: { maxHeight: 420, flexShrink: 1, marginHorizontal: 12, marginBottom: 8 },
+    tableVContent: { paddingVertical: 4 },
     tableContent: { padding: 4 },
     row: { flexDirection: 'row' },
     rowAlt: { backgroundColor: p.surfaceVariant },

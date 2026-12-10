@@ -24,6 +24,7 @@ import { chatLogService } from '../../../services/memory/chatLogService';
 import { memoryTableStore } from '../../../services/memory/MemoryTableStore';
 import { getUserDataPath } from '../../../utils/appPath';
 import { wrapHandler } from '../utils/wrapHandler';
+import { clearConversationMemory } from '../../../services/memory/conversationMemoryCleaner';
 
 export function registerMemoryTableHandlers(): void {
   // ========== 表格文件 CRUD ==========
@@ -111,6 +112,21 @@ export function registerMemoryTableHandlers(): void {
   });
 
   // ========== 表格数据整体读写 ==========
+
+  /**
+   * [2026-12-07] 清空对话时一并清空对话范围记忆（记忆表格 + 叙事记忆）。
+   * 与 `memory:clearTableData` 分开：后者仅清表格，本通道用于「清空对话」整体语义。
+   */
+  ipcMain.handle(
+    'memory:clearConversation',
+    wrapHandler(async (_event: IpcMainInvokeEvent, chatId: string) => {
+      const result = clearConversationMemory(chatId);
+      console.log(
+        `[IPC] memory:clearConversation chatId=${chatId}, table=${result.tableCleared}, narrative=${result.narrativeCleared}`
+      );
+      return result;
+    })
+  );
 
   /**
    * 清理表格数据（删除表格JSON文件并重置进度）

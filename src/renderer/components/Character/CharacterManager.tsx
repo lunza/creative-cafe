@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Modal, message } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { useDataStore } from '../../stores/dataStore';
 import { useUIStore } from '../../stores/uiStore';
 import { useSettingStore } from '../../stores/settingStore';
 import { useLogStore } from '../../stores/logStore';
-import { useWorldBookStore } from '../../stores/worldBookStore';
 import { UnifiedChatDialog } from '../Chat/UnifiedChatDialog';
 import CharacterCardGenerateModal from './CharacterCardGenerateModal';
 import CharacterListView, { type CharacterListItem } from './CharacterListView';
@@ -45,8 +46,6 @@ import './CharacterManager.css';
  *    替换原先的内联箭头函数，避免每次渲染创建新引用导致子组件 memo 失效）。
  *  - `CharacterListView` 已在自身文件末尾 `export default React.memo(...)`，
  *    列表项层级 memo 已就绪。
- *  - 传给 `CharacterEditModal` 的 `worldBooks` 映射数组已 `useMemo` 化
- *    （`worldBookOptions`），避免每次渲染产生新数组引用。
  *  - `CharacterManager` 自身以 `React.memo` 导出，减少父级无关重渲染传播。
  *
  * 【后续建议（超出本任务范围）】
@@ -78,12 +77,17 @@ export interface Character {
 const CharacterManager: React.FC = () => {
   const characters = useDataStore(s => s.characters);
   const loading = useDataStore(s => s.loading);
-  const fetchCharacters = useDataStore(s => s.fetchCharacters);
-  const worldBooks = useWorldBookStore(s => s.worldBooks);
-  const fetchWorldBooks = useWorldBookStore(s => s.fetchWorldBooks);
+  const fetchCharactersRaw = useDataStore(s => s.fetchCharacters);
+  const invalidateCharacters = useDataStore(s => s.invalidateCharacters);
+  // [2026-11-10] 列表已改为 cache-first（见 utils/swrCache.ts）：本组件里每一处
+  // fetchCharacters() 都紧跟一次「新建 / 导入 / 编辑保存 / 删除」，语义是「拿最新列表」。
+  // 在这里先失效缓存，等价于强制回源，避免删完角色还先看到旧列表。
+  const fetchCharacters = useCallback((options?: { force?: boolean }) => {
+    invalidateCharacters();
+    return fetchCharactersRaw(options);
+  }, [invalidateCharacters, fetchCharactersRaw]);
   const appTheme = useUIStore(s => s.theme);
   const setting = useSettingStore(s => s.setting);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
   const saveSetting = useSettingStore(s => s.saveSetting);
   const addLog = useLogStore(s => s.addLog);
 
@@ -95,7 +99,6 @@ const CharacterManager: React.FC = () => {
   const [originalValues, setOriginalValues] = useState<any>({});
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
   const [uploadedImageName, setUploadedImageName] = useState<string>('');
-  const [worldBookRelations, setWorldBookRelations] = useState<any[]>([]);
 
   // Test chat / AI-generate modals.
   const [isTestChatOpen, setIsTestChatOpen] = useState<boolean>(false);
@@ -125,9 +128,7 @@ const CharacterManager: React.FC = () => {
     return null;
   }, [setting]);
 
-  useEffect(() => {
-    fetchSetting();
-  }, [fetchSetting]);
+  // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
 
   useEffect(() => {
     const getCharacterDir = async () => {
@@ -231,25 +232,12 @@ const CharacterManager: React.FC = () => {
         setUploadedImageName('');
       }
 
-      await fetchWorldBooks();
-
-      const relationsResult = await window.electronAPI.character.getWorldBookRelations(record.path);
-      const existingRelations = (relationsResult || []).map((rel: any) => ({
-        characterId: record.path,
-        worldBookPath: rel.worldBookPath,
-        worldBookName: worldBooks.find(wb => wb.path === rel.worldBookPath)?.name || rel.worldBookPath,
-        enabled: rel.enabled !== false,
-        priority: rel.priority || 5,
-        filterTags: rel.filterTags || []
-      }));
-      setWorldBookRelations(existingRelations);
-
       setIsEditModalOpen(true);
     } catch (error) {
       addLog(`[Character] 读取角色卡失败: ${record.path}`, 'error');
       message.error('读取角色卡失败');
     }
-  }, [addLog, fetchWorldBooks, worldBooks]);
+  }, [addLog]);
 
   const handleCreateCharacter = useCallback(() => {
     addLog('[Character] 创建新角色卡');
@@ -291,7 +279,6 @@ const CharacterManager: React.FC = () => {
       post_history_instructions: ''
     });
     setOriginalValues({});
-    setWorldBookRelations([]);
     setIsEditModalOpen(true);
   }, [addLog]);
 
@@ -443,13 +430,6 @@ const CharacterManager: React.FC = () => {
     }
   }, [setting, stateTemplate, saveSetting, addLog]);
 
-  // SubTask 9.2: worldBooks 映射数组 memo 化，避免每次渲染产生新数组引用
-  // 触发 CharacterEditModal 不必要的重渲染。
-  const worldBookOptions = useMemo(
-    () => worldBooks.map(wb => ({ path: wb.path, name: wb.name })),
-    [worldBooks]
-  );
-
   /**
    * Called by CharacterEditModal after a successful save. `savedPath` is the
    * path of the saved card (existing-card edit) or `null` for newly-created
@@ -502,9 +482,6 @@ const CharacterManager: React.FC = () => {
         setOriginalValues={setOriginalValues}
         setEditingItem={setEditingItem}
         setEditingContent={setEditingContent}
-        worldBookRelations={worldBookRelations}
-        setWorldBookRelations={setWorldBookRelations}
-        worldBooks={worldBookOptions}
         uploadedImage={uploadedImage}
         setUploadedImage={setUploadedImage}
         uploadedImageName={uploadedImageName}

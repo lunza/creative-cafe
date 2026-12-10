@@ -122,9 +122,17 @@ export function defaultValuesFrom(defs: CharacterStateDef[]): Record<string, num
  *
  * 规则：
  * - kind=neutral 或 aiValues 缺失 → 角色卡默认值
- * - 任一已知键的偏移（aiValue - defaultValue）超出该 kind 的偏移范围
+ * - 任一**可移动**键的偏移（aiValue - defaultValue）超出该 kind 的偏移范围
  *   → 整体回退角色卡默认值（不部分采纳，防止 AI 输出半可信）
- * - 越界绝对值先 clamp 到 [-100,100] 再算偏移
+ * - 越界绝对值先 clamp 到该 def 的 [min,max] 再算偏移
+ *
+ * [2026-10-24 修复] 「不可移动键」不再触发整体回退。
+ * 回归根因：旧实现要求**每个键**都落在偏移区间内，但绝对型数值的默认值常常
+ * 已顶在 min/max 边界（如理智值 default=200/max=200、受孕程度 default=0/min=0），
+ * 该方向上物理上无法产生 +10~+30 或 -10~-30 的偏移 → 任一此类键存在时，
+ * conflict/compatible 100% 整体回退默认值，表现为「弹窗里选了人设但数值毫无变化」。
+ * 现改为：先算该键的可实现偏移窗口 [lo, hi]（规则区间 ∩ 数值范围余量），
+ * lo > hi 说明此键在所需方向上不可移动 → 跳过该键（保留默认值），不影响其他键。
  *
  * @param defs 角色状态定义列表
  * @param kind 人设匹配类型
@@ -145,10 +153,16 @@ export function validateMatchedInitialValues(
   for (const def of defs) {
     const raw = aiValues[def.key];
     if (raw === undefined || raw === null || !Number.isFinite(raw)) continue;
-    const value = clampStateValue(raw, getScale(def));
-    const offset = value - defaults[def.key];
+    const scale = getScale(def);
+    const base = defaults[def.key];
+    // 该键在规则要求的方向上是否还有移动余量（默认值可能已顶在 min/max 边界）
+    const lo = Math.max(rule.min, scale.min - base);
+    const hi = Math.min(rule.max, scale.max - base);
+    if (lo > hi) continue; // 不可移动 → 保留默认值（不参与整体回退判定）
+    const value = clampStateValue(raw, scale);
+    const offset = value - base;
     if (offset < rule.min || offset > rule.max) {
-      // 任一键越界 → 整体回退默认值
+      // 可移动键越界 → 整体回退默认值
       return defaults;
     }
     result[def.key] = value;

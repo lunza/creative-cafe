@@ -9,7 +9,9 @@
  *  3. 响应式：小屏幕下隐藏"创建时间"列
  */
 import React, { useMemo } from 'react';
-import { Table, Switch, Button, Tag, Empty, Modal, Space } from 'antd';
+import { Table, Switch, Button, Tag, Empty, Space } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { Grid } from 'antd';
 import { PlusOutlined, MessageOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';

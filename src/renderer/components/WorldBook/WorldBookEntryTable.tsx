@@ -1,5 +1,7 @@
 import React, { memo, useMemo, useCallback, useState, useRef, useEffect } from 'react';
-import { Modal, Input, Button, Tag, Card, Pagination, Select, message, Tooltip, Checkbox } from 'antd';
+import { Input, Button, Tag, Card, Pagination, Select, message, Tooltip, Checkbox } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   PlusOutlined,
   EditOutlined,

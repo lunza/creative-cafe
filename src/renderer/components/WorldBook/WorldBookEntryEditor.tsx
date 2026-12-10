@@ -1,5 +1,7 @@
 import React, { memo, useCallback, useState } from 'react';
-import { Modal, Input, Select, Switch, Space, Button, message } from 'antd';
+import { Input, Select, Switch, Space, Button, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   TranslationOutlined,
   EditOutlined,

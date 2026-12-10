@@ -8,7 +8,9 @@
  *  4. 提交时显示 loading 状态，成功后由父组件关闭模态窗口
  */
 import React, { useState, useEffect } from 'react';
-import { Modal, Form, Input, Select } from 'antd';
+import { Form, Input, Select } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import type { AgentConfig } from '@shared/types';
 
 /** 创建智能体的 payload 类型 */

@@ -12,6 +12,7 @@ import {
   buildStyleAvoidancePrompt,
   buildCreativeRotationPrompt,
   hashString,
+  endsWithQuestion,
   CREATIVE_ROTATION_POOL,
   STYLE_FINGERPRINT_WINDOW,
 } from '../styleFingerprint';
@@ -84,6 +85,35 @@ describe('buildStyleAvoidancePrompt', () => {
     const prompt = buildStyleAvoidancePrompt(extractStyleFingerprint(replies));
     expect(prompt).toContain('微微一笑');
     expect(prompt).toContain('用过多次');
+  });
+
+  it('连续问句收尾触发收尾规避（最近 3 条中 ≥2 条）', () => {
+    const replies = [
+      '“你喜欢这个吗？”',
+      '她点了点头，把杯子放下。',
+      '“不需要对我这么客气吗？”',
+    ];
+    const prompt = buildStyleAvoidancePrompt(extractStyleFingerprint(replies));
+    expect(prompt).toContain('问句结尾');
+    expect(prompt).toContain('不要再用问句收尾');
+  });
+
+  it('仅一条问句收尾不触发收尾规避', () => {
+    const replies = [
+      '“你喜欢这个吗？”',
+      '她点了点头。',
+      '窗外的雨停了。',
+    ];
+    const prompt = buildStyleAvoidancePrompt(extractStyleFingerprint(replies));
+    expect(prompt).not.toContain('问句结尾');
+  });
+
+  it('问句收尾判定容忍引号、省略号与括号', () => {
+    expect(endsWithQuestion('“不需要对我这么客气吗？”')).toBe(true);
+    expect(endsWithQuestion('“……会怎样呢？”')).toBe(true);
+    expect(endsWithQuestion('（她真的这么想吗？）')).toBe(true);
+    expect(endsWithQuestion('她转身离开了。')).toBe(false);
+    expect(endsWithQuestion('')).toBe(false);
   });
 
   it('无重复信号返回空串', () => {

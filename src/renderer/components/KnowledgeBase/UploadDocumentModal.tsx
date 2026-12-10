@@ -6,10 +6,9 @@
  * - 已处理文档列表（含批量删除/详情查看/分块预览 Modal）
  */
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import {
-  Button, Card, Space, Tag, Progress, Table, Popconfirm, Alert,
-  Descriptions, Modal, Typography, message,
-} from 'antd';
+import { Button, Card, Space, Tag, Progress, Table, Popconfirm, Alert, Descriptions, Typography, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   CloudUploadOutlined, FileTextOutlined, InfoCircleOutlined,
   DeleteOutlined,

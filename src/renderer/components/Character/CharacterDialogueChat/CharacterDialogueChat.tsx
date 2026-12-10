@@ -19,6 +19,7 @@
 import React from 'react';
 import ChatModal from './ChatModal';
 import FirstRoundPersonaModal from './FirstRoundPersonaModal';
+import { shouldGenerateFirstMessage } from './firstMessagePrompts';
 import { useCharacterDialogueChat } from './CharacterDialogueChat.hooks';
 import { useImageGeneration } from './useImageGeneration';
 import { useChatExport } from './useChatExport';
@@ -93,6 +94,10 @@ const CharacterDialogueChat: React.FC<CharacterDialogueChatProps> = ({
         characterName={characterInfo.characterCardName}
         busy={chat.firstRoundInitBusy}
         error={chat.firstRoundInitError}
+        // [2026-10-27 修复] 人设列表未加载完时禁用选项，避免「只能选通用 user」被误选
+        loading={chat.personasLoading}
+        // [2026-10-25] 角色卡无初始消息时，提示用户选择人设后会自动生成开场白
+        needsFirstMessage={shouldGenerateFirstMessage(characterInfo.first_mes)}
         onSelectPersona={chat.handleFirstRoundPersonaSelected}
       />
     </>

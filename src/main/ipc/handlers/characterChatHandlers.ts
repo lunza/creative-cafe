@@ -7,6 +7,8 @@ import { versionLinkerService } from '../../services/VersionLinkerService';
 // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格快照读改道 SQLite
 import { memoryTableStore } from '../../services/memory/MemoryTableStore';
 import type { CharacterTraitItem } from '../../../shared/types/characterTrait.types';
+// [2026-10-29] Spec: build-human-style-sample-calibration / Task 6（对话保存时采集人类表达样本）
+import { humanStyleService } from '../../services/humanStyle/humanStyleService';
 
 function getCharacterTestChat(creativeId: string, characterCardId: string): TestChatData | null {
   return chatStorageService.getTestChat(creativeId, characterCardId);
@@ -85,6 +87,20 @@ async function saveCharacterTestChat(
 
   // 返回最新保存的对话（与 saveTestChat 返回值一致）
   const saved = await chatStorageService.getTestChat(creativeId, characterCardId);
+
+  // [2026-10-29] Spec: build-human-style-sample-calibration / Task 6
+  // 采集用户真实消息为人类表达样本。失败只记日志，不影响保存结果与返回值。
+  // （humanStyleService 只依赖 ChatStorageService，不反向依赖本 handler，无循环依赖）
+  try {
+    await humanStyleService.collectFromChat(
+      messages,
+      `${creativeId}::${characterCardId}`,
+      characterCardName
+    );
+  } catch (error) {
+    console.error('[saveCharacterTestChat] humanStyle 采集失败:', error);
+  }
+
   return saved ?? {
     id: `test-chat-${Date.now()}`,
     creativeId,

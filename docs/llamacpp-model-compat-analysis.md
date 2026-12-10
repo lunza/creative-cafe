@@ -160,6 +160,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | Qwen3.6 / Ornith（thinking 型） | 保留思考：`--reasoning on --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 1.5`；不想思考则 `--reasoning off` + 0.7/0.8/20 |
 | Muse-Glimmer-30B | `--temp 1.0 --top-p 0.95 --top-k 64`；推理强度经系统提示 `Reasoning strength: high` 控制（由应用注入，见 5.3） |
 | Gemma4 / 其微调 | 现状即可；建议显式 `--temp 1.0 --top-p 0.95 --top-k 64 --min-p 0.01`（Ollama 官方 params） |
+| Hemmingway-1（Qwen3.8-27B 写作微调） | `--reasoning off --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0`（值取自权重自带 `generation_config.json`） |
 | **通用** | 确认加载第三方微调 GGUF 后执行 `curl /props | jq .chat_template` 验证模板存在；为空则 `--chat-template chatml` 显式声明或更换转换正确的 GGUF |
 
 注意：launcher 的 `qwen3.6/ornith/muse-glimmer/gemma4` 预设 `extra_args` 为空 → 上述参数应补入各预设（修改 `G:\AI\Llama.cpp\launcher\config_io.py` 内建预设）。
@@ -179,6 +180,37 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | supportsThinking | true（按启动参数联动） | true | false |
 
 另：清理死配置 `openai_max_context`，或真正接入截断逻辑。
+
+**Hemmingway-1（v1.21.0 已内置 `hemmingway` 预设）**：`HemmingwayAI/Hemmingway-1`（权重仓 `Altworld/Hemmingway-1`）是基于 Qwen3.8-27B 的 27B 写作微调，官方模型卡强调"只给正文、不加前言/多套方案"。其权重自带 `generation_config.json` 明确给出 `temperature=1.0 / top_k=20 / top_p=0.95`（无 min_p / presence_penalty 字段），应用侧按 Qwen 全局规则补 `min_p=0`、`presence_penalty=0`、`rep_pen=1.0`、DRY 关闭。
+- **指令遵从差的根因**：应用默认值（temp 0.7 / top_p 不注入 / top_k 0 / min_p 0.1）与该模型发布采样分布不一致；且 llama-server `--reasoning auto` 会对支持 `enable_thinking` 的 Qwen 模板隐式开启思考，思考 token 挤压正文并进一步破坏格式/长度指令。
+- **预设对策**：`thinking='off'` → 请求级 `chat_template_kwargs.enable_thinking=false`；UI「应用参数模板」在预设声明 thinking 时把思考模式复位为「跟随系列」，避免引擎既有的显式 on/off 覆盖预设推导；`model_name` 含 `hemmingway` 时对话采样预设自动匹配。
+- 注意：该模型 English-first，对中文长系统提示与格式标签（如 `<<<EXPRESSION>>>`）的遵从弱于其英文日常写作场景，参数只能修正采样分布，无法改变微调目标。
+- 来源：`huggingface.co/Altworld/Hemmingway-1/raw/main/generation_config.json`、`huggingface.co/HemmingwayAI/Hemmingway-1` 模型卡。
+- **⚠ 已踩坑（v1.21.1 修复）**：`characterFirstMessageAI.ts` / `characterInitialValuesAI.ts` 曾硬编码 60s 超时，
+  而本地 27B 模型生成 400–700 字开场白实测 70–120s（ai-handler 日志 `status=200, total=119559ms`），
+  渲染层先放弃 → 弹「开场白自动生成失败」但服务端其实成功。现两处超时统一跟随引擎 `request_timeout`（默认 300s），
+  排障时先看 ai-handler 的 `total` 与 `status`，不要只看渲染层提示。
+
+### 5.2.1 全量内部流式化（v1.21.2）
+
+背景：非流式请求必须等整段生成完才返回响应头，慢速本地模型的长输出会被 `fetch` 总时长
+（连接超时 120s / 请求超时 300s）判死，即使服务端仍在正常生成。v1.21.2 统一改为
+「内部流式 + 聚合返回」，调用方 API 不变：
+
+- **IPC `ai:request`**（[aiHandlers.ts](file:///g:/AI/creative-cafe/src/main/ipc/handlers/aiHandlers.ts)）：
+  调用方 `streaming=false` 时，只要是 `POST /chat/completions` 就内部改用 `stream:true`，
+  读取 SSE 后**聚合成完整 `chat.completion` JSON** 返回（`choices[0].message.content` 为全文，
+  不再是最末分片）。响应头到达即清除总时长计时，只剩连接阶段约束。
+  注意：此路径**不广播** `ai:stream` / `ai:stream:complete` 事件，避免与显式流式请求串扰。
+- **主进程 `AIService.callChatAPI`**（质检/风格学习/世界书规划等）：改用
+  [chatCompletionStream.ts](file:///g:/AI/creative-cafe/src/main/services/ai/chatCompletionStream.ts)
+  聚合，`timeoutMs` 从「总时长」变为「空闲看门狗」。
+- **`aiHttpClient` chat 模式**（人味化、记忆整理、表格整理）：同样走该聚合工具；
+  text_completion 模式保持原逻辑。
+- **未覆盖（无需改）**：`characterTraitAIService` 的裸 `fetch` 本就没有超时，不会被误杀；
+  LAN API 自身已支持 SSE 流式。
+- 判据：ai-handler 日志出现 `streaming=forced`，且 `total` 再长也不再返回超时错误；
+  只有「连续 `request_timeout` 无任何数据」才报空闲超时。
 
 ### 5.3 ai_handler / 对话管线改进方向
 

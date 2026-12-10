@@ -8,7 +8,22 @@ import type {
   PromptPolishRequest,
   PromptPolishResult
 } from '../../shared/types/promptTemplate.types';
+// [2026-11-30] 测试连通性时探测到的模型元数据（上下文窗口 / 最大输出 token）
+import type { AIModelMetadata } from '../../shared/types/aiModelMetadata';
 
+import type {
+  GroupChatDeleteResult,
+  GroupChatDirectSpeakerRequest,
+  GroupChatDirectSpeakerResult,
+  GroupChatGenerateOutlineRequest,
+  GroupChatGenerateOutlineResult,
+  GroupChatGenerateSetupRequest,
+  GroupChatGenerateSetupResult,
+  GroupChatListResult,
+  GroupChatLoadResult,
+  GroupChatSaveResult,
+  GroupChatSession,
+} from '../../shared/types/groupChat.types';
 import type { AIEngineCapabilities, AppSetting } from './setting';
 import type { SettingLoadResult, SettingSaveResult, SettingPathResult } from '../../shared/types/setting.types';
 import type { AgentModeStatus, AgentModeOverride, AgentConfig } from '../../shared/types/agent-center.types';
@@ -24,6 +39,22 @@ import type {
   CharacterStyleLearningRequest,
   CharacterStyleResource
 } from '../../shared/types/characterStyle.types';
+// [2026-10-29] Spec: build-human-style-sample-calibration / Task 7
+// 人类表达基线 IPC 契约类型（与主进程 humanStyleService 返回值同源）
+import type {
+  HumanStyleAnalyzeResult,
+  HumanStyleProfile,
+  HumanStylePromptView,
+  HumanStyleSamplePage,
+  HumanStyleStatus
+} from '../../shared/types/humanStyle';
+// 角色信息审计（Spec: audit-character-info-from-images / Task 3）
+// 复用 shared 纯函数的类型，避免渲染进程与主进程契约漂移
+import type {
+  AuditFields,
+  ConsensusFeature,
+  FieldSuggestion,
+} from '../../shared/utils/characterInfoAudit';
 
 declare global {
   interface Window {
@@ -264,11 +295,84 @@ interface ElectronAPI {
     getOrganizingProgress: (chatId: string) => Promise<{ processedCount: number; totalMessages: number; lastProcessedAt?: string } | null>;
     clearOrganizingProgress: (chatId: string) => Promise<boolean>;
     clearTableData: (chatId: string) => Promise<{ success: boolean }>;
+    /** [2026-12-07] 清空对话：同时清空记忆表格与叙事记忆 */
+    clearConversation: (chatId: string) => Promise<{ tableCleared: boolean; narrativeCleared: boolean; errors: string[] }>;
     copyTemplate: (sourceTemplateId: string, newTemplateName: string) => Promise<any>;
 
     // 表格数据管理
     getTableData: (chatId: string) => Promise<any>;
     saveTableData: (chatId: string, sheetName: string, sheetData: any[]) => Promise<void>;
+
+    // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆（与旧表格通道并存）
+    narrative: {
+      getContext: (
+        chatId: string,
+        opts?: { maxContextTokens?: number; budgetTokens?: number }
+      ) => Promise<{
+        success: boolean;
+        text: string;
+        tokens: number;
+        budget: number;
+        includedEvents: number;
+        includedArcs: number;
+        includedFacts: number;
+        truncated: boolean;
+        /** 本轮注入的「当前剧情时间」（最近一条带时间的事件；无则缺省） */
+        currentStoryTime?: string;
+        stats?: { events: number; facts: number; arcs: number; maxSeq: number; lastArcSeq: number };
+        error?: string;
+      }>;
+      ingest: (
+        chatId: string,
+        turn: number,
+        text: string,
+        level?: 'lite' | 'structured',
+        options?: { compactEveryTurns?: number }
+      ) => Promise<{
+        success: boolean;
+        insertedEvents: number;
+        upsertedFacts: number;
+        skipped: number;
+        errors: string[];
+        stats?: { events: number; facts: number; arcs: number; maxSeq: number; lastArcSeq: number };
+      }>;
+      /** 卷回 / 重新生成：删除 cutoffTurn 及之后的事件并恢复事实 */
+      rollback: (chatId: string, cutoffTurn: number) => Promise<{
+        success: boolean;
+        deletedEvents: number;
+        restoredFacts: number;
+        removedFacts: number;
+        deletedArcs: number;
+        error?: string;
+      }>;
+      list: (chatId: string) => Promise<{
+        success: boolean;
+        events: Array<{ seq: number; turn: number; summary: string; participants: string[]; location?: string; storyTime?: string; importance: number }>;
+        facts: Array<{ entity: string; field: string; value: string; updatedTurn: number }>;
+        arcs: Array<{ level: number; fromSeq: number; toSeq: number; summary: string }>;
+        meta: Record<string, string>;
+        stats?: { events: number; facts: number; arcs: number; maxSeq: number; lastArcSeq: number };
+        error?: string;
+      }>;
+      search: (
+        chatId: string,
+        query: { keywords?: string; entity?: string; fromTurn?: number; toTurn?: number; limit?: number }
+      ) => Promise<{ success: boolean; events: any[]; error?: string }>;
+      updateEvent: (chatId: string, seq: number, summary: string) => Promise<{ success: boolean; error?: string }>;
+      deleteEvent: (chatId: string, seq: number) => Promise<{ success: boolean; error?: string }>;
+      clear: (chatId: string) => Promise<{ success: boolean; error?: string }>;
+      snapshot: (chatId: string) => Promise<{ success: boolean; snapshot?: any; error?: string }>;
+      restore: (chatId: string, snapshot: unknown) => Promise<{ success: boolean; stats?: any; error?: string }>;
+      migrateFromTable: (chatId: string) => Promise<{
+        success: boolean;
+        alreadyMigrated?: boolean;
+        facts?: number;
+        events?: number;
+        sheets?: number;
+        warnings?: string[];
+        error?: string;
+      }>;
+    };
 
     // 自动初始化（首次对话时自动绑定模板并创建空表格）
     autoInitializeSession: (chatId: string) => Promise<{ success: boolean; templateId: string | null }>;
@@ -311,6 +415,15 @@ interface ElectronAPI {
       personality?: string;
       scenario?: string;
       includeImage?: boolean;
+      /**
+       * [2026-10-23] 当前图片引擎。
+       *
+       * Qwen 模式下**不提取角色特征**（外观完全取自参考图），只提取衣物与饰品；
+       * SDXL 模式保持原有「提取全部视觉特征」的行为。
+       * 主进程 `characterTraitAIService.generateCharacterTraits` 早已支持该参数，
+       * 但类型与调用方此前缺失，导致引擎感知分支从未生效 —— 本次补齐。
+       */
+      imageEngine?: 'sdxl' | 'qwen-image-2.1';
     }) => Promise<{
       success: boolean;
       /** 【重点标记 - AI 自动归类增强】traits 由 string[] 升级为 CategorizedTrait[]，携带系统分类信息 */
@@ -477,6 +590,27 @@ interface ElectronAPI {
       error?: string;
     }>;
     /**
+     * [2026-10-23] 对话上下文 → Qwen-Image 2.1 自然语言画面描述。
+     * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8）
+     *
+     * 与 generateTraitPrompts（输出 Danbooru 标签）互斥：引擎为 qwen-image-2.1 时使用本通道。
+     * 失败时渲染进程降级为原始对话摘录，不阻断出图。
+     *
+     * @param args.conversationContext 最近的对话内容
+     * @param args.characterName 角色名（可选）
+     * @param args.emotionLabel 当前情绪中文标签（可选）
+     * @returns { success, scene?（一段中文自然语言画面描述）, error? }
+     */
+    rewriteSceneAsNaturalLanguage: (args: {
+      conversationContext: string;
+      characterName?: string;
+      emotionLabel?: string;
+    }) => Promise<{
+      success: boolean;
+      scene?: string;
+      error?: string;
+    }>;
+    /**
      * 图片生成阶段进度事件订阅（Spec: enhance-conversation-image-bubble / Task 3）。
      *
      * 主进程在 ai:generateTraitPrompts handler 内推送 { phase } 进度事件：
@@ -499,7 +633,7 @@ interface ElectronAPI {
      * 主进程内部调用 aiService.probeAllCapabilities，探测失败时 success=false。
      */
     probeCapabilities: (args: { apiUrl: string; apiKey: string; apiKeyTransmission: string; modelName: string }) =>
-      Promise<{ success: boolean; capabilities?: AIEngineCapabilities; error?: string }>;
+      Promise<{ success: boolean; capabilities?: AIEngineCapabilities; metadata?: AIModelMetadata; error?: string }>;
   };
   // 创意数据 API
   creative: {
@@ -525,6 +659,18 @@ interface ElectronAPI {
     deleteTestChat: (creativeId: string, characterCardId: string) => Promise<boolean>;
     getAllTestChats: () => Promise<any[]>;
     clearCache: () => Promise<{ success: boolean }>;
+  };
+  // [2026-10-29] Spec: build-human-style-sample-calibration / Task 7
+  // 人类表达基线 API：采集状态 / 样本分页 / 提示词预览 / 分析 / 人工验收 / 清除
+  // 本期边界：approved 基线不注入对话提示词
+  humanStyle: {
+    getStatus: () => Promise<HumanStyleStatus>;
+    listSamples: (page?: number, pageSize?: number) => Promise<HumanStyleSamplePage>;
+    buildPrompt: () => Promise<HumanStylePromptView>;
+    analyze: () => Promise<HumanStyleAnalyzeResult>;
+    approve: (summary: string, trial: string) => Promise<HumanStyleProfile>;
+    reject: (note?: string) => Promise<HumanStyleProfile>;
+    clear: () => Promise<HumanStyleStatus>;
   };
   // 【Phase 4 / L4 - conversation-mode-optimization-report】对话质量检查与人设一致性检查 API
   characterQuality: {
@@ -848,22 +994,186 @@ interface ElectronAPI {
      * 渲染进程应通过 file.readAsBase64 转 data URL 后再用于 <img src>
      */
     getImagePath: (args: { characterCardId: string; assetType: string; assetId: string }) => Promise<{ success: boolean; imagePath: string | null; error?: string }>;
+    /** [2026-10-24] 读取该角色卡的素材生成设置（固定 seed）。未配置返回 seed=-1（随机） */
+    getGenerationSettings: (args: { characterCardId: string }) => Promise<{ seed: number }>;
+    /** [2026-10-24] 保存该角色卡的素材生成设置（固定 seed，-1 = 随机） */
+    saveGenerationSettings: (args: { characterCardId: string; seed: number }) => Promise<{ success: boolean; error?: string }>;
+  };
+
+  // 角色信息审计 API（Spec: audit-character-info-from-images / Task 3）
+  // 用已有图片素材反向推导角色外观特征，并与「角色信息」字段比对生成可审核建议。
+  characterInfoAudit: {
+    /**
+     * 执行一次分析：收集图片 → 逐图多模态分析 → 聚合共性 → 生成建议。
+     * 进度通过 onProgress 订阅（character-info-audit:progress）。
+     */
+    run: (args: {
+      characterCardId: string;
+      characterName?: string;
+      fields: AuditFields;
+      runId?: string;
+    }) => Promise<{
+      success: boolean;
+      runId?: string;
+      cancelled?: boolean;
+      images?: Array<{
+        id: string;
+        type: 'card' | 'illustration' | 'general' | 'three-view' | 'expression';
+        path: string;
+        label: string;
+      }>;
+      analyzed?: Array<{
+        imageId: string;
+        label: string;
+        success: boolean;
+        features?: Record<string, string>;
+        error?: string;
+      }>;
+      skipped?: Array<{ imageId: string; label: string; reason: string }>;
+      consensus?: ConsensusFeature[];
+      suggestions?: FieldSuggestion[];
+      logWarning?: string;
+      error?: string;
+    }>;
+    /** 取消指定 run；返回 success=false 表示任务已结束或不存在 */
+    cancel: (runId: string) => Promise<{ success: boolean; error?: string }>;
+    /**
+     * [2026-10-24] AI 自然融合应用：把用户确认的条目融合进描述/标签。
+     * 返回整段改写后的字段；success=false 时渲染层回退到本地逐条替换。
+     */
+    merge: (args: {
+      characterCardId?: string;
+      characterName?: string;
+      fields: AuditFields;
+      accepted: Array<{
+        id: string;
+        field: 'description' | 'tags';
+        kind: 'conflict' | 'missing';
+        original: string;
+        suggested: string;
+      }>;
+    }) => Promise<{ success: boolean; fields?: AuditFields; error?: string }>;
+    /** 记录「应用建议」的采用/编辑/驳回决策与字段前后值（JSONL 审计日志） */
+    logApply: (args: {
+      characterCardId: string;
+      runId: string;
+      decisions: Array<{
+        id: string;
+        field: 'description' | 'tags';
+        kind: 'conflict' | 'missing';
+        action: 'accept' | 'edit' | 'reject';
+        original: string;
+        suggested: string;
+      }>;
+      before: AuditFields;
+      after: AuditFields;
+      /** [2026-10-24] 应用方式：ai-merge = AI 自然融合；local-apply = 本地替换兜底 */
+      strategy?: 'ai-merge' | 'local-apply';
+    }) => Promise<{ success: boolean; warning?: string; error?: string }>;
+    /** 订阅分析进度事件；返回 unsubscribe 函数（组件卸载时调用） */
+    onProgress: (callback: (data: {
+      runId: string;
+      phase: 'collecting' | 'analyzing' | 'aggregating' | 'done' | 'cancelled';
+      current: number;
+      total: number;
+      imageLabel?: string;
+      message?: string;
+    }) => void) => () => void;
+  };
+
+  // ============================================================================
+  // [2026-10-24] 角色形态 / 画风锚点 + 提示词融合 API（Spec: fix-qwen-nonhuman-face-and-style-drift）
+  // ============================================================================
+  // 点击「生成」时的 4 步管线（所有 Qwen 素材生成统一走这里）：
+  //   ① 画面描述 = basePrompt；② AI 分析参考图 + 角色描述 + 性格；
+  //   ③ AI 融合出完整提示词；④ 渲染层用 prompt + 参考图调 Qwen 生图。
+  // 分析/融合失败时 success=false，调用方沿用 basePrompt 继续生成（降级不阻断）。
+  characterForm: {
+    compose: (args: {
+      characterCardId: string;
+      characterName?: string;
+      /** 第 1 步：画面描述字段（用户可编辑的基础提示词） */
+      basePrompt: string;
+      referenceImages?: string[];
+      forceRefresh?: boolean;
+      /** [2026-10-25] 一般图像：允许 AI 对用户的简略描述做背景 / 动作 / 表情等细节润色 */
+      allowEnrich?: boolean;
+    }) => Promise<{
+      success: boolean;
+      /** 第 3 步产物：完整提示词（融合失败时为锚点拼接兜底） */
+      prompt?: string;
+      fused?: boolean;
+      warning?: string;
+      cached?: boolean;
+      visionUsed?: boolean;
+      error?: string;
+    }>;
+    /**
+     * [2026-10-25] 反馈驱动重生成：把「用户反馈 + 原始生成参数 + 上一次提示词」交给 AI，
+     * 只针对反馈涉及的部分修正，返回完整的新版提示词。
+     */
+    revise: (args: {
+      basePrompt: string;
+      feedback: string;
+      parameters?: string;
+      mode?: string;
+      promptFormat?: 'natural' | 'tags';
+    }) => Promise<{
+      success: boolean;
+      prompt?: string;
+      error?: string;
+    }>;
   };
 
   // SD 表情生成 API（Spec: add-ai-expression-generation / Task 2 + integrate-nl-driven-sd-models / Task 5）
   // 通过 SD WebUI img2img / txt2img 端点生成角色卡表情图片
   // 注意：本命名空间合并了 Task 6 的 checkStatus / getModels，并由 Task 2 追加
-  //       generateExpression / generateAllExpressions / cancelGeneration 及事件监听器，
-  //       Task 5 追加 generateTxt2Img（NL 驱动模型文生图）。
+  //       generateExpression，Task 5 追加 generateTxt2Img（NL 驱动模型文生图）。
+  // [2026-10-24] 批量表情改由渲染层逐张复用单个表情管线，
+  //             generateAllExpressions / cancelGeneration / 进度事件监听已删除。
   // options 类型实际为 SDGenerationOptions（定义于 src/main/services/sdGenerationService.ts），
   // 因主进程类型不可直接被渲染进程引用，此处使用 any 以匹配 preload 实现
   sd: {
-    /** 检查 SD WebUI API 状态（GET /sdapi/v1/options + /sdapi/v1/script-info），返回当前模型 + ADetailer 可用性 */
-    checkStatus: (endpoint: string) => Promise<{
+    /**
+     * 检查 SD WebUI API 状态（GET /sdapi/v1/options + /sdapi/v1/script-info），返回当前模型 + ADetailer 可用性。
+     * [2026-11-13] Task 3：入参扩为联合（向后兼容字符串 endpoint）：
+     *   - modelType='minimax-h3'：主进程改探 ComfyUI /system_stats，回传 minimaxOnline（available 即该值）；
+     *   - animaCheckpoint：主进程额外校验该 checkpoint 在 Forge 模型列表内，回传 animaCheckpointAvailable。
+     */
+    checkStatus: (
+      input?:
+        | string
+        | {
+            endpoint?: string;
+            modelType?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
+            animaCheckpoint?: string;
+            minimaxComfyUrl?: string;
+          },
+    ) => Promise<{
       available: boolean;
       currentModel?: string;
       adetailerAvailable?: boolean;
       error?: string;
+      /** [2026-11-13] Task 2 回参（此前 IPC 未透传，本次补齐）：目标 Anima checkpoint 是否存在 */
+      animaCheckpointAvailable?: boolean;
+      /** [2026-11-13] Task 3：MiniMax ComfyUI 后端在线状态（仅 modelType='minimax-h3' 时返回） */
+      minimaxOnline?: boolean;
+      /**
+       * [2026-10-30] SDXL 条件通道能力探测结果
+       * （Spec: implement-sdxl-character-consistency-pipeline / Task 5）。
+       * 结构内联自主进程 SdxlConditionCapabilities，避免渲染层直接 import 主进程类型。
+       * sdxlIpAdapterModels 为空表示本机只有 SD1.5 版 IP-Adapter，前端应展示降级提示但不阻断生成。
+       */
+      conditioning?: {
+        controlNetScriptAvailable: boolean;
+        ipAdapterAvailable: boolean;
+        sdxlIpAdapterModels: string[];
+        sdxlControlNetModels: string[];
+        instantIdAvailable: boolean;
+        missingSdxlModels: string[];
+        fallbackReason?: string;
+        probedAt?: number;
+      };
     }>;
     /** 获取 SD WebUI 已加载的模型列表（GET /sdapi/v1/sd-models） */
     getModels: (endpoint: string) => Promise<{
@@ -878,49 +1188,54 @@ interface ElectronAPI {
       prompt: string;
       negativePrompt: string;
       options?: any;
-    }) => Promise<{ success: boolean; imageBase64?: string; error?: string; warning?: string }>;
+    }) => Promise<{
+      success: boolean;
+      imageBase64?: string;
+      error?: string;
+      warning?: string;
+      /** [2026-10-30] 主进程回传的条件使用情况（IP-Adapter / ControlNet 是否真的挂上） */
+      usedConditioning?: any;
+    }>;
     /** 文生图（txt2img），适用于 qwen-image / flux2 等 NL 驱动模型 */
     generateTxt2Img: (args: {
       endpoint: string;
       prompt: string;
       negativePrompt?: string;
       options?: any;
-    }) => Promise<{ success: boolean; imageBase64?: string; error?: string; warning?: string; finalPrompt?: string }>;
-    /** 批量生成多个表情，通过 onGenerationProgress / onGenerationComplete 推送进度 */
-    generateAllExpressions: (args: {
-      characterCardPath: string;
-      emotions: Array<{ key: string; prompt: string; negativePrompt: string }>;
+    }) => Promise<{ success: boolean; imageBase64?: string; error?: string; warning?: string; finalPrompt?: string; seed?: number; usedConditioning?: any }>;
+    /**
+     * [2026-10-23] Qwen-Image 2.1 原生参考图生成（独立通道，与 SDXL 的 img2img 语义互斥）。
+     * 参考图经 Forge 内置 ImageStitch 脚本注入，由 qwen21 引擎编码进文本条件。
+     */
+    generateQwenWithReferences: (args: {
+      endpoint: string;
+      prompt: string;
+      negativePrompt?: string;
+      references: Array<{ base64: string; role?: 'avatar' | 'asset' | 'manual'; label?: string }>;
+      referenceEnabled?: boolean;
       options?: any;
-    }) => Promise<{
-      success: boolean;
-      total: number;
-      successCount: number;
-      failedCount: number;
-      cancelledCount: number;
-    }>;
-    /** 取消正在进行的批量生成任务（设置模块级取消标志） */
-    cancelGeneration: () => Promise<{ success: boolean }>;
-    /** 监听单个表情生成进度事件 */
-    onGenerationProgress: (callback: (data: {
-      current: number;
-      total: number;
-      emotionKey: string;
-      status: 'success' | 'failed';
-      error?: string;
-      imageBase64?: string;
-    }) => void) => void;
-    /** 监听批量生成完成事件 */
-    onGenerationComplete: (callback: (data: {
-      total: number;
-      success: number;
-      failed: number;
-      cancelled: number;
-    }) => void) => void;
-    /** 移除所有进度监听器（组件卸载时调用） */
-    removeProgressListeners: () => void;
+    }) => Promise<{ success: boolean; imageBase64?: string; error?: string; warning?: string; finalPrompt?: string; usedReferences?: number; seed?: number }>;
   };
 
 
+
+  // 群聊模式 API（Spec: add-group-chat-mode / Task 1.4）
+  // 会话独立落盘到 {userData}/data/groupChats，与既有角色对话 chats 隔离
+  groupChat: {
+    listSessions: () => Promise<GroupChatListResult>;
+    loadSession: (id: string) => Promise<GroupChatLoadResult>;
+    saveSession: (session: GroupChatSession) => Promise<GroupChatSaveResult>;
+    deleteSession: (id: string) => Promise<GroupChatDeleteResult>;
+    generateOutline: (
+      request: GroupChatGenerateOutlineRequest
+    ) => Promise<GroupChatGenerateOutlineResult>;
+    directSpeaker: (
+      request: GroupChatDirectSpeakerRequest
+    ) => Promise<GroupChatDirectSpeakerResult>;
+    generateSetup: (
+      request: GroupChatGenerateSetupRequest
+    ) => Promise<GroupChatGenerateSetupResult>;
+  };
 
   // LoRA 模型列表 API（Spec: add-lora-model-selection / Task 3）
   // 通过 SD WebUI API 获取可用 LoRA 模型列表，含预览图 URL 和 JSON 元数据
@@ -981,6 +1296,8 @@ interface ElectronAPI {
     cancel: () => Promise<{ success: boolean; error?: string }>;
     /** 订阅 token 流式事件 */
     onToken: (callback: (data: { chunk: string; timestamp: number }) => void) => () => void;
+    /** [2026-10-29] 订阅思考增量事件（delta.reasoning_content，正文与思考分离） */
+    onReasoning: (callback: (data: { reasoning: string; timestamp: number }) => void) => () => void;
     /** 订阅工具调用事件 */
     onToolCall: (callback: (data: {
       name: string;

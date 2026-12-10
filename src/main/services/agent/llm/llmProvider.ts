@@ -38,7 +38,13 @@ export class AIServiceAdapter implements ILLMProvider {
   constructor(
     private readonly aiService: AIService,
     /** 可选的流式 chunk 回调（agentLoop 用于边生成边推送 UI） */
-    private readonly onStreamChunk?: StreamChunkCallback
+    private readonly onStreamChunk?: StreamChunkCallback,
+    /**
+     * [2026-10-29] 可选的思考增量回调（`delta.reasoning_content`）。
+     * 智能体路径此前没有 reasoning 通道，思考模型的思考过程在适配器层被丢弃，
+     * 表现为「思考内容处理=折叠」但折叠块恒为空。
+     */
+    private readonly onReasoningChunk?: StreamChunkCallback
   ) {}
 
   /**
@@ -82,7 +88,8 @@ export class AIServiceAdapter implements ILLMProvider {
           parallelToolCalls: request.parallelToolCalls,
           supportsToolCalling: request.tools && request.tools.length > 0,
         },
-        this.onStreamChunk ?? (() => {})
+        this.onStreamChunk ?? (() => {}),
+        this.onReasoningChunk
       );
 
       // 转换为 StreamChatResult

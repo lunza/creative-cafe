@@ -1,0 +1,1 @@
+export { GroupChatEntry } from './GroupChatEntry';

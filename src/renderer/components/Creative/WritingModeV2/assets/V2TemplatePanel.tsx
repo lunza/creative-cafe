@@ -1,19 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Button,
-  Form,
-  Input,
-  InputNumber,
-  List,
-  Modal,
-  Popconfirm,
-  Space,
-  Spin,
-  Tabs,
-  Tag,
-  theme,
-  message,
-} from 'antd';
+import { Button, Form, Input, InputNumber, List, Popconfirm, Space, Spin, Tabs, Tag, theme, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import { PlusOutlined, DeleteOutlined, EditOutlined, ReloadOutlined } from '@ant-design/icons';
 import type {
   CustomNovelTypeTemplate,

@@ -5,9 +5,10 @@
  * - 记忆表格整理横幅（isOrganizing）
  * - ChatInputBar 及其 quickActionItems（对话/内容/设置三组快捷操作）
  */
-import React from 'react';
+import React, { useState } from 'react';
 import ChatInputBar from './ChatInputBar';
 import { useChatUIStore } from './stores/useChatUIStore';
+import { SelfDriveModal } from './SelfDriveModal';
 import type { ChatHook } from './CharacterDialogueChat.hooks';
 import type { ChatInputActions } from './useChatInputActions';
 import type { ChatExportActions } from './useChatExport';
@@ -27,6 +28,8 @@ const ChatActionBar: React.FC<ChatActionBarProps> = ({ chat, characterInfo, inpu
   const polishFlashKey = useChatUIStore(s => s.polishFlashKey);
 
   const { isOrganizing } = chat;
+  // [2026-12-08] 角色自驱弹层开关（Spec: add-character-self-drive）
+  const [selfDriveOpen, setSelfDriveOpen] = useState(false);
   const retryLastAssistant = () => {
     const lastAssistant = [...chat.stateWithVersionInfo.messages].reverse().find(m => m.role === 'assistant');
     if (lastAssistant) chat.retryMessage(lastAssistant.id);
@@ -78,6 +81,8 @@ const ChatActionBar: React.FC<ChatActionBarProps> = ({ chat, characterInfo, inpu
         onContinue={chat.continueConversation}
         onClear={chat.clearChat}
         onReset={chat.clearChat}
+        onRollDice={chat.rollDice}
+        onSelfDrive={() => setSelfDriveOpen(true)}
         quickActionItems={{
           dialogueActions: [
             {
@@ -93,6 +98,13 @@ const ChatActionBar: React.FC<ChatActionBarProps> = ({ chat, characterInfo, inpu
               shortcut: '',
               disabled: chat.isGeneratingUserReply || chat.isPolishingInput,
               onClick: chat.continueConversation,
+            },
+            {
+              key: 'qa-self-drive',
+              label: '角色自驱',
+              shortcut: '',
+              disabled: chat.isGeneratingUserReply || chat.isPolishingInput || chat.state.isStreaming,
+              onClick: () => setSelfDriveOpen(true),
             },
             {
               key: 'qa-ai-reply',
@@ -149,6 +161,19 @@ const ChatActionBar: React.FC<ChatActionBarProps> = ({ chat, characterInfo, inpu
         tokenUsage={chat.tokenUsage}
         onCompressContext={chat.compressContext}
         isCompressing={chat.isCompressing}
+      />
+
+      {/* [2026-12-08] 角色自驱弹层：选时长/分段 → 让角色自主叙述这段时间的行动 */}
+      <SelfDriveModal
+        open={selfDriveOpen}
+        onCancel={() => setSelfDriveOpen(false)}
+        disabled={chat.state.isStreaming}
+        characterName={characterInfo.characterCardName}
+        currentStoryTime={chat.currentStoryTime}
+        onConfirm={options => {
+          setSelfDriveOpen(false);
+          void chat.selfDrive(options);
+        }}
       />
     </>
   );

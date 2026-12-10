@@ -68,10 +68,35 @@ interface LoadOptions {
   dataCache: ImageCacheLike<string, string>;
   errorCache: ImageCacheLike<string, boolean>;
   filePath: string;
+  /** 实际取图函数：列表缩略图走 thumbnail:get，大图预览走 file:readAsBase64 */
+  loadSrc: (filePath: string) => Promise<string | null>;
   setImageSrc: (value: string | null) => void;
   setLoading: (value: boolean) => void;
   setError: (value: boolean) => void;
   cancelledRef: () => boolean;
+}
+
+/**
+ * 【重点标记 - 页面进入性能】列表缩略图改走主进程 thumbnail:get（256px 压缩图）。
+ * 原实现 file:readAsBase64 会把整张角色卡（约 3MB/张）读成 base64 传回渲染进程，
+ * 一屏 10 张 ≈ 30MB；缩略图管线命中后通常只有几十 KB，且带磁盘/内存两级缓存。
+ * 缩略图生成失败时降级读原图，避免列表出现破图。
+ */
+async function loadThumbnailSrc(filePath: string): Promise<string | null> {
+  try {
+    const result = await window.electronAPI.thumbnail.get({ sourcePath: filePath, size: 256 });
+    if (result && 'dataUrl' in result && result.dataUrl) return result.dataUrl;
+  } catch {
+    // 降级到原图
+  }
+  const fallback = await window.electronAPI.file.readAsBase64(filePath);
+  return fallback && fallback.success && fallback.data ? fallback.data : null;
+}
+
+/** 大图/头像预览：保持读取原图（详情弹窗需要完整分辨率）。 */
+async function loadOriginalSrc(filePath: string): Promise<string | null> {
+  const result = await window.electronAPI.file.readAsBase64(filePath);
+  return result && result.success && result.data ? result.data : null;
 }
 
 /**
@@ -80,7 +105,7 @@ interface LoadOptions {
  * 5s timeout, error cache, success cache) — only the cache backend changed.
  */
 function loadImage(opts: LoadOptions): () => void {
-  const { dataCache, errorCache, filePath, setImageSrc, setLoading, setError, cancelledRef } = opts;
+  const { dataCache, errorCache, filePath, loadSrc, setImageSrc, setLoading, setError, cancelledRef } = opts;
 
   let retryTimer: NodeJS.Timeout | null = null;
   let timeoutTimer: NodeJS.Timeout | null = null;
@@ -99,12 +124,12 @@ function loadImage(opts: LoadOptions): () => void {
     }, 5000);
 
     try {
-      const result = await window.electronAPI.file.readAsBase64(filePath);
+      const src = await loadSrc(filePath);
       if (!cancelledRef()) {
-        if (result && result.success && result.data) {
+        if (src) {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          dataCache.set(filePath, result.data);
-          setImageSrc(result.data);
+          dataCache.set(filePath, src);
+          setImageSrc(src);
           setLoading(false);
           setError(false);
           errorCache.set(filePath, false);
@@ -150,6 +175,11 @@ export const ThumbnailImage: React.FC<ThumbnailImageProps> = React.memo(({ fileP
   const [imageSrc, setImageSrc] = useState<string | null>(thumbnailCache.get(filePath) || null);
   const [loading, setLoading] = useState(thumbnailCache.has(filePath) ? false : true);
   const [error, setError] = useState(thumbnailErrorCache.get(filePath) || false);
+  // [2026-11-10] 可见性门控（性能）：角色列表一屏几十张卡会在挂载时同时发起几十个
+  // thumbnail:get IPC，主进程要逐个读盘 + nativeImage 缩放 + base64 编码，首屏被挤占。
+  // 改为进入视口（含 300px 预取边距）才加载；未进入视口时沿用原有 loading 占位，视觉语义不变。
+  const [inView, setInView] = useState(thumbnailCache.has(filePath));
+  const hostRef = React.useRef<HTMLDivElement | null>(null);
   // 【重点标记 - 缓存失效 Bug 修复】
   // refreshKey 在缓存失效事件触发时递增，使下方加载 useEffect 重新执行
   const [refreshKey, setRefreshKey] = useState(0);
@@ -161,7 +191,33 @@ export const ThumbnailImage: React.FC<ThumbnailImageProps> = React.memo(({ fileP
     });
   }, [filePath]);
 
+  // [2026-11-10] 可见性观察：进入视口（或接近视口）后才允许发起缩略图 IPC
   useEffect(() => {
+    if (inView) return;
+    const el = hostRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setInView(true);
+            io.disconnect();
+            return;
+          }
+        }
+      },
+      { rootMargin: '300px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView]);
+
+  useEffect(() => {
+    if (!inView) return;
     if (thumbnailCache.has(filePath)) {
       setImageSrc(thumbnailCache.get(filePath) || null);
       setLoading(false);
@@ -174,6 +230,7 @@ export const ThumbnailImage: React.FC<ThumbnailImageProps> = React.memo(({ fileP
       dataCache: thumbnailCache,
       errorCache: thumbnailErrorCache,
       filePath,
+      loadSrc: loadThumbnailSrc,
       setImageSrc,
       setLoading,
       setError,
@@ -183,11 +240,11 @@ export const ThumbnailImage: React.FC<ThumbnailImageProps> = React.memo(({ fileP
       cancelled = true;
       cleanup();
     };
-  }, [filePath, refreshKey]);
+  }, [filePath, refreshKey, inView]);
 
   if (loading) {
     return (
-      <div style={{ width: size, height: size, borderRadius: 4, backgroundColor: 'var(--bg-container, #1f1f1f)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div ref={hostRef} style={{ width: size, height: size, borderRadius: 4, backgroundColor: 'var(--bg-container, #1f1f1f)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <LoadingOutlined style={{ fontSize: 16, color: '#999' }} spin />
       </div>
     );
@@ -245,6 +302,7 @@ export const AvatarImage: React.FC<AvatarImageProps> = React.memo(({ filePath, n
       dataCache: avatarCache,
       errorCache: avatarErrorCache,
       filePath,
+      loadSrc: loadOriginalSrc,
       setImageSrc,
       setLoading,
       setError,

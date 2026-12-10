@@ -15,6 +15,13 @@ interface ChatMessage {
   timestamp: number;
   suggestedOptions?: string[];
   emotion?: string;
+  /** [2026-12-08] 角色自驱标记（Spec: add-character-self-drive） */
+  selfDrive?: {
+    hours: number;
+    fromStoryTime?: string;
+    segmentIndex?: number;
+    segmentTotal?: number;
+  };
 }
 
 // 角色卡测试对话
@@ -175,6 +182,8 @@ export const useCharacterChatStore = create<CharacterChatStore>((set, get) => ({
             // 图片附属内容透传（Spec: enhance-conversation-image-bubble / Task 1）
             // 取代独立图片消息，作为父文本消息的嵌套字段持久化
             imageAttachment: msg.imageAttachment,
+            // [2026-12-08] 自驱标记透传（Spec: add-character-self-drive）
+            selfDrive: msg.selfDrive,
           };
 
           // 使用 JSON 序列化来检测循环引用

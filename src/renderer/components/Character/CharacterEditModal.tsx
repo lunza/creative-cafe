@@ -1,15 +1,49 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Button, Space, Checkbox, Input, message, Tabs, Alert, Switch } from 'antd';
-import { PlusOutlined, StopOutlined, UserOutlined, MessageOutlined, SettingOutlined, SmileOutlined, RobotOutlined } from '@ant-design/icons';
+import { Button, Space, Checkbox, Input, message, Tabs, Alert, Switch, Tooltip } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
+import { PlusOutlined, StopOutlined, UserOutlined, MessageOutlined, SmileOutlined, RobotOutlined, PictureOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import { FieldEditor } from './FieldEditor';
-import { WorldBookRelationPanel } from './WorldBookRelationPanel';
 import { useCharacterAIOperations } from './hooks/useCharacterAIOperations';
 import { useCharacterCardAssistant } from './hooks/useCharacterCardAssistant';
+// [2026-10-24] 角色信息审计：用已有图片素材反查描述 / 标签
+// Spec: audit-character-info-from-images / Task 4
+import { useCharacterInfoAudit } from './hooks/useCharacterInfoAudit';
+import CharacterInfoAuditModal from './CharacterInfoAuditModal';
 import CharacterCardAssistant from './CharacterCardAssistant';
 import AssetManagerModal from './CharacterDialogueChat/AssetManagerModal';
 import CharacterStateConfigPanel, { AFFINITY_STATE_DEF } from './CharacterStateConfigPanel';
 import type { CharacterStateDef } from '@shared/characterState/types';
 import type { AIEngine } from '../../types/setting';
+
+/**
+ * [2026-12-02] 「角色信息」「对话与指令」页签各字段的填写说明（标题旁小问号悬浮展示）。
+ * 内容依据项目真实消费链路撰写：
+ * - `tags` 保存时按中英文逗号切分（见 handleSave 的 split(/[,，]/)）；
+ * - `mes_example` / `alternate_greetings` 保存时按**空行**分段；
+ * - 示例消息支持 `{{char}}` / `{{user}}` 占位符与 `<START>` 分段（exampleDialogueProfile 解析口径）；
+ * - `post_history_instructions` / `creator_notes` / `group_only_greetings` 当前不进入对话提示词，
+ *   说明里如实标注，避免用户误以为写了就生效。
+ */
+const FIELD_HINTS: Record<string, string> = {
+  name: `角色卡主名称，建议与图片中的人物一致。\n示例：莱西（Lessie）`,
+  nickname: `对话中角色被称呼的名字，可留空。\n示例：小莱 / Mrs. Dog`,
+  source: `角色出处，便于检索与归类。\n示例：原创角色 / 游戏《明日方舟》/ 小说《某某》`,
+  creator: `作者署名。\n示例：你的昵称或 ID`,
+  character_version: `角色卡版本号，改动后可递增，便于对照旧版。\n示例：1.0 / v2.1`,
+  tags: `多个标签用逗号分隔（半角 , 或全角 ， 均可），用于列表筛选与检索。\n示例：Female, 兽人, 已婚, 家庭主妇, NSFW`,
+  description: `角色的外貌、身份与背景。建议按「外貌特征 → 身份处境 → 关键关系」分段写清楚，AI 会据此扮演。\n示例：\n紫红色长发的牧羊犬科女性，身高 172cm，刘海常遮住一只眼。\n传统家庭主妇，育有一子一女，丈夫常年患病。\n她礼貌温婉，但内心压抑、渴望被理解。`,
+  personality: `用短句概括性格与行为倾向，影响说话方式与反应。\n示例：传统贤淑，礼貌温婉，内心空虚且渴求肉欲，谨慎且擅长掩饰`,
+  scenario: `故事开始时的处境（地点 / 时间 / 人物关系）。\n示例：傍晚的双室公寓，孩子们在房间写作业，{{user}} 正在门口换鞋`,
+  group_only_greetings: `角色卡规范字段：标记该卡的问候只在群聊场景使用。\n当前版本仅随卡保存 / 导出，不影响桌面对话的开场白选择。`,
+
+  first_mes: `新对话开始时角色说的第一段话，可含动作、环境与心理，建议 300~700 字。\n示例：\n{{char}}: （把围裙往身上一搭）回来啦？饭在锅里温着……你又不提前说一声。`,
+  mes_example: `AI 从示例里学的是「怎么说话」，建议写 2~6 段真实对话。\n格式约定：\n· 每条对话占一行，建议用 {{char}}: / {{user}}: 开头\n· 段与段之间空一行（保存时按空行分段）\n· 也可用 <START> 标记新一段示例的开头（与 SillyTavern 一致）\n· 动作、神态写在括号里\n示例：\n<START>\n{{user}}: 今天怎么回来这么晚？\n{{char}}: （把围裙往身上一搭）路上买了点菜……你又不提前说，饭都凉了。\n\n<START>\n{{user}}: 过来一下。\n{{char}}: 嗯？（尾巴轻轻晃了晃，还是走过去）`,
+  alternate_greetings: `备用开场白，每条之间空一行（保存时按空行拆分）。\n示例：\n早上好……今天想吃什么？\n\n这么早就来了？（把头发别到耳后）`,
+  system_prompt: `对该角色的全局指令，每轮对话都会放在提示词最前面。\n示例：\n始终以 {{char}} 的第一人称与口吻说话；\n不要替 {{user}} 决定行动或心理；\n回复保持口语化，不要总结前文。`,
+  post_history_instructions: `角色卡规范里的「历史记录后指令」，用于补充最近上下文之后的行为约束。\n示例：保持简短，不要复述前文。\n注意：当前版本的对话链路尚未注入该字段，写了只随卡保存 / 导出，不会影响实际对话。`,
+  creator_notes: `写给人看的说明，不进入对话提示词（世界书生成等功能会参考）。\n示例：推荐搭配世界书《XX》使用；本卡含成人向内容，请自行判断是否适用。`,
+};
 
 /**
  * 将任意格式的图片 Data URL 转换为 PNG 格式的 Data URL。
@@ -67,9 +101,6 @@ export interface CharacterEditModalProps {
   setOriginalValues: React.Dispatch<React.SetStateAction<any>>;
   setEditingItem: React.Dispatch<React.SetStateAction<CharacterEditCharacter | null>>;
   setEditingContent: React.Dispatch<React.SetStateAction<any>>;
-  worldBookRelations: any[];
-  setWorldBookRelations: React.Dispatch<React.SetStateAction<any[]>>;
-  worldBooks: Array<{ path: string; name: string }>;
   uploadedImage: string | null;
   setUploadedImage: React.Dispatch<React.SetStateAction<string | null>>;
   uploadedImageName: string;
@@ -103,7 +134,6 @@ export interface CharacterEditModalProps {
  *    image. Otherwise, writes the JSON content back via `character.write`.
  *  - All uploaded images are converted to PNG via canvas before processing,
  *    ensuring compatibility with the PNG character card carrier format.
- *  - Both branches persist world-book relations.
  */
 const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
   open,
@@ -115,9 +145,6 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
   setOriginalValues,
   setEditingItem,
   setEditingContent,
-  worldBookRelations,
-  setWorldBookRelations,
-  worldBooks,
   uploadedImage,
   setUploadedImage,
   uploadedImageName,
@@ -179,6 +206,24 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
     getActiveEngineConfig,
     addLog,
     modalOpen: open,
+  });
+
+  // 角色信息审计（Spec: audit-character-info-from-images / Task 4.2）
+  // 只写回 formValues.description / formValues.tags，不触发保存、不写角色卡文件
+  const infoAudit = useCharacterInfoAudit({
+    characterCardId: editingItem?.path,
+    characterName: formValues.name,
+    fields: {
+      description: formValues.description || '',
+      tags: formValues.tags || '',
+    },
+    onApply: (next) =>
+      setFormValues((prev: any) => ({
+        ...prev,
+        description: next.description,
+        tags: next.tags,
+      })),
+    addLog,
   });
 
   const {
@@ -293,19 +338,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
           }
           addLog(`[Character] 角色卡PNG创建成功`);
 
-          addLog(`[Character] 步骤4: 保存世界书关联...`);
-          const relationsToSave = worldBookRelations.map(rel => ({
-            worldBookPath: rel.worldBookPath,
-            enabled: rel.enabled,
-            priority: rel.priority,
-            filterTags: rel.filterTags
-          }));
-          addLog(`[Character] 世界书关联数量: ${relationsToSave.length}`);
-
-          const relationsResult = await window.electronAPI.character.setWorldBookRelations(fullPath, relationsToSave);
-          addLog(`[Character] setWorldBookRelations 返回结果: ${JSON.stringify(relationsResult)}`);
-
-          addLog(`[Character] 步骤5: 保存角色状态配置...`);
+          addLog(`[Character] 步骤4: 保存角色状态配置...`);
           const stateResult = await window.electronAPI.character.setCharacterState(fullPath, characterStateDefs);
           addLog(`[Character] setCharacterState 返回: ${JSON.stringify(stateResult)}`);
 
@@ -367,13 +400,6 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
           await window.electronAPI.character.write(editingItem.path, updatedContent);
         }
 
-        const relationsToSave = worldBookRelations.map(rel => ({
-          worldBookPath: rel.worldBookPath,
-          enabled: rel.enabled,
-          priority: rel.priority,
-          filterTags: rel.filterTags
-        }));
-        await window.electronAPI.character.setWorldBookRelations(editingItem.path, relationsToSave);
         await window.electronAPI.character.setCharacterState(editingItem.path, characterStateDefs);
 
         addLog(`[Character] 角色卡编辑保存成功: ${editingItem.name}`, 'info');
@@ -411,7 +437,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
     addLog, characterDir, characterStateDefs, editingContent, editingItem, formValues, imageChanged, onSaved,
     originalValues, setEditingContent, setEditingItem, setFormValues,
     setOriginalValues, setUploadedImage, setUploadedImageName, uploadedImage,
-    uploadedImageName, worldBookRelations,
+    uploadedImageName,
   ]);
 
   const handleFileInputChange = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -607,6 +633,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="角色名称"
                       field="name"
+                      hint={FIELD_HINTS.name}
                       value={formValues.name}
                       onChange={setField('name')}
                       {...fieldEditorCommonProps}
@@ -614,6 +641,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="昵称"
                       field="nickname"
+                      hint={FIELD_HINTS.nickname}
                       value={formValues.nickname}
                       onChange={setField('nickname')}
                       {...fieldEditorCommonProps}
@@ -621,6 +649,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="来源"
                       field="source"
+                      hint={FIELD_HINTS.source}
                       value={formValues.source}
                       onChange={setField('source')}
                       {...fieldEditorCommonProps}
@@ -628,6 +657,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="创建者"
                       field="creator"
+                      hint={FIELD_HINTS.creator}
                       value={formValues.creator}
                       onChange={setField('creator')}
                       {...fieldEditorCommonProps}
@@ -635,6 +665,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="版本信息"
                       field="character_version"
+                      hint={FIELD_HINTS.character_version}
                       value={formValues.character_version}
                       onChange={setField('character_version')}
                       {...fieldEditorCommonProps}
@@ -642,12 +673,21 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="标签（用逗号分隔）"
                       field="tags"
+                      hint={FIELD_HINTS.tags}
                       value={formValues.tags}
                       onChange={setField('tags')}
                       {...fieldEditorCommonProps}
                     />
                     <div style={{ marginBottom: 16 }}>
-                      <label style={{ display: 'block', marginBottom: 8, fontWeight: 600, color: '#1890ff' }}>仅群组问候</label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                        <label style={{ fontWeight: 600, color: '#1890ff' }}>仅群组问候</label>
+                        <Tooltip
+                          title={<div style={{ whiteSpace: 'pre-line', maxWidth: 360, lineHeight: 1.6 }}>{FIELD_HINTS.group_only_greetings}</div>}
+                          placement="topLeft"
+                        >
+                          <QuestionCircleOutlined style={{ color: '#8c8c8c', fontSize: 12, cursor: 'help' }} aria-label="仅群组问候填写说明" />
+                        </Tooltip>
+                      </div>
                       <Checkbox
                         checked={formValues.group_only_greetings}
                         onChange={(e) => setFormValues({ ...formValues, group_only_greetings: e.target.checked })}
@@ -662,6 +702,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="描述"
                       field="description"
+                      hint={FIELD_HINTS.description}
                       value={formValues.description}
                       onChange={setField('description')}
                       inputType="textarea"
@@ -672,6 +713,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="个性"
                       field="personality"
+                      hint={FIELD_HINTS.personality}
                       value={formValues.personality}
                       onChange={setField('personality')}
                       inputType="textarea"
@@ -682,6 +724,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="场景"
                       field="scenario"
+                      hint={FIELD_HINTS.scenario}
                       value={formValues.scenario}
                       onChange={setField('scenario')}
                       inputType="textarea"
@@ -689,6 +732,36 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                       showGenerate
                       {...fieldEditorCommonProps}
                     />
+                  </div>
+
+                  {/* [2026-10-24] 所有字段操作按钮之后的审计入口
+                      Spec: audit-character-info-from-images / Task 4.1
+                      未保存的新角色卡没有 PNG 载体与素材，按钮禁用并说明原因 */}
+                  <div
+                    style={{
+                      gridColumn: '1 / -1',
+                      marginTop: 4,
+                      paddingTop: 12,
+                      borderTop: '1px solid rgba(255,255,255,0.08)',
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                    }}
+                  >
+                    <Tooltip
+                      title={
+                        editingItem?.path
+                          ? '逐张分析该角色卡关联的图片素材，提取人物视觉特征后与描述 / 标签比对；只修冲突、只补缺失，不删除原有内容'
+                          : '请先保存角色卡后再使用'
+                      }
+                    >
+                      <Button
+                        icon={<PictureOutlined />}
+                        disabled={!editingItem?.path}
+                        onClick={() => void infoAudit.start()}
+                      >
+                        通过已有的图片素材反向生成、审核和修改角色信息
+                      </Button>
+                    </Tooltip>
                   </div>
                 </div>
               ),
@@ -703,6 +776,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="初始消息"
                       field="first_mes"
+                      hint={FIELD_HINTS.first_mes}
                       value={formValues.first_mes}
                       onChange={setField('first_mes')}
                       inputType="textarea"
@@ -713,6 +787,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="示例消息（每条消息占一行）"
                       field="mes_example"
+                      hint={FIELD_HINTS.mes_example}
                       value={formValues.mes_example}
                       onChange={setField('mes_example')}
                       inputType="textarea"
@@ -723,6 +798,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="替代问候（每条问候占一行）"
                       field="alternate_greetings"
+                      hint={FIELD_HINTS.alternate_greetings}
                       value={formValues.alternate_greetings}
                       onChange={setField('alternate_greetings')}
                       inputType="textarea"
@@ -737,6 +813,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="系统提示"
                       field="system_prompt"
+                      hint={FIELD_HINTS.system_prompt}
                       value={formValues.system_prompt}
                       onChange={setField('system_prompt')}
                       inputType="textarea"
@@ -747,6 +824,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="历史记录后指令"
                       field="post_history_instructions"
+                      hint={FIELD_HINTS.post_history_instructions}
                       value={formValues.post_history_instructions}
                       onChange={setField('post_history_instructions')}
                       inputType="textarea"
@@ -757,6 +835,7 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                     <FieldEditor
                       label="创建者笔记"
                       field="creator_notes"
+                      hint={FIELD_HINTS.creator_notes}
                       value={formValues.creator_notes}
                       onChange={setField('creator_notes')}
                       inputType="textarea"
@@ -792,22 +871,10 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
               ),
             },
             {
-              key: 'worldbook',
-              label: <span><SettingOutlined /> 世界书关联</span>,
-              children: (
-                <WorldBookRelationPanel
-                  characterId={editingItem?.path || ''}
-                  relations={worldBookRelations}
-                  availableWorldBooks={worldBooks}
-                  onChange={setWorldBookRelations}
-                />
-              ),
-            },
-            {
               key: 'expressions',
               label: <span><SmileOutlined /> 素材管理</span>,
               // 【重点标记 - 体验优化】原 Tab 仅展示 Alert + 「打开表情管理」按钮，需二次点击才能
-              // 进入管理面板，与其他三个 Tab（角色信息/对话与指令/世界书关联）的功能复杂度不成正比。
+              // 进入管理面板，与其他 Tab（角色信息/对话与指令）的功能复杂度不成正比。
               // 现改为内联渲染 AssetManagerModal（inline=true），直接在 Tab 内呈现完整的 5 个子 Tab
               // （表情/立绘/一般图像/三视图/角色特征），与其他 Tab 体验一致。
               // Spec: add-asset-and-trait-management / Task 11 + 本次体验优化
@@ -842,6 +909,9 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
         {/* 智能助手悬浮面板（Spec: add-ai-assistant-for-character-card-editor / Task 6） */}
         <CharacterCardAssistant open={assistant.isOpen} assistant={assistant} />
       </Modal>
+
+      {/* [2026-10-24] 角色信息审计弹窗（Spec: audit-character-info-from-images / Task 4.3） */}
+      <CharacterInfoAuditModal controller={infoAudit} />
 
       {/* AI润色要求模态框 */}
       <Modal

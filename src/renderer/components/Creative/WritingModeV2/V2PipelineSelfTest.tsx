@@ -6,17 +6,9 @@
  * 功能：选择规模（冒烟 6000 / 全量 20000）→ 调 runE2E → 实时进度 → 结果（verdict/断言明细/路径）。
  */
 import React, { useState } from 'react';
-import {
-  Alert,
-  Button,
-  List,
-  Modal,
-  Progress,
-  Segmented,
-  Space,
-  Tag,
-  Typography,
-} from 'antd';
+import { Alert, Button, List, Progress, Segmented, Space, Tag, Typography } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { CheckCircleTwoTone, CloseCircleTwoTone, ExperimentOutlined } from '@ant-design/icons';
 import { getPipelineAPI } from '../../../services/writingPipelineService';
 import type {

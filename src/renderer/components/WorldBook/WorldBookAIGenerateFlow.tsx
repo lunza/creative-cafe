@@ -1,5 +1,7 @@
 import React, { memo, useCallback } from 'react';
-import { Modal, Form, Input, Button, Card, Space, Typography, message } from 'antd';
+import { Form, Input, Button, Card, Space, Typography, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { PlusOutlined, ThunderboltOutlined, LoadingOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import WorldBookTemplateSelector from './WorldBookTemplateSelector';
 import WorldBookGenerateModal from './WorldBookGenerateModal';

@@ -1,10 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Button, Switch, Select, Tooltip, Checkbox, Modal, Input, InputNumber, Slider, Tag, Popover, Collapse, Space, Tabs } from 'antd';
-import { SaveOutlined, PictureOutlined, QuestionCircleOutlined, DownOutlined, RightOutlined, EditOutlined, UndoOutlined, PlusOutlined, CheckOutlined, CloseOutlined, SplitCellsOutlined, SearchOutlined } from '@ant-design/icons';
+import { Button, Switch, Select, Tooltip, Checkbox, Input, InputNumber, Slider, Tag, Popover, Collapse, Space, Tabs } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
+import { SaveOutlined, PictureOutlined, QuestionCircleOutlined, DownOutlined, RightOutlined, EditOutlined, UndoOutlined, PlusOutlined, CheckOutlined, CloseOutlined, SplitCellsOutlined, SearchOutlined, EyeOutlined } from '@ant-design/icons';
 import PersonaPanel from './PersonaPanel';
 import ParameterPanel from './ParameterPanel';
 import VectorizationPanel from './VectorizationPanel';
 import MemoryTablePanel from './MemoryTablePanel';
+// [2026-12-04] 叙事记忆预览（只读查看当前已记录内容）
+import NarrativeMemoryPreviewModal from './NarrativeMemoryPreviewModal';
 import TokenManagementPanel from './TokenManagementPanel';
 import StatePanel from './StatePanel';
 // [2026-10-20] 阅读外观设置（字号/行距/字距/行宽/字体/段落样式/语义高亮/阅读主题/降噪/沉浸）
@@ -16,6 +20,16 @@ import { UserPersona, AIParameterConfig, EffectiveAIParams, ThinkTagMode } from 
 import { EngineCapabilities } from '../../Common/ChatEngine/ChatEngine.types';
 import { SIZE_PRESETS } from './SizeSelector';
 import { useCharacterTraitStore } from '../../../stores/characterTraitStore';
+// [2026-11-14] 对话参考图来源偏好（按角色卡隔离）与素材缓存
+import {
+  useConversationReferenceStore,
+  hasAnyReferenceSource,
+  CONVERSATION_REFERENCE_LIMIT,
+  type ConversationReferencePrefs,
+} from '../../../stores/conversationReferenceStore';
+import { useAssetStore } from '../../../stores/assetStore';
+import { useSettingStore } from '../../../stores/settingStore';
+import { isNaturalLanguageEngine, describeImageEngine } from './imageEngine';
 // 【Spec: enhance-conversation-image-auditability / Task 8】订阅 sessionTraits 与 5 个 actions
 import { useCharacterChatStore } from '../../../stores/characterChatStore';
 import { SYSTEM_TRAIT_CATEGORIES, UNCATEGORIZED_CATEGORY } from '@shared/types';
@@ -79,6 +93,13 @@ interface ConfigPanelProps {
   memoryTableOrganizeMode: 'sync' | 'async';
   memoryTableTemplateId: string | null;
   memoryTableTemplateName: string;
+  // Spec: refactor-memory-table-to-narrative-timeline —— 记忆模式与写入档位
+  memoryMode?: 'narrative' | 'table' | 'off';
+  memoryWriteLevel?: 'lite' | 'structured';
+  memoryCompactEveryTurns?: number;
+  onMemoryModeChange?: (mode: 'narrative' | 'table' | 'off') => void;
+  onMemoryWriteLevelChange?: (level: 'lite' | 'structured') => void;
+  onMemoryCompactEveryTurnsChange?: (turns: number) => void;
   tokenManagementConfig: TokenManagementConfig;
   // 自定义停止序列（Spec: optimize-chat-ai-intelligence / Task 3.4）
   customStopSequencesEnabled?: boolean;
@@ -146,6 +167,12 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
   memoryTableOrganizeMode,
   memoryTableTemplateId,
   memoryTableTemplateName,
+  memoryMode,
+  memoryWriteLevel,
+  memoryCompactEveryTurns,
+  onMemoryModeChange,
+  onMemoryWriteLevelChange,
+  onMemoryCompactEveryTurnsChange,
   tokenManagementConfig,
   customStopSequencesEnabled,
   customStopSequences,
@@ -191,6 +218,8 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
   });
   const [searchText, setSearchText] = useState('');
   const [searchHint, setSearchHint] = useState<string | null>(null);
+  // [2026-12-04] 叙事记忆预览弹窗
+  const [narrativePreviewOpen, setNarrativePreviewOpen] = useState(false);
 
   useEffect(() => {
     localStorage.setItem('config-panel-active-tab', activeTab);
@@ -223,6 +252,35 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
   useEffect(() => {
     localStorage.setItem('image-gen-panel-collapsed', String(imageGenCollapsed));
   }, [imageGenCollapsed]);
+
+  // ===== [2026-11-14] 对话图片生成「参考图」（来源 = 角色素材库，无需上传）=====
+  // 仅自然语言可编辑引擎（qwen-image-2.1 / minimax-h3）支持参考图；SDXL / Anima 不显示入口。
+  const sdModelType = useSettingStore((s) => s.setting?.sdWebui?.modelType);
+  const referenceSupported = isNaturalLanguageEngine(sdModelType);
+
+  const referencePrefs = useConversationReferenceStore((s) => s.getPrefs(characterCardId));
+  const setReferencePrefs = useConversationReferenceStore((s) => s.setPrefs);
+  const updatePref = (patch: Partial<ConversationReferencePrefs>) =>
+    setReferencePrefs(characterCardId, patch);
+
+  // 素材库图片：复用 assetStore 的 imageCache（与素材弹窗同一份缓存，按角色卡归属校验）
+  const assetImageCache = useAssetStore((s) => s.imageCache);
+  const assetCacheOwnerCardId = useAssetStore((s) => s.currentCharacterCardId);
+  const loadAssets = useAssetStore((s) => s.loadAssets);
+  const illustrationCount = assetCacheOwnerCardId === characterCardId
+    ? Object.keys(assetImageCache?.illustration || {}).length
+    : 0;
+  const threeViewCount = assetCacheOwnerCardId === characterCardId
+    ? Object.keys(assetImageCache?.['three-view'] || {}).length
+    : 0;
+
+  // 打开面板时确保素材缓存属于当前角色（否则计数与生成时都取不到图）
+  useEffect(() => {
+    if (!characterCardId || assetCacheOwnerCardId === characterCardId) return;
+    void loadAssets(characterCardId, 'illustration');
+    void loadAssets(characterCardId, 'three-view');
+    void loadAssets(characterCardId, 'general');
+  }, [characterCardId, assetCacheOwnerCardId, loadAssets]);
 
   // 角色特征分类列表（Spec: fix-conversation-image-generation-bugs / Bug 3）
   const characterTraits = useCharacterTraitStore(s => s.traits);
@@ -474,6 +532,57 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
                 disabled={!imageGenEnabled}
               />
             </div>
+            {/* [2026-11-14] 参考图（仅自然语言可编辑引擎）：来源直接取角色素材库，无需上传。
+                Qwen 经 ImageStitch、MiniMax 走 ComfyUI 编辑工作流；SDXL/Anima 不支持故只显示说明。
+                图片选择逻辑复用 selectQwenReferences（单一真源，含角色归属校验防串号）。 */}
+            <div className="image-gen-config-row">
+              <span className="image-gen-config-label">
+                使用参考图
+                <Tooltip title={`参考图来自角色素材库（无需上传），生成时与提示词一起交给模型编辑。仅自然语言可编辑引擎支持（Qwen-Image 2.1 / MiniMax-H3-Image）；SDXL 与 Anima 不支持。只提供「定妆类」素材（角色卡图片 / 立绘 / 三视图），最多送 ${CONVERSATION_REFERENCE_LIMIT} 张——通用素材含多人场景图，作为参考图会让画面出现多个角色，故不提供。`}>
+                  <QuestionCircleOutlined className="image-gen-tooltip-icon" />
+                </Tooltip>
+              </span>
+              {referenceSupported ? (
+                <Switch
+                  size="small"
+                  checked={referencePrefs.enabled}
+                  onChange={(v) => updatePref({ enabled: v })}
+                  disabled={!imageGenEnabled}
+                />
+              ) : (
+                <span className="image-gen-reference-unsupported">
+                  {describeImageEngine(sdModelType)} 不支持参考图
+                </span>
+              )}
+            </div>
+            {referenceSupported && referencePrefs.enabled && (
+              <div className="image-gen-reference-sources">
+                <Checkbox
+                  checked={referencePrefs.useAvatar}
+                  onChange={(e) => updatePref({ useAvatar: e.target.checked })}
+                  disabled={!imageGenEnabled}
+                >
+                  角色卡图片
+                </Checkbox>
+                <Checkbox
+                  checked={referencePrefs.useIllustration}
+                  onChange={(e) => updatePref({ useIllustration: e.target.checked })}
+                  disabled={!imageGenEnabled || illustrationCount === 0}
+                >
+                  立绘<span className="image-gen-reference-count">（{illustrationCount}）</span>
+                </Checkbox>
+                <Checkbox
+                  checked={referencePrefs.useThreeView}
+                  onChange={(e) => updatePref({ useThreeView: e.target.checked })}
+                  disabled={!imageGenEnabled || threeViewCount === 0}
+                >
+                  三视图<span className="image-gen-reference-count">（{threeViewCount}）</span>
+                </Checkbox>
+                {!hasAnyReferenceSource(referencePrefs) && (
+                  <div className="image-gen-config-hint">至少勾选一个来源才会送参考图</div>
+                )}
+              </div>
+            )}
             {/* 互动标签权重提升（Spec: enhance-conversation-interaction-prompt-recognition）
                 互动标签（disembodied_hand / hugging_another 等）拼接位置靠后，
                 角色特征较多时容易被图像模型忽略，通过分类级权重提升加强 */}
@@ -784,6 +893,82 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
 
   const memoryTabContent = (
     <>
+      {/* Spec: refactor-memory-table-to-narrative-timeline / Task 7 —— 记忆模式切换 */}
+      <div>
+        <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--config-panel-sub-title-color)', marginBottom: 8 }}>
+          记忆模式
+        </div>
+        <Select
+          size="small"
+          style={{ width: '100%' }}
+          value={memoryMode ?? (memoryTableEnabled ? 'table' : 'off')}
+          onChange={(v) => onMemoryModeChange?.(v)}
+          options={[
+            { value: 'narrative', label: '叙事记忆（推荐）' },
+            { value: 'table', label: '旧记忆表格（兼容）' },
+            { value: 'off', label: '关闭记忆' },
+          ]}
+        />
+        <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 4 }}>
+          {memoryMode === 'narrative'
+            ? '以第三人称剧情时间线 + 事实档案注入上下文：无表格索引，弱模型更稳定，长度受预算约束'
+            : memoryMode === 'table'
+              ? '沿用旧表格协议（insertRow/updateRow/deleteRow），需要模型理解表格行列索引'
+              : '关闭后不写入也不注入任何记忆'}
+        </div>
+        {memoryMode === 'narrative' && (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <Switch size="small" checked={memoryTableAutoOrganize} onChange={onMemoryTableAutoOrganizeToggle} />
+              <span style={{ fontSize: 12 }}>自动记录记忆（每轮）</span>
+            </div>
+            {!memoryTableAutoOrganize && (
+              <div style={{ fontSize: 12, color: '#faad14', marginBottom: 8 }}>
+                未开启时不会写入任何事件，预览里也会是空的
+              </div>
+            )}
+            <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginBottom: 4 }}>
+              写入档位
+            </div>
+            <Select
+              size="small"
+              style={{ width: '100%' }}
+              value={memoryWriteLevel ?? 'lite'}
+              onChange={(v) => onMemoryWriteLevelChange?.(v)}
+              options={[
+                { value: 'lite', label: '精简：只记事件（适合小模型）' },
+                { value: 'structured', label: '完整：事件 + 事实档案' },
+              ]}
+            />
+            <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 10, marginBottom: 4 }}>
+              摘要间隔
+            </div>
+            <Select
+              size="small"
+              style={{ width: '100%' }}
+              value={memoryCompactEveryTurns ?? 10}
+              onChange={(v) => onMemoryCompactEveryTurnsChange?.(v)}
+              options={[5, 10, 20, 50].map((n) => ({
+                value: n,
+                label: `每 ${n} 轮：把更早的事件压缩为摘要`,
+              }))}
+            />
+            <div style={{ fontSize: 11, color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 4 }}>
+              最近 N 轮保持逐条事件，更早的压成摘要以控制上下文长度
+            </div>
+            <Button
+              size="small"
+              type="link"
+              icon={<EyeOutlined />}
+              style={{ paddingLeft: 0, marginTop: 4 }}
+              onClick={() => setNarrativePreviewOpen(true)}
+            >
+              预览当前记忆
+            </Button>
+          </div>
+        )}
+      </div>
+      <div className="config-panel-divider" />
       <div>
         <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--config-panel-sub-title-color)', marginBottom: 8 }}>
           记忆与上下文增强
@@ -799,25 +984,34 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
         </div>
       </div>
       <div className="config-panel-divider" />
-      <div>
-        <MemoryTablePanel
-          enabled={memoryTableEnabled}
-          autoOrganize={memoryTableAutoOrganize}
-          organizeMode={memoryTableOrganizeMode}
-          associatedTemplateId={memoryTableTemplateId}
-          associatedTemplateName={memoryTableTemplateName}
-          characterCardName={characterCardName}
-          onToggle={onMemoryTableToggle}
-          onAutoOrganizeToggle={onMemoryTableAutoOrganizeToggle}
-          onOrganizeModeChange={onMemoryTableOrganizeModeChange}
-          onTemplateAssociate={onMemoryTableTemplateAssociate}
-          onManualOrganize={onMemoryTableManualOrganize}
-          manualOrganizing={memoryTableManualOrganizing}
-        />
-        <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 4 }}>
-          AI 自动整理对话中的关键信息到表格
+      {memoryMode !== 'narrative' && (
+        <div>
+          <MemoryTablePanel
+            enabled={memoryTableEnabled}
+            autoOrganize={memoryTableAutoOrganize}
+            organizeMode={memoryTableOrganizeMode}
+            associatedTemplateId={memoryTableTemplateId}
+            associatedTemplateName={memoryTableTemplateName}
+            characterCardName={characterCardName}
+            onToggle={onMemoryTableToggle}
+            onAutoOrganizeToggle={onMemoryTableAutoOrganizeToggle}
+            onOrganizeModeChange={onMemoryTableOrganizeModeChange}
+            onTemplateAssociate={onMemoryTableTemplateAssociate}
+            onManualOrganize={onMemoryTableManualOrganize}
+            manualOrganizing={memoryTableManualOrganizing}
+          />
+          <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 4 }}>
+            AI 自动整理对话中的关键信息到表格
+          </div>
         </div>
-      </div>
+      )}
+      {/* 叙事记忆预览：只读查看当前事件 / 档案 / 摘要 / 真实注入文本 */}
+      <NarrativeMemoryPreviewModal
+        open={narrativePreviewOpen}
+        onClose={() => setNarrativePreviewOpen(false)}
+        chatId={characterCardName || characterCardId}
+        autoOrganize={memoryTableAutoOrganize}
+      />
     </>
   );
 

@@ -1,5 +1,7 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { Button, Dropdown, Space, Tooltip, message, Modal, Input, Spin, Progress } from 'antd';
+import { Button, Dropdown, Space, Tooltip, message, Input, Spin, Progress } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../AppModal';
 import type { InputRef } from 'antd';
 import { useSettingStore } from '../../../stores/settingStore';
 import { useLogStore } from '../../../stores/logStore';

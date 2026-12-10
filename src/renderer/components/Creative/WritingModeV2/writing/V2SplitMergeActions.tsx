@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { Button, InputNumber, List, Modal, Space, Tag, message, theme } from 'antd';
+import { Button, InputNumber, List, Space, Tag, message, theme } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import { ScissorOutlined, MergeCellsOutlined } from '@ant-design/icons';
 import type {
   WritingProject,

@@ -4,12 +4,24 @@ import path from 'path';
 // 数据服务模块（./ipc 及其传递依赖）必须在 whenReady 内动态 import——模块级单例
 // （CategoryDictionaryService / ThumbnailService / storageManager 等）在构造时即锁定
 // userData 派生路径，若 setPath 晚于它们被 import，路径会分裂到旧 APPDATA 与新 appData 两处。
-import { getDataRoot } from './utils/appPath';
+import { getDataRoot, isDevRuntime } from './utils/appPath';
 import { migrateUserDataOnce } from './services/dataMigrationService';
+
+// [2026-11-10] 启动性能埋点：以主进程模块求值时刻为 0 点输出各阶段耗时。
+// 与渲染层 [perf] 日志同前缀，主进程会把渲染层的 [perf] 行转发到同一份日志里。
+const __bootT0 = performance.now();
+function mainPerf(name: string): void {
+  console.log(
+    `[perf] main:${name} ${Math.round(performance.now() - __bootT0)}ms uptime=${Math.round(process.uptime() * 1000)}ms`
+  );
+}
+mainPerf('module-loaded');
 
 // ========== [Spec: migrate-user-data-to-project-root] dev 模式：一次性迁移 + userData 单点重定向 ==========
 // 必须在模块顶层执行（先于任何数据服务模块被 import）。迁移失败则回退旧目录，系统不中断。
-if (!app.isPackaged) {
+// [2026-10-24] 判定由 `!app.isPackaged` 改为 `isDevRuntime()`：Electron 33 在 `electron .`
+// 启动时 `app.isPackaged` 实测为 true，会让本段静默跳过 → 数据根落到空的 %APPDATA% → 资源加载不出来。
+if (isDevRuntime()) {
   const mig = migrateUserDataOnce();
   if (!mig.fallback) {
     app.setPath('userData', getDataRoot());
@@ -54,7 +66,12 @@ export function sendLogToRenderer(message: string, type: 'error' | 'warn' | 'inf
   console.log(`[${type.toUpperCase()}] ${message}`);
 }
 
-function createWindow() {
+/**
+ * [2026-11-10] 创建窗口。loadContent=false 时只建窗（白底）不加载页面，
+ * 由调用方在 IPC 就绪后再 loadWindowContent() —— 目的是让窗口更早出现，
+ * 而不是让用户先盯着「什么都没有」等主进程把数据服务模块加载完。
+ */
+function createWindow(loadContent = true) {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -94,14 +111,21 @@ function createWindow() {
       });
     });
 
-  if (isDev) {
-    const devUrl = 'http://localhost:5174';
-    console.log(`Loading development URL: ${devUrl}`);
-    mainWindow.loadURL(devUrl);
-  } else {
-    console.log('Loading production file');
-    mainWindow.loadFile(path.join(__dirname, '../index.html'));
+  if (loadContent) {
+    loadWindowContent();
   }
+
+  // [2026-11-10] 窗口可见性里程碑：did-finish-load 之前窗口只有白底，
+  // ready-to-show 才是「用户能看见界面」的时刻。
+  mainWindow.webContents.on('did-finish-load', () => mainPerf('renderer-did-finish-load'));
+  mainWindow.once('ready-to-show', () => mainPerf('window-ready-to-show'));
+  // [2026-11-10] 把渲染进程的 [perf] 单行日志转发到主进程控制台，
+  // 让启动/切页/数据加载耗时与主进程日志落在同一份文件，便于脚本解析前后对比。
+  mainWindow.webContents.on('console-message', (_event, _level, message) => {
+    if (typeof message === 'string' && message.startsWith('[perf]')) {
+      console.log(message);
+    }
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -113,7 +137,25 @@ function createWindow() {
   });
 }
 
+/** [2026-11-10] 真正把页面装进已创建的窗口（dev 走 dev server，prod 走 dist/index.html） */
+function loadWindowContent(): void {
+  if (!mainWindow) return;
+  if (isDev) {
+    const devUrl = 'http://localhost:5174';
+    console.log(`Loading development URL: ${devUrl}`);
+    mainWindow.loadURL(devUrl);
+  } else {
+    console.log('Loading production file');
+    mainWindow.loadFile(path.join(__dirname, '../index.html'));
+  }
+}
+
 app.whenReady().then(async () => {
+  mainPerf('when-ready');
+  // [2026-11-10] 先建窗（白底）再加载数据服务模块：用户更早看到应用窗口出现，
+  // 而不是先盯着桌面等主进程把整条 IPC/服务依赖图加载完。页面内容在 IPC 就绪后立刻装入。
+  createWindow(false);
+  mainPerf('window-created-early');
   // [Spec: migrate-user-data-to-project-root] 数据服务模块必须在此动态 import：
   // setPath 已在模块顶层完成（先于一切数据服务 import），此时所有 userData 派生路径正确。
   const [ipc, writingHandlers, aiHandlers, lanServer] = await Promise.all([
@@ -126,9 +168,14 @@ app.whenReady().then(async () => {
   abortAllAIRequests = aiHandlers.abortAllAIRequests;
   startLanApiServer = lanServer.startLanApiServer;
   stopLanApiServer = lanServer.stopLanApiServer;
+  mainPerf('module-graph-imported');
 
-  createWindow();
   ipc.setupIpcHandlers();
+  mainPerf('ipc-ready');
+
+  // IPC 就绪后才装页面：保证渲染进程首个 IPC（setting:load）一定能被响应
+  loadWindowContent();
+  mainPerf('content-load-started');
 
   // dev-only：无头 E2E 自动执行（Spec: add-novel-writing-pipeline-api）
   // 通过环境变量 PIPELINE_E2E_SCALE=smoke|full|v2-integrated 触发；打包版忽略。
@@ -137,7 +184,7 @@ app.whenReady().then(async () => {
   //   整合剧情审核单条修正 + 表格整理 + 表格上下文注入，报告落盘 exports/v2-integrated-report-*.json
   // 完成后不退出，便于 UI 查看。
   const e2eScale = process.env.PIPELINE_E2E_SCALE;
-  if (!app.isPackaged && (e2eScale === 'smoke' || e2eScale === 'full' || e2eScale === 'v2-integrated')) {
+  if (isDevRuntime() && (e2eScale === 'smoke' || e2eScale === 'full' || e2eScale === 'v2-integrated')) {
     const { writingPipelineService } = await import('./services/writing/WritingPipelineService');
     setTimeout(() => {
       const runner =
@@ -170,7 +217,9 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      // [2026-11-10] 激活路径要「建窗 + 装页面」两步都做
+      createWindow(false);
+      loadWindowContent();
     }
   });
 });

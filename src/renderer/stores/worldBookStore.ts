@@ -7,6 +7,9 @@ import type {
   WorldBookTagAssociation,
   WorldBookTagData,
 } from '../types/worldBook';
+import { perfStart } from '../utils/perfTrace';
+import { createSwrCache } from '../utils/swrCache';
+import type { FetchListOptions } from './dataStore';
 
 interface WorldBookState {
   worldBooks: WorldBookMeta[];
@@ -17,7 +20,11 @@ interface WorldBookState {
   currentWorldBookPath: string | null;
   tags: WorldBookTag[];
   associations: WorldBookTagAssociation[];
-  fetchWorldBooks: () => Promise<void>;
+  fetchWorldBooks: (options?: FetchListOptions) => Promise<void>;
+  /** 世界书有增删改后调用：让下一次读取一定回源 */
+  invalidateWorldBooks: () => void;
+  /** 定时刷新用：仅在有缓存时后台回源 */
+  revalidateWorldBooks: () => Promise<void>;
   readWorldBook: (path: string) => Promise<WorldBookData | null>;
   writeWorldBook: (path: string, data: WorldBookData) => Promise<boolean>;
   deleteWorldBook: (path: string) => Promise<boolean>;
@@ -37,6 +44,12 @@ interface WorldBookState {
   setWorldBookDir: (dir: string) => void;
   clearCurrentWorldBook: () => void;
 }
+
+/** 世界书列表缓存（进程内，生命周期 = 渲染进程） */
+const worldBooksCache = createSwrCache<WorldBookMeta[]>({
+  name: 'worldbooks',
+  loader: () => window.electronAPI.worldBook.list(),
+});
 
 export const useWorldBookStore = create<WorldBookState>((set, get) => ({
   worldBooks: [],
@@ -63,15 +76,39 @@ export const useWorldBookStore = create<WorldBookState>((set, get) => ({
     associations: [],
   }),
 
-  fetchWorldBooks: async () => {
+  fetchWorldBooks: async (options) => {
+    const force = options?.force === true;
+    const cached = worldBooksCache.peek();
+
+    if (cached && !force) {
+      // cache-first：立即用缓存渲染，后台静默回源（回源有变化再更新一次）
+      set({ worldBooks: cached, loading: false, error: null });
+      void (async () => {
+        const fresh = await worldBooksCache.revalidate();
+        if (fresh) set((state) => (state.worldBooks === fresh ? state : { worldBooks: fresh }));
+      })();
+      return;
+    }
+
+    const endPerf = perfStart('data:worldbooks');
     set({ loading: true, error: null });
     try {
-      const worldBooks = await window.electronAPI.worldBook.list();
-      set({ worldBooks: worldBooks || [], loading: false });
+      const worldBooks = (await worldBooksCache.load({ force: true })) || [];
+      set({ worldBooks, loading: false });
+      endPerf({ count: worldBooks.length, mode: cached ? 'force' : 'cold' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch world books';
       set({ error: msg, loading: false, worldBooks: [] });
+      endPerf({ error: 1 });
     }
+  },
+
+  invalidateWorldBooks: () => worldBooksCache.invalidate(),
+
+  revalidateWorldBooks: async () => {
+    if (!worldBooksCache.hasData()) return;
+    const fresh = await worldBooksCache.revalidate();
+    if (fresh) set((state) => (state.worldBooks === fresh ? state : { worldBooks: fresh }));
   },
 
   readWorldBook: async (path: string) => {
@@ -92,6 +129,8 @@ export const useWorldBookStore = create<WorldBookState>((set, get) => ({
     try {
       const result = await window.electronAPI.worldBook.write(path, data);
       if (result && result.success) {
+        // [2026-11-10] 写成功后失效列表缓存：下一次读一定回源（新建世界书后能立刻看到）
+        worldBooksCache.invalidate();
         return true;
       }
       return false;
@@ -105,6 +144,8 @@ export const useWorldBookStore = create<WorldBookState>((set, get) => ({
   deleteWorldBook: async (path: string) => {
     try {
       const result = await window.electronAPI.worldBook.delete(path);
+      // [2026-11-10] 删除成功后失效列表缓存，避免删完仍看到旧条目
+      if (result && result.success) worldBooksCache.invalidate();
       return !!(result && result.success);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to delete world book';

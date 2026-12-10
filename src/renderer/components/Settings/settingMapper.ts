@@ -36,6 +36,9 @@ export interface BlockedWordsPanelRef {
   current: {
     getFormValues(): PanelFormValues | undefined;
     getDialogueNaturalnessValues(): PanelFormValues | undefined;
+    // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+    // 人类表达基线取值；必须可选——未挂载 / 旧 mock 面板不提供该方法时省略 humanStyle 键
+    getHumanStyleValues?(): PanelFormValues | undefined;
   } | null;
 }
 
@@ -59,6 +62,8 @@ export interface EngineFormValues {
   api_key_transmission?: string;
   agentModeOverride?: string;
   max_tokens?: unknown;
+  /** [2026-11-30] 模型上下文窗口（token）；0/空 = 未知 */
+  context_window?: unknown;
   temperature?: unknown;
   top_p?: unknown;
   top_k?: unknown;
@@ -116,6 +121,11 @@ export function mapEngineFormValues(
     api_key_transmission: values.api_key_transmission || 'header',
     agentModeOverride: values.agentModeOverride || 'auto',
     max_tokens: toOptionalNumber(values.max_tokens) ?? DEFAULT_ENGINE_PARAMS.maxTokens,
+    // [2026-11-30] 上下文窗口：0 / 空视为未知（undefined），与其他「缺省不注入」字段一致
+    context_window: (() => {
+      const cw = toOptionalNumber(values.context_window);
+      return cw !== undefined && cw > 0 ? cw : undefined;
+    })(),
     temperature: toOptionalNumber(values.temperature) ?? DEFAULT_ENGINE_PARAMS.temperature,
     top_p: toOptionalNumber(values.top_p),
     top_k: toOptionalNumber(values.top_k),
@@ -220,6 +230,11 @@ export function buildEngineFormValuesFromSetting(setting: AppSetting): Record<st
       typeof engine?.max_tokens === 'number' && engine.max_tokens > 0
         ? engine.max_tokens
         : DEFAULT_ENGINE_PARAMS.maxTokens,
+    // [2026-11-30] 上下文窗口：未知时留空（不回退默认值，避免伪造上下文窗口）
+    context_window:
+      typeof engine?.context_window === 'number' && engine.context_window > 0
+        ? engine.context_window
+        : undefined,
     temperature:
       typeof engine?.temperature === 'number' && engine.temperature >= 0 && engine.temperature <= 2
         ? engine.temperature
@@ -263,6 +278,7 @@ export const MAIN_FORM_DIRTY_FIELDS: readonly string[] = [
   'api_key_transmission',
   'agentModeOverride',
   'max_tokens',
+  'context_window',
   'temperature',
   'top_p',
   'top_k',
@@ -314,6 +330,9 @@ export function buildUpdatedSetting(
   const tagRagConfig = refs.tagRag?.current?.getFormValues();
   const blockedWordsConfig = refs.blockedWords?.current?.getFormValues();
   const dialogueNaturalnessConfig = refs.blockedWords?.current?.getDialogueNaturalnessValues();
+  // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+  // 人类表达基线配置（可选方法：未提供时省略 humanStyle 键，沿用 setting 现存值）
+  const humanStyleConfig = refs.blockedWords?.current?.getHumanStyleValues?.();
 
   return {
     ...setting,
@@ -328,6 +347,8 @@ export function buildUpdatedSetting(
     ...(tagRagConfig ? { tagRag: tagRagConfig } : {}),
     ...(blockedWordsConfig ? { forbiddenWords: blockedWordsConfig } : {}),
     ...(dialogueNaturalnessConfig ? { dialogueNaturalness: dialogueNaturalnessConfig } : {}),
+    // [2026-10-29] Spec: build-human-style-sample-calibration / Task 8
+    ...(humanStyleConfig ? { humanStyle: humanStyleConfig } : {}),
   } as AppSetting;
 }
 

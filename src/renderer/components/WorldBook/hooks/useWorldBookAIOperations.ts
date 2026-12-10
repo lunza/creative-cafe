@@ -1,5 +1,7 @@
 import { useCallback, useRef, useEffect, useState } from 'react';
-import { message, Modal } from 'antd';
+import { message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
 import { useSettingStore } from '../../../stores/settingStore';
 import {
   createDefaultEntry,
@@ -12,6 +14,8 @@ import type { UseWorldBookFormStateReturn } from './useWorldBookFormState';
 import { withHumanizerRules, withHumanizerGenerationRules } from '../../../../shared/prompts/humanizerPolish';
 // Spec: settings-feature-optimization-report / H-1（日志脱敏：Authorization 头 / api_key 请求体不落日志）
 import { redactSecrets } from '../../../../shared/utils/redactSecrets';
+// [2026-11-29] 端点 URL 单一真源：本文件原有 14 处内联拼接，地址含 /v1 时会拼成 /v1/v1/... → 404
+import { buildChatCompletionsUrl } from '../../../../shared/utils/apiUrl';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
 import { DEFAULT_ENGINE_PARAMS } from '../../../../shared/settingDefaults';
 
@@ -175,13 +179,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     }
 
     // 根据 API 模式构建请求 URL
-    if (apiUrl.endsWith('/v1/chat/completions')) {
-      requestUrl = apiUrl;
-    } else {
-      // 确保 apiUrl 以 / 结尾，然后添加路径
-      const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-      requestUrl = baseUrl + 'v1/chat/completions';
-    }
+    requestUrl = buildChatCompletionsUrl(apiUrl);
 
     // 构建 chat_completion 模式的请求体
     requestBody = {
@@ -305,7 +303,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       }
 
       // 发送请求
-      const requestUrl = apiUrl + '/v1/chat/completions';
+      const requestUrl = buildChatCompletionsUrl(apiUrl);
       const requestBody: any = {
         model: modelName,
         messages: [
@@ -398,12 +396,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
 
       // 根据 API 模式构建请求 URL
       let requestUrl: string;
-      if (api_url.endsWith('/v1/chat/completions')) {
-        requestUrl = api_url;
-      } else {
-        const baseUrl = api_url.endsWith('/') ? api_url : api_url + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(api_url);
 
       const requestBody: any = {
         model: model_name,
@@ -519,13 +512,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     }
 
     // 根据 API 模式构建请求 URL
-    if (apiUrl.endsWith('/v1/chat/completions')) {
-      requestUrl = apiUrl;
-    } else {
-      // 确保 apiUrl 以 / 结尾，然后添加路径
-      const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-      requestUrl = baseUrl + 'v1/chat/completions';
-    }
+    requestUrl = buildChatCompletionsUrl(apiUrl);
 
     // 构建 chat_completion 模式的请求体
     requestBody = {
@@ -663,12 +650,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     }
 
     // 根据 API 模式构建请求 URL
-    if (apiUrl.endsWith('/v1/chat/completions')) {
-      requestUrl = apiUrl;
-    } else {
-      const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-      requestUrl = baseUrl + 'v1/chat/completions';
-    }
+    requestUrl = buildChatCompletionsUrl(apiUrl);
 
     // 构建请求体
     requestBody = {
@@ -819,12 +801,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     }
 
     // 根据 API 模式构建请求 URL
-    if (api_url.endsWith('/v1/chat/completions')) {
-      requestUrl = api_url;
-    } else {
-      const baseUrl = api_url.endsWith('/') ? api_url : api_url + '/';
-      requestUrl = baseUrl + 'v1/chat/completions';
-    }
+    requestUrl = buildChatCompletionsUrl(api_url);
 
     requestBody = {
       model: model_name,
@@ -2015,12 +1992,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       };
 
       // 根据 API 模式构建请求 URL
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,
@@ -2265,12 +2237,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       };
 
       // 根据 API 模式构建请求 URL
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,
@@ -2465,7 +2432,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       let requestBody: any;
       let requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 
-      requestUrl = apiUrl.endsWith('/v1/chat/completions') ? apiUrl : (apiUrl.endsWith('/') ? apiUrl + 'v1/chat/completions' : apiUrl + '/v1/chat/completions');
+      requestUrl = buildChatCompletionsUrl(apiUrl);
       requestBody = {
         model: modelName,
         messages: [
@@ -2605,12 +2572,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       };
 
       // 根据 API 模式构建请求 URL
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,
@@ -2734,12 +2696,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       };
 
       // 根据 API 模式构建请求 URL
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,
@@ -2871,12 +2828,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       let requestBody: any;
       let requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
       requestBody = {
         model: modelName,
         messages: [
@@ -3102,12 +3054,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       let requestBody: any;
       let requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
 
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,
@@ -3320,12 +3267,7 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
       };
 
       // 根据 API 模式构建请求 URL
-      if (apiUrl.endsWith('/v1/chat/completions')) {
-        requestUrl = apiUrl;
-      } else {
-        const baseUrl = apiUrl.endsWith('/') ? apiUrl : apiUrl + '/';
-        requestUrl = baseUrl + 'v1/chat/completions';
-      }
+      requestUrl = buildChatCompletionsUrl(apiUrl);
 
       requestBody = {
         model: modelName,

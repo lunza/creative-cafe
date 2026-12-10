@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Breadcrumb, Button, Typography, message, Modal, Space, Select, Input, Spin } from 'antd';
+import { Breadcrumb, Button, Typography, message, Space, Select, Input, Spin } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import { ArrowLeftOutlined, SaveOutlined, RobotOutlined, FileTextOutlined, DownloadOutlined, UploadOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useCreativeStore } from '../../stores/creativeStore';
 import { useUIStore } from '../../stores/uiStore';

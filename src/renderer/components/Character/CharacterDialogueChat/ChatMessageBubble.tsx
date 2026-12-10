@@ -1,12 +1,18 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Tooltip, Modal, Tag, Collapse } from 'antd';
-import { CopyOutlined, CheckOutlined, ReloadOutlined, DoubleRightOutlined, RetweetOutlined, LoadingOutlined, EditOutlined, TableOutlined, WarningOutlined, RollbackOutlined, PictureOutlined, DeleteOutlined, LeftOutlined, RightOutlined, DownOutlined, CheckCircleOutlined, BulbOutlined } from '@ant-design/icons';
+import { Tooltip, Tag, Collapse } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../Common/AppModal';
+import { CopyOutlined, CheckOutlined, ReloadOutlined, DoubleRightOutlined, RetweetOutlined, LoadingOutlined, EditOutlined, TableOutlined, WarningOutlined, RollbackOutlined, PictureOutlined, DeleteOutlined, LeftOutlined, RightOutlined, DownOutlined, CheckCircleOutlined, BulbOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { MessageRenderer } from './MessageRenderer';
 import ImageStageProgress from './ImageStageProgress';
 import { ChatMessage, ChatMessageVersionInfo } from './CharacterDialogueChat.types';
 import { EMOTION_PRESETS } from './PromptBuilder';
 import './ChatMessageBubble.css';
-import { formatTimestamp } from './CharacterDialogueChat.utils';
+import { formatTimestamp, buildGeneratingLabel } from './CharacterDialogueChat.utils';
+import { formatSelfDriveBadge } from './selfDrivePrompts';
+// [2026-11-13] 四引擎接线（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
+// 自然语言形态判断走 isNaturalLanguageEngine（Qwen ∪ MiniMax），引擎名展示走 describeImageEngine
+import { isNaturalLanguageEngine, describeImageEngine } from './imageEngine';
 
 interface ChatMessageBubbleProps {
   message: ChatMessage;
@@ -33,6 +39,14 @@ interface ChatMessageBubbleProps {
   imageGenEnabled?: boolean;
   /** 是否正在生成图片（Spec: add-conversation-image-generation） */
   isGeneratingImage?: boolean;
+  /**
+   * [2026-10-23] 当前生成引擎（Spec: qwen-image-2-1-… / AC-6 / NFR-4）。
+   * 驱动两处形态切换：
+   *  - 生成中占位：「标签生成/标签审计」vs「画面描述」
+   *  - 生成完成快照面板：「本次生成标签」vs「本次画面描述」
+   * 缺省 'sdxl'，保证 SDXL 行为与改造前一致（AC-8）。
+   */
+  imageEngine?: 'sdxl' | 'qwen-image-2.1' | 'anima' | 'minimax-h3';
   /** 点击生成图片按钮回调（Spec: add-conversation-image-generation） */
   onGenerateImage?: (messageId: string) => void;
   /** 角色卡 ID（Spec: fix-conversation-image-generation-bugs），用于从 assetId 异步加载图片 */
@@ -66,6 +80,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
   showThinking = false,
   imageGenEnabled,
   isGeneratingImage = false,
+  imageEngine = 'sdxl',
   onGenerateImage,
   characterCardId,
   onDeleteImage,
@@ -442,6 +457,16 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
                 #{aiSequenceNumber}
               </span>
             )}
+            {/* [2026-12-08] 自驱标记：该条不是回复用户，而是角色自主叙述一段时间内的行动 */}
+            {!isUser && message.selfDrive && (
+              <span
+                className="chat-msg-self-drive-badge"
+                title="角色自驱：按时间轴自主叙述，不是回复你的消息"
+              >
+                <ClockCircleOutlined style={{ fontSize: '10px', marginRight: 3 }} />
+                {formatSelfDriveBadge(message.selfDrive)}
+              </span>
+            )}
           </div>
 
           <div className={`chat-msg-bubble ${isUser ? 'is-user' : 'is-assistant'}`}>
@@ -550,7 +575,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
                       // 生成中：阶段状态占位（SubTask 5.1）
                       // 【Phase 2 / M2】文案占位升级为阶段进度条（三阶段流水线 + 实时耗时 + 预计耗时）
                       <div className="chat-msg-image-placeholder">
-                        <ImageStageProgress phase={imageAttachment.phase} />
+                        <ImageStageProgress phase={imageAttachment.phase} engine={imageEngine} />
                       </div>
                     ) : isImageError ? (
                       // 错误状态：显示错误信息 + 重试按钮（SubTask 5.2）
@@ -625,9 +650,43 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
                           </Tooltip>
                         </div>
                         {/* 【Spec: enhance-conversation-image-auditability / Task 5.1】图片下方标签展示面板
-                            仅在 idle 状态渲染；旧数据（无 usedTags）显示「此历史版本无标签快照」提示 */}
+                            仅在 idle 状态渲染；旧数据（无 usedTags）显示「此历史版本无标签快照」提示
+                            [2026-10-23] Qwen-Image 2.1 形态：该引擎不产标签，面板改为「本次画面描述」，
+                            展示提交给模型的完整自然语言描述（usedPrompt）。判断依据优先取历史项上的
+                            engine 快照（历史图可能是切换引擎前生成的），缺失时回退当前引擎。 */}
                         {message.imageAttachment?.status === 'idle' && currentHistoryItem && (
-                          currentHistoryItem.usedTags ? (
+                          isNaturalLanguageEngine(currentHistoryItem.engine ?? imageEngine) ? (
+                            <div className="chat-msg-image-tags-panel">
+                              <button
+                                type="button"
+                                className="chat-msg-image-tags-panel-header"
+                                onClick={() => setTagsPanelExpanded(!tagsPanelExpanded)}
+                              >
+                                {tagsPanelExpanded ? <DownOutlined /> : <RightOutlined />}
+                                <span>查看本次画面描述</span>
+                                <Tag className="chat-msg-image-tags-count">{describeImageEngine(currentHistoryItem.engine ?? imageEngine)} · 自然语言</Tag>
+                              </button>
+                              {tagsPanelExpanded && (
+                                <div className="chat-msg-image-tags-panel-body">
+                                  {currentHistoryItem.usedPrompt ? (
+                                    <div className="chat-msg-image-tag-description">
+                                      {currentHistoryItem.usedPrompt}
+                                    </div>
+                                  ) : (
+                                    <div className="chat-msg-image-tag-description chat-msg-image-tag-description-empty">
+                                      此历史版本无画面描述快照
+                                    </div>
+                                  )}
+                                  {currentHistoryItem.usedNegativePrompt && (
+                                    <div className="chat-msg-image-tag-description chat-msg-image-tag-description-negative">
+                                      <span className="chat-msg-image-removed-tags-label">不要出现的画面内容：</span>
+                                      {currentHistoryItem.usedNegativePrompt}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ) : currentHistoryItem.usedTags ? (
                             <div className="chat-msg-image-tags-panel">
                               <button
                                 type="button"
@@ -842,7 +901,7 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
             <div className="chat-msg-generating">
               <span className="chat-msg-generating-text">
                 <LoadingOutlined style={{ fontSize: '10px' }} spin />
-                Generating...
+                {buildGeneratingLabel(message.knowledgeHits)}
               </span>
             </div>
           )}

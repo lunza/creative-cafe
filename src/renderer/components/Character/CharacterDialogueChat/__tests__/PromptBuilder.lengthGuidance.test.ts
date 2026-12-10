@@ -3,7 +3,7 @@
  *
  * 验证目标：
  * 1. buildLengthGuidancePrompt 日常模式输出信息密度引导（"通常 X 字左右"+实质推进），
- *    不再包含硬性字数下限与"三要素"表述（Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2）
+ *    并含明确字数下限（[2026-10-29] 部分模型忽略软参考），同时保留反填充约束
  * 2. 强化模式（strengthen=true）保留硬性字数下限与"重要提醒"段
  *    （Spec: fix-ai-response-length-degradation 救火机制原样保留）
  * 3. buildLengthGuidancePrompt 在 minResponseChars<=0 时返回空串
@@ -35,9 +35,12 @@ describe('buildLengthGuidancePrompt（Spec: fix-ai-response-length-degradation /
       expect(prompt).toContain('情节点');
     });
 
-    it('不再包含硬性字数下限与三要素表述（去填充式写作）', () => {
+    it('[2026-10-29] 日常模式含明确字数下限（部分模型忽略软参考），同时保留反填充约束', () => {
       const prompt = buildLengthGuidancePrompt(300, false, '艾莉');
-      expect(prompt).not.toContain('不少于 300 字');
+      expect(prompt).toContain('不得少于 300 字');
+      expect(prompt).toContain('硬性下限');
+      // 反填充：字数靠实质推进达成，禁止堆砌/复述凑字数
+      expect(prompt).toContain('禁止靠重复描写');
       expect(prompt).not.toContain('避免简短敷衍');
     });
 

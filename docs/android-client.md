@@ -1,6 +1,6 @@
 # 安卓客户端（android-client）开发与集成文档
 
-> Spec: `add-android-chat-client`（V1）/ `fix-android-chat-feature-parity`（V2 功能补全与布局修复）/ `fix-android-chat-parity-v3`（V3 对话模式对齐 + 主题切换）/ `add-mobile-character-card-editor`（V4 移动端角色卡编辑）/ `redesign-mobile-chat-ui`（V5 移动端 UI 全面重新设计）· 客户端为**纯客户端**形态：不含任何模型/提示词/生成参数等本地功能配置，全部功能由服务端 LAN API 决定；本地仅保存最近一次成功连接的服务器地址、界面主题偏好（亮/暗，纯外观）与角色卡编辑草稿（编辑中暂存，保存成功后清除，属数据暂存而非功能配置）。
+> Spec: `add-android-chat-client`（V1）/ `fix-android-chat-feature-parity`（V2 功能补全与布局修复）/ `fix-android-chat-parity-v3`（V3 对话模式对齐 + 主题切换）/ `add-mobile-character-card-editor`（V4 移动端角色卡编辑，**v1.44.0 已下线**）/ `redesign-mobile-chat-ui`（V5 移动端 UI 全面重新设计）/ `refactor-mobile-bedside-chat-ux`（V7 躺读体验）/ `redesign-mobile-minimal-chat-client`（v1.44.0 极简重构）· 客户端为**纯客户端**形态：不含任何模型/提示词/生成参数等本地功能配置，全部功能由服务端 LAN API 决定；v1.44.0 起本地仅保存最近一次成功连接的服务器地址与界面主题偏好（亮/暗，纯外观）。
 
 ## 1. 架构总览
 
@@ -15,7 +15,7 @@
 ```
 
 - **服务端**：Electron 主进程内嵌 Node `http` 服务，绑定 `0.0.0.0:8787`（默认），随桌面端启动自动开启；关闭桌面端即下线。对话历史与桌面端**共用同一存储**（`chatStorageService` / TestChatData），两端实时同源。V4 新增角色卡写端点，复用 `characterService` 既有 CRUD（与 PC 端 IPC 同一实现），双端数据同源。
-- **客户端**：React Native 0.87（新架构）+ react-native-paper（Material 3）+ zustand + react-native-sse + react-native-image-picker。四屏结构：连接页 → 角色列表页 → 对话页 → 角色卡编辑页。
+- **客户端**：React Native 0.87（新架构）+ react-native-paper（Material 3）+ zustand + react-native-sse。**三屏结构：自动发现连接页 → 角色列表页 → 对话页**（v1.44.0 起移除角色卡编辑屏与会话配置弹层，配置全部回 PC 端）。
 
 ## 2. 服务端 LAN API 说明
 
@@ -35,8 +35,8 @@ Base URL：`http://<电脑局域网IP>:8787`（端口可通过设置文件 `lanA
 | GET | `/api/characters/:id/expressions/:emotion` | 情绪立绘二进制 | `image/png` |
 | GET | `/api/chats/:characterId` | 历史消息 | `{ messages: [{ id, role, content, timestamp, emotion?, imageAttachment? }], updatedAt }` |
 | POST | `/api/chats/:characterId/messages` | 发送消息（SSE） | `text/event-stream` |
-| POST | `/api/chats/:characterId/clear` | 清空上下文 | `{ success: true }` |
-| POST | `/api/chats/:characterId/rollback` | 卷回消息（V5，body `{ messageId }`，从该 user 消息起截断） | `{ success: true, content, removedCount }` |
+| POST | `/api/chats/:characterId/clear` | 清空上下文（同时清空记忆表格与叙事记忆） | `{ success: true, memoryCleared?: { tableCleared, narrativeCleared, errors } }` |
+| POST | `/api/chats/:characterId/rollback` | 卷回消息（V5，body `{ messageId }`，从该 user 消息起截断；叙事模式同时回退记忆） | `{ success: true, content, removedCount, memoryRollback? }` |
 | GET | `/api/favorites` | 角色收藏列表（V6，与 PC 端共用 `userData/character-favorites.json`） | `{ favorites: [{ name, addedAt }] }`（name=文件名） |
 | PUT | `/api/favorites` | 全量替换收藏（V6，body `{ favorites: [{ fileName, addedAt }] }`，幂等） | `{ favorites: [...] }` |
 | GET | `/api/chats/:characterId/session-config` | 读取会话配置（V2） | `{ config: {...} }` |
@@ -45,6 +45,7 @@ Base URL：`http://<电脑局域网IP>:8787`（端口可通过设置文件 `lanA
 | GET | `/api/personas/:id/avatar` | 人设头像二进制（V2） | `image/png` 或 404 |
 | GET | `/api/knowledge-scopes` | 知识库作用域清单（V2） | `{ scopes: [{ id, label, sourceType, sourceName, vectorCount }] }` |
 | GET | `/api/chats/:characterId/memory-table` | 记忆表格数据（V2） | `{ enabled, sheets, headers, data, sheetDescriptions }` |
+| GET | `/api/chats/:characterId/memory-narrative` | 叙事记忆只读预览（v1.39.0） | `{ success, chatId, memoryMode, events, facts, arcs, meta, stats }` |
 | POST | `/api/chats/:characterId/messages/:messageId/image` | 生成对话图片（V2） | `{ imageAttachment: {...} }` |
 | GET | `/api/assets/:characterId/:assetId` | 读取素材图片（V2） | `image/png` |
 | PUT | `/api/characters/:id/card` | 更新角色卡字段（V4，白名单字段级合并） | `{ success: true }` |
@@ -101,6 +102,8 @@ data: {"messageId":"assistant-1787071212087-n2fsx3","emotion":"cheerfulness","co
 
 错误码：`AI_NOT_CONFIGURED`（服务端未配置引擎）/ `AI_TIMEOUT` / `AI_REQUEST_FAILED` / `AI_EMPTY_RESPONSE` / `CHARACTER_NOT_FOUND` / `BAD_REQUEST`。
 
+**客户端主动断开（V7 停止生成语义）**：客户端直接关闭 SSE 连接即可停止。服务端监听 `res.on('close')` 且 `!res.writableEnded`（正常完成时 `writableEnded=true`，不会误触发），随后 `AbortController.abort()` 中止上游 AI fetch；本轮 **user/assistant 均不落盘、不推送 `done`**。实测证据见 `docs/FIX_RECORDS.md` 2026-10-22 条目。
+
 ### 2.2 会话配置（V2 起，session-config）
 
 每角色独立持久化于服务端（`{userData}/data/lan-session-config/<hash>.json`，与桌面端配置互不影响）：
@@ -122,14 +125,22 @@ data: {"messageId":"assistant-1787071212087-n2fsx3","emotion":"cheerfulness","co
     "dry_multiplier": 0.4
   },
   "boundKnowledgeBaseIds": [],                  // 绑定的知识库作用域（RAG 检索注入）
-  "memoryTableEnabled": false,                  // 记忆表格（注入 + 编辑指令执行 + table 事件）
+  "memoryMode": "narrative" | "table" | "off",  // v1.39.0 记忆模式（未设置时按 memoryTableEnabled 回落）
+  "memoryTableEnabled": false,                  // 旧表格开关（= memoryMode === 'table'）
+  "memoryTableAutoOrganize": false,             // v1.39.0 叙事记忆自动记录（每轮 <memoryEdit>）
+  "memoryWriteLevel": "lite" | "structured",    // v1.39.0 写入档位
+  "memoryCompactEveryTurns": 10,                // v1.39.0 摘要间隔（2-50）
   "customStopSequencesEnabled": false,
   "customStopSequences": []                     // 自定义停止序列（与引擎停止序列合并）
 }
 ```
 
 - PUT 仅接受白名单字段，非法值返回 `400 VALIDATION_ERROR`；读缺省自动返回默认值。
-- **双源差异**：该配置仅作用于 LAN（安卓）会话管线；桌面端对话仍读桌面端自己的设置，两端互不干扰（历史消息存储仍同一份）。
+- **双源差异（v1.39.0 调整）**：会话参数仍仅作用于 LAN（安卓）会话管线；
+  但**记忆 4 字段以角色卡同目录 `.json`（桌面端角色配置）为唯一真源**，
+  `GET` 时合并 PC 值、`PUT` 时写回 PC，手机不再另存一份记忆设置；历史消息存储仍同一份。
+- **v1.44.0 起手机端只读**：安卓端仅 `GET` 该配置用于渲染（思考三态 / 图片开关 / 人设名 / 记忆模式），
+  **不再调用 `PUT`**；人设、采样、知识库、记忆模式等调整一律在 PC 端完成，下次请求自动沿用。
 
 **V3 思考内容处理三态（`think_tag_mode`，对齐桌面端）**：
 
@@ -184,36 +195,50 @@ android-client/
 ├─ App.tsx                      # PaperProvider（动态亮/暗主题）+ 四屏切换（connect/list/chat/edit）+ StatusBar 明暗
 ├─ index.js                     # RN 入口（模板默认）
 ├─ src/
-│  ├─ types.ts                  # 全部类型（V4 新增 CharacterCardEditData/CharacterWorldBookRelation/
-│  │                            #   WorldBookSummary/CharacterDetail）
+│  ├─ types.ts                  # 全部类型（对话/记忆/图片；v1.44.0 移除角色卡编辑相关类型）
 │  ├─ theme.ts                  # V5 主题系统：中性暖色主色调 + 玻璃态语义色（glassBg/scrim/skeleton/accentBar）+ themeOf(mode)
-│  ├─ store.ts                  # zustand：baseUrl + 导航 + AsyncStorage（服务器地址 + 主题偏好 + 角色卡编辑草稿）
+│  ├─ store.ts                  # zustand：baseUrl + 导航 + connectionState/discoveryProgress + AsyncStorage（地址 + 主题）
+│  ├─ readingStore.ts           # V7：阅读外观设置（字号/行距/段距/行宽/字体/主题/调暗/高亮）+ AsyncStorage 持久化 + 阅读进度
+│  ├─ readingTheme.ts           # V7：跟随全局 / 暖纸 / 夜间纯黑三套正文配色 + contrastRatio()
+│  ├─ recentChatsStore.ts       # V7：最近会话（最多 3 条，角色 id/名称/摘要/时间）
 │  ├─ api/
-│  │  ├─ client.ts              # fetch 封装（V4 新增 apiDelete + 角色卡编辑接口：
-│  │  │                         #   fetchCharacterCard/putCharacterCard/putCharacterAvatar/
-│  │  │                         #   createCharacter/deleteCharacter/getWorldBookRelations/
-│  │  │                         #   putWorldBookRelations/fetchWorldbooks）
-│  │  └─ sse.ts                 # react-native-sse 封装（V1/V2/V3，V4 未改动）
+│  │  ├─ client.ts              # fetch 封装（v1.44.0 仅保留对话所需读接口 + 收藏写）
+│  │  ├─ scan.ts                # v1.42.0：常见网段并发探测 /api/health
+│  │  ├─ discovery.ts           # **v1.44.0**：自动发现编排（上次地址优先 → 扫描 → 网段优先级排序）
+│  │  └─ sse.ts                 # react-native-sse 封装（V1/V2/V3）
+│  ├─ utils/
+│  │  ├─ messageMarkup.ts       # V7：对话正文语义解析（块级 + 行内），代码内不二次解析
+│  │  └─ think.ts               # V3：<think> 拆分
 │  ├─ components/               # V2-V3 组件（V5 全部玻璃态化）
-│  │  ├─ SessionConfigSheet.tsx # 会话配置弹层（V5 玻璃态底部弹层）
-│  │  ├─ ImageBubble.tsx        # 对话图片气泡（**V5 重写**：自适应宽高比/16dp 圆角/骨架屏/胶囊控件）
+│  │  ├─ ImageBubble.tsx        # 对话图片气泡（自适应宽高比/16dp 圆角/骨架屏/胶囊控件）
 │  │  ├─ MemoryTableSheet.tsx   # 记忆表格弹层（V5 玻璃态底部弹层）
-│  │  └─ AvatarViewer.tsx       # 头像/立绘全屏查看器（V5 新增：双指捏合 1x-4x/双击 1x↔2.5x/放大后拖拽平移/单击或返回键关闭）
+│  │  ├─ NarrativeMemorySheet.tsx # **v1.39.0**：叙事记忆只读预览（摘要/事件/事实/统计）
+│  │  ├─ AvatarViewer.tsx       # 头像/立绘全屏查看器（V5 新增：双指捏合 1x-4x/双击 1x↔2.5x/放大后拖拽平移/单击或返回键关闭）
+│  │  ├─ RichMessageText.tsx    # **V7 新增**：语义化正文（对白/动作/粗体/行内代码/列表/引用/代码块/分隔线/标题）
+│  │  ├─ ReadingSettingsSheet.tsx# **V7 新增**：阅读外观底部弹层（控件 + 实时预览 + 恢复默认）
+│  │  └─ MessageActionSheet.tsx # **V7 新增**：通用底部操作表 + 消息操作表（AI/用户两套项）
 │  └─ screens/
-│     ├─ ConnectScreen.tsx      # 连接页（V5 玻璃态卡片）
-│     ├─ CharacterListScreen.tsx# 角色列表页（V5 20dp 圆角卡片/阴影；**V6：收藏置顶排序对齐 PC 端**——
-│     │                         #   收藏在前（组内保持服务端 readdir 顺序）/非收藏在后/搜索先过滤再分组，
-│     │                         #   卡片心形按钮 toggle，收藏经服务端 /api/favorites 持久化与 PC 端互通）
-│     ├─ ChatScreen.tsx         # 对话页（**V5：立绘头像化**+ 对话交互对齐 PC：气泡圆角 18/小角 4/名字行+情绪标签+#n 序号徽章、
-│     │                         #   头像点击全屏查看、AI 消息「复制/重新生成」与用户消息「卷回到输入框」操作按钮行、
-│     │                         #   辅助模式选项点击填入输入框、头像与名字行顶对齐、用户消息整体右对齐）
-│     └─ CharacterEditScreen.tsx# 角色卡编辑屏（V5 玻璃态卡片/统一圆角）
+│     ├─ ConnectScreen.tsx      # **v1.44.0**：自动发现四态（启动占位 / 发现中 / 失败 / 多命中选择），手动地址折叠在「高级」
+│     ├─ CharacterListScreen.tsx# 角色列表页（收藏置顶/搜索/继续上次对话；顶部轻量连接状态条；
+│     │                         #   **v1.44.0 移除编辑/新建/删除入口**）
+│     └─ ChatScreen.tsx         # 对话页（躺读重构：悬浮收起顶栏、底部输入坞+停止生成、⋯菜单、回到最新浮条、
+│                               #   长按/⋯操作表、阅读外观与阅读进度；**v1.44.0 ⋯ 菜单收敛为阅读类操作**）
 └─ android/                     # Gradle 工程（applicationId com.creativecafe.androidclient）
 ```
 
+> **v1.44.0 删除**：`screens/CharacterEditScreen.tsx` 与 `components/SessionConfigSheet.tsx`。
+> 手机端不再提供角色卡编写/删除、人设选择、采样参数、知识库绑定、记忆模式等配置入口；
+> 这些能力全部在 PC 端完成，手机只读 PC 已保存的配置用于渲染。
+
 关键实现约定：
 
-- **地址规范化**：`normalizeServerAddress` 去协议前缀，校验 `host[:port]`，默认端口需显式输入（8787）。
+- **地址规范化与自动发现（v1.44.0）**：`normalizeServerAddress` 去协议前缀并校验 `host[:port]`；
+  同时显式拦截 `0.0.0.0`（PC 端监听占位地址）、`localhost` / `127.0.0.1`（手机上指向手机自身）。
+  启动流程由 `api/discovery.ts` 编排：**上次成功地址健康检查通过即复用**，否则扫描常见网段
+  （校验 `service === 'creative-cafe-lan-api'`），多命中按 `192.168 > 10 > 172.16-31` 排序；
+  全部失败才展示排查提示，手动输入地址折叠在「高级」里。
+  **启动占位（boot）**：读缓存 + 健康检查期间只渲染品牌与转圈，命中即直接进列表、不闪连接页；
+  需要扫描时才切换到发现 UI（无历史地址时立即切换，不让用户干等）。
 - **明文 HTTP**：`android/app/build.gradle` 中 `manifestPlaceholders = [usesCleartextTraffic: true]`（debug/release 均生效），仅用于局域网。
 - **立绘回退**：`emotion` 事件先查表情清单（`expressionKeys`），有立绘才请求 `/expressions/:emotion`；`onError` 置 `expressionFailed` 回退头像。
 - **失败重试**：失败气泡标记 `failed`，点"重试"移除该气泡与对应用户消息后原样重发。
@@ -221,6 +246,37 @@ android-client/
 - **思考三态渲染（V3）**：`splitThink()` 以正则提取全部 `<think>` 块；`strip`/`strip_render` 渲染剥离正文，`fold` 模式由 `ThinkingPanel` 折叠展示（流式期间自动展开+加载指示，完成后收起，点击切换）；流式思考优先用 SSE `reasoning` 增量，完成态从 content 提取。
 - **对话交互对齐 PC（V5）**：气泡圆角 18（用户右下小角 4/AI 左下小角 4）、内边距 16/12、名字行（用户名/角色名 + 情绪标签 + AI `#n` 序号徽章，颜色 `palette.nameUser/nameAI` 对齐 PC `#818cf8/#a78bfa`）；头像点击弹出 `AvatarViewer` 全屏查看；AI 气泡下方操作行「复制/重新生成」、用户气泡下方「卷回到输入框」（`rollbackChat` 截断服务端+本地历史，内容回填输入框；重新生成 = rollback 最后 user 消息 + 原文重发，SSE `done.userMessageId` 保证按服务端 id 定位）；辅助模式选项点击 `setInput` 填入输入框（不直接发送）；流式期间操作按钮不渲染（`!item.streaming`）。
 - **滚动跟随（L7，⚠️ 重点，见 FIX_RECORDS §7.53）**：三层防护——① `onContentSizeChange` 仅在 `streaming` 期间触发跟随（静态浏览历史时图片加载/windowing 重布局不滚底）；② 用户上滑离底 >80px 暂停跟随、滚回底部自动恢复（`onScroll` 的 `contentSize.height` 在 Android Fabric 上可能为 0，用 `onContentSizeChange(_, contentH)` 参数缓存到 `lastContentHRef` 作可靠回退）；③ 主动场景（发送消息/历史加载完成）`scrollToBottom(true)` 强制回底。另注意：发送后 `input disabled` 会导致键盘自动收起，此时按系统 BACK 会直接退出应用并取消 SSE 流。
+- **躺读体验（V7，Spec `refactor-mobile-bedside-chat-ux`）**：
+  - **顶栏**：完整态 52dp 悬浮于消息区之上；向下滚动 >120dp 收起为 48dp 胶囊（返回 ‹ + 角色名 + ⋯，两个按钮触控区均 48×48），上滑或点胶囊展开。正文区顶部 padding = `insets.top + 60`，收起后可视高度 ≥75%。
+  - **输入坞**：底部安全区 + 键盘避让（`Math.max(insets.bottom,8)+keyboardHeight`）；多行 `maxHeight` 5 行；发送/停止按钮 48×48 双态；**流式期间输入框仍可编辑**，发送按钮切换为红色停止。
+  - **⋯菜单（v1.44.0 收敛）**：阅读外观 / 叙事记忆（按 PC 记忆模式只读显示）/ 记忆表格（同前，与叙事互斥）/
+    清空上下文（二次确认）/ 断开连接（二次确认）。**不再提供会话配置入口**。
+  - **消息操作表**：长按 400ms 或气泡右下 ⋯（44×44 视觉尺寸 + `hitSlop={8}`，可点区 60×60）打开；AI：复制 / 重新生成 / 查看立绘 / 生成图片；用户：复制 / 卷回。表项 ≥52dp，适配底部安全区；流式期间禁用重生成/卷回。旧常驻 `actionRow/actionBtn` 已删除。
+  - **阅读外观**（`readingStore` + `readingTheme`）：字号 14–22sp、行距 1.40–2.20、段距三档、行宽舒适/全宽、系统/衬线字体、主题跟随全局/暖纸/夜间纯黑、调暗 0–60%（`pointerEvents="none"` 覆盖层）、对白/动作高亮开关；弹层含实时预览与恢复默认；全部持久化于 AsyncStorage。
+  - **语义化正文**（`RichMessageText`）：行内对白 → 强调色、`*…*`/`（）` 动作 → 弱化斜体、`**粗体**`、行内代码；块级标题/列表/引用/代码块/分隔线；代码块内不二次解析；流式增量下仍由 `parseMessageMarkup` 即时解析，无「先显示 `*` 再消失」。
+  - **停止生成**：客户端 `EventSource.close()` → XHR abort → 服务端 `res.on('close')`（`writableEnded=false`）→ `AbortController` 中止上游 fetch → 本轮**不落盘、不发 done**；客户端移除本轮两条气泡、原文回填输入框、Snackbar「已停止，可修改后重发」，700ms 后拉取历史对账（若服务端已落盘则同步历史并清空输入）。**不得用 `req.on('close')` 检测断连**（Node 在请求体读完即触发，会误中止每一轮）。
+  - **阅读进度**：按角色记录 `{ messageId, index, atBottom, updatedAt }`（容量 50），历史就绪后 `scrollToIndex({ viewPosition: 0 })`；**以 `atBottom` 标记判断是否回底**（退出时直接取滚动状态，不用索引阈值——索引会因流式临时气泡/卷回漂移）；索引失效/`onScrollToIndexFailed` 安全回底；与「加载完成滚底」二选一。
+  - **回到最新**：离开底部 >80dp 出现浮条，点击回底并恢复流式跟底；浮条位置由 `onLayout` 测得的输入坞高度决定，不重叠。
+  - **单手操作与流畅度收口（Task 5，2026-12-08）**：
+    - **触控区 ≥48dp**：发送/停止 `sendBtn` 48×48、完整顶栏 `headerBtn` 48×48、收起胶囊 `capsuleBtn` 48×48（胶囊高度同步 40→48）、「回到最新」`jumpPill` 高 48、操作表项 `row.minHeight` 52；气泡右下 ⋯ 保持 44×44 视觉尺寸，用 `hitSlop={8}` 把可点区扩到 60×60（不改视觉位置）。
+    - **图片惰性加载 + 骨架**：`ChatScreen` 的 `FlatList` 设 `windowSize={5}` / `maxToRenderPerBatch={6}` / `initialNumToRender={8}` / `removeClippedSubviews`（仅 Android），离屏图片气泡不挂载、不发起解码；`ImageBubble` 图片启用 `progressiveRenderingEnabled`（Android 原生渐进解码）。
+    - **骨架高度稳定**：骨架期宽高比用常量 `PLACEHOLDER_ASPECT_RATIO = 0.75`（3:4，对齐服务端默认出图 768×1024），骨架与未加载图片盒共用同一 `width`/`aspectRatio`，加载完成前后高度基本一致，长列表不因图片解码产生纵向跳动。
+  - **列表页快捷续聊**：进入对话/收到回复时写入 `recentChatsStore`（摘要 ≤40 字，最多 3 条倒序）；列表页顶部大卡片 ≥88dp，搜索联动，删除角色时同步清理最近会话与阅读进度。
+  - **布局纪律（V7.1，2026-10-23，⚠️ 重点，见 FIX_RECORDS §7.75）**：
+    - 外层已用 `SafeAreaView edges={['top']}` 时，`Appbar.Header` 必须显式传 `statusBarHeight={0}`——Paper 默认把 `useSafeAreaInsets().top` 再叠加一次，实测顶栏高达 109dp（44.9 安全区 + 64），列表/角色编辑页因此「标题下坠、首屏少一屏内容」。
+    - **弹层（Modal/底部 sheet）一律用不透明 `palette.surface` 作底**，不要用 `glassBg`：半透底会让背后聊天正文透上来，与弹层文字视觉重叠，看起来像「到处错位」。
+    - 所有带 `maxHeight` 的 sheet 内 `ScrollView` 必须 `flexShrink: 1`，否则内容按自然高度溢出、滚动失效（`SessionConfigSheet` / `ReadingSettingsSheet`）。
+    - Paper `Searchbar` 内部 `TextInput` 自带 `theme.colors.surface` 底色：外壳背景色要设成同一个不透明 surface，用半透色会露出直角白色方块。
+    - 卡片内 `Chip compact` 不要写死 `height`（行高约 32dp），压到 26dp 会把 11sp 标签文字上下裁掉；列表 `paddingBottom` 要 ≥96 让末卡滚到 FAB 之上。
+    - 边缘到边缘（edge-to-edge）下，任何「悬浮顶栏」都必须在 `insets.top` 高度内铺一条不透明遮挡带，否则消息正文/头像会画到状态栏上与时钟叠加（ChatScreen `headerWrap` 已按此实现）。
+
+  - **断线可见与恢复（v1.44.0）**：
+    - 列表页与对话页都有轻量连接状态条；对话页的条位于悬浮顶栏内、**覆盖式**渲染
+      （不改变列表 `paddingTop`），断开瞬间消息内容不位移，与悬浮顶栏的滚动穿透行为一致。
+    - 流式 SSE 遇 `NETWORK` 错误 → `connectionState='failed'`（断线条自动出现）；
+      `done` 成功 → 回 `connected`。
+    - 重试走 `checkHealth`：成功 `setConnectionState('connected')` 并刷新数据，
+      失败保持断开态 + 提示「仍无法连接，请确认电脑端已启动」（**不静默假装连上**）。
 
 ## 4. 构建说明
 
@@ -248,6 +304,13 @@ cd android
 | 交付副本 | `android-client/apk/creative-cafe-{debug,release}.apk` |
 
 > ⚠️ **Release 签名占位**：`signingConfig signingConfigs.debug`（模板默认）。仅供个人局域网使用；若需正式分发，请生成自有 keystore 并修改 `android/app/build.gradle` 的 `signingConfigs.release`。
+
+> **[2026-12-08] 当前源码版本**：`versionCode 4` / `versionName 1.3.0`（对应应用 1.44.0 极简重构），
+> `android-client/apk/creative-cafe-release.apk` 仍是 2026-10-24 的旧构建（`versionCode 3` / `versionName 1.2.1`），
+> **本次改动尚未重新打包**，需自行 `cd android-client/android && ./gradlew assembleRelease` 生成新 APK。
+> `versionCode` 必须随每次修复递增（写在 `android/app/build.gradle` 的 `defaultConfig`），
+> 否则真机上无法覆盖安装同一 versionCode 的包；装到真机用 `adb install -r <apk>` 或直接把 APK 拷进手机点击安装。
+> 真机运行前提：桌面端已启动并开启局域网 API（8787），手机与电脑在同一 WiFi。
 
 > ⚠️ **图标字体集成（§7.52 教训，勿删）**：`android/app/build.gradle` 中必须保留
 > `apply from: "../../node_modules/react-native-vector-icons/fonts.gradle"`
@@ -282,22 +345,36 @@ cd android
 
 ### 5.4 功能自测清单（快速）
 
-1. 桌面端启动 → 手机连同一 WiFi → 客户端输入 `IP:8787` → 测试并连接 → 进入角色列表
-2. 搜索框输入角色名/tags → 过滤正确；下拉刷新 → 数据重同步
-3. 点角色 → 加载历史（含 first_mes 问候）→ 发消息 → 气泡逐字增长 → 立绘切换情绪
-4. 桌面端打开同一角色 → 历史与手机端一致（同一存储）
-5. 对话页右上角清空 → 双端历史清空 → 出现 first_mes 问候
-6. 桌面端关闭 → 手机发消息 → 提示连接中断 → 重开桌面端 → 点重试 → 成功补发
-7. （V2）对话页右上角"设置" → 弹层加载人设/知识库清单 → 选择人设保存 → 发消息验证 AI 以人设名称呼用户
-8. （V2）设置弹层开启"生成图片"→ 保存 → AI 回复气泡出现"生成图片"按钮 → 点击 → loading → 图片内嵌展示 → ‹›切换历史 → 重新生成 → 点图全屏
-9. （V3）设置弹层"思考内容处理"切到"可折叠查看" → 保存 → 发消息 → 气泡内出现"思考过程"折叠面板（流式期间自动展开）→ 完成后收起 → 点击可再展开
-10. （V3/V5）设置弹层开启"辅助模式" → 保存 → 发消息 → AI 回复下方出现 3 个推荐选项 chips → 点击任一 → **文本填入输入框**（Snackbar「已填入输入框，可编辑后发送」）→ 可编辑 → 手动发送收到新回复
-11. （V3）设置弹层"防重复强度"分别选 宽松/标准/严格 → 保存 → 重新打开弹层确认选中档位正确回显
-12. （V3）连接页/列表页右上角主题按钮 → 亮↔暗即时切换 → 三屏（连接/列表/对话）与弹层（配置/表格）、气泡/思考面板/选项 chips 均配色正确 → 杀进程重启后主题记忆
-13. （V2）设置弹层开启"记忆表格"→ 保存 → 发消息 → AI 回复后点顶栏表格图标 → 弹层显示 5 张表数据（AI 编辑指令自动执行）
-14. （V2）小屏（360dp 级）/常规/横屏三档检查：立绘无裁切变形、键盘不遮挡输入框、长文本折行不溢出、情绪徽章不与正文重叠
-15. （V5）点击 AI 气泡左侧头像/立绘 → 全屏查看器（黑遮罩）→ 双击在 1x/2.5x 间切换 → 放大后单指拖拽平移 → 单击遮罩/右上角 ✕/系统返回键均可关闭；用户头像（persona 设置头像后）同样可查看，未设置时点击提示「当前人设未设置头像」
-16. （V5）AI 消息气泡下方出现「复制 / 重新生成」操作行 → 复制后 Snackbar 反馈且剪贴板可粘贴；点击重新生成 → 消息被卷回重发（历史无重复 user 消息）→ 出现新回复
-17. （V5）用户消息气泡下方「卷回到输入框」→ 该条及其后消息从列表移除（服务端同步）→ 内容回填输入框（Snackbar「已卷回到输入框」）；流式回复期间所有操作按钮隐藏/禁用；历史仅剩问候语时无卷回按钮
-18. （V6）角色列表排序对齐 PC 端：列表页并行拉取 `/api/characters` + `/api/favorites` → **收藏角色置顶**（组内保持服务端返回顺序）→ 非收藏按原顺序在后；搜索时先过滤再分组（收藏仍置顶）
-19. （V6）角色卡右上角心形按钮 toggle：点击 → 实心粉心 + Snackbar「已收藏/已取消收藏」+ 该卡移入/移出置顶区；服务端 GET 验证收藏已持久化；PC 端下次启动后收藏状态同步一致（共用 `userData/character-favorites.json`）
+1. （v1.44.0）桌面端启动 → 手机连同一 WiFi → 打开 App **无需任何输入**：
+   有历史地址则只看到品牌启动占位、随后直接进列表（**不闪连接页**）；
+   无历史地址则立即显示扫描进度，命中后进列表；扫描失败展示排查提示 + 「重新扫描」
+2. （v1.44.0）同时有 2 台 PC 提供服务 → 自动发现列出地址列表 → 点选其一 → 进入列表且下次优先该地址
+3. （v1.44.0）历史地址失效 → 自动转扫描 → 命中后进入列表（不卡在连接页）
+4. （v1.44.0）对话中关闭桌面端 → 列表/对话顶部出现断开提示 → 重开桌面端 → 点重试恢复，阅读位置不跳
+5. 搜索框输入角色名/tags → 过滤正确；下拉刷新 → 数据重同步
+6. 点角色 → 加载历史（含 first_mes 问候）→ 发消息 → 气泡逐字增长 → 立绘切换情绪
+7. 桌面端打开同一角色 → 历史与手机端一致（同一存储）
+8. （v1.44.0）列表页无「编辑 / 新建 / 删除」入口；对话页 ⋯ 菜单无「会话配置」入口
+9. （v1.44.0）在 PC 端调整人设 / 思考三态 / 图片开关 / 记忆模式 → 手机重进对话页按新配置渲染（手机不再能改）
+10. 对话页 ⋯ → 清空上下文 → 双端历史清空 → 出现 first_mes 问候
+11. （V2）AI 回复气泡出现「生成图片」按钮（PC 端已开启）→ 点击 → loading → 图片内嵌展示 → ‹›切换历史 → 重新生成 → 点图全屏
+12. （V3）PC 端把思考内容处理切到「可折叠查看」→ 手机重进对话 → 气泡内出现「思考过程」折叠面板（流式期间自动展开）→ 完成后收起 → 点击可再展开
+13. （V3/V5）PC 端开启辅助模式 → 手机发消息 → AI 回复下方出现 3 个推荐选项 chips → 点击任一 → **文本填入输入框**（可编辑后发送）
+14. （V3）连接页/列表页右上角主题按钮 → 亮↔暗即时切换 → 三屏与弹层、气泡/思考面板/选项 chips 均配色正确 → 杀进程重启后主题记忆
+15. （V2）PC 端记忆模式为「记忆表格」→ 手机 ⋯ 菜单显示「记忆表格」→ 点开显示表格数据（只读）
+16. （V2）小屏（360dp 级）/常规/横屏三档检查：立绘无裁切变形、键盘不遮挡输入框、长文本折行不溢出、情绪徽章不与正文重叠
+17. （V5）点击 AI 气泡左侧头像/立绘 → 全屏查看器（黑遮罩）→ 双击在 1x/2.5x 间切换 → 放大后单指拖拽平移 → 单击遮罩/右上角 ✕/系统返回键均可关闭
+18. （V5）AI 气泡「复制 / 重新生成」操作行（长按或 ⋯ 打开）→ 复制后 Snackbar 反馈；重新生成 → 消息被卷回重发（历史无重复 user 消息）
+19. （V5）用户消息「卷回到输入框」→ 该条及其后消息移除（服务端同步）→ 内容回填输入框；流式期间禁用
+20. （V6）收藏置顶排序：列表页并行拉取 `/api/characters` + `/api/favorites` → 收藏置顶（组内保持服务端顺序）→ 非收藏在后；搜索先过滤再分组
+21. （V6）心形按钮 toggle → 实心粉心 + Snackbar + 移入/移出置顶区；PC 端下次启动后收藏状态一致
+22. （V7）对话页向下滚动 >120dp → 顶栏收起为 48dp 胶囊（返回 + 角色名 + ⋯）；上滑或点胶囊展开；收起态正文可视高度 ≥75%
+23. （V7）阅读外观弹层调整字号/行距/段距/行宽/字体/主题/调暗/高亮 → 已渲染消息即时变化且预览同步；杀进程重启后保留；「恢复默认」生效
+24. （V7）夜间纯黑主题下正文与背景对比度 ≥7:1，暖纸/跟随全局 ≥4.5:1；调暗覆盖层不拦截点击与滚动
+25. （V7）长按气泡 400ms 或点气泡右下 ⋯ → 操作表从底部弹出（项高 ≥52dp）；AI 项「复制/重新生成/查看立绘/生成图片」、用户项「复制/卷回」；复制已剥离 ` thinking`；流式期间重生成/卷回禁用
+26. （V7）流式期间输入框可编辑；点红色停止 → 1s 内文本停止增长 → 本轮两条气泡消失、原文回填输入框；`GET /api/chats/:id` 条数不变
+27. （V7）读到历史中部退出 → 重新进入恢复该消息附近；上次在底部则定位底部；离底 >80dp 出现「回到最新」浮条
+28. （V7）完成回复后返回列表页 → 顶部「继续上次对话」卡片（≥88dp，角色名 + ≤40 字摘要）→ 一步进入
+29. （v1.39.0）PC 端记忆模式为「叙事记忆 + 自动记录」→ 手机重进对话页 → ⋯ 菜单显示「叙事记忆」→ 完成一轮后打开弹层 → 统计/事件/事实有数据（只读）
+30. （v1.39.0）叙事模式卷回用户消息 → Snackbar 提示「记忆回退 N 条」
+31. （V7）语义化正文：对白强调色、动作弱化斜体、粗体、行内代码、列表/引用/代码块/分隔线/标题渲染正确，代码内标记不解析；5000 字长文滚动不卡顿

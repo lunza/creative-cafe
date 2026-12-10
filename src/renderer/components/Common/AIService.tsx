@@ -5,6 +5,8 @@ import { openai as createOpenAI } from '@ai-sdk/openai';
 import { streamText } from 'ai';
 import { AIRequestOptions, AIResult, AIError, AIRequestStatus, AIServiceConfig, AIStreamOptions } from './AIService.types';
 import { AIErrorHandler, AIUtils, AIConfigValidator } from './AIService.utils';
+// [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
+import { buildChatCompletionsUrl } from '../../../shared/utils/apiUrl';
 
 // AI 服务组件
 export class AIService {
@@ -255,7 +257,8 @@ export class AIService {
 
       const formattedOptions = AIUtils.formatRequestOptions(options, this.config);
       const validBaseUrl = this.validateBaseUrl(formattedOptions.baseUrl);
-      const url = `${validBaseUrl}/v1/chat/completions`;
+      // [2026-11-29] 统一走共享构建器：地址已含 `/v1` 时不再拼成 `/v1/v1/chat/completions`（404）
+      const url = buildChatCompletionsUrl(validBaseUrl);
 
       // 通过 IPC 转发到主进程，避免渲染进程的 CORS 限制
       const result = await (window as any).electronAPI.ai.request({
@@ -318,7 +321,8 @@ export class AIService {
 
       const formattedOptions = AIUtils.formatRequestOptions(options, this.config);
       const validBaseUrl = this.validateBaseUrl(formattedOptions.baseUrl);
-      const url = `${validBaseUrl}/v1/chat/completions`;
+      // [2026-11-29] 同上：流式路径同样走共享构建器
+      const url = buildChatCompletionsUrl(validBaseUrl);
 
       // 设置流式响应事件监听
       let receivedChunkCount = 0;

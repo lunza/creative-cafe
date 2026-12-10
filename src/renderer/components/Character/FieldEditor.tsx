@@ -1,12 +1,13 @@
 import React from 'react';
-import { Input, Space, Button, Popconfirm } from 'antd';
+import { Input, Space, Button, Popconfirm, Tooltip } from 'antd';
 import {
   TranslationOutlined,
   EditOutlined,
   LoadingOutlined,
   RobotOutlined,
   StopOutlined,
-  CloseOutlined
+  CloseOutlined,
+  QuestionCircleOutlined
 } from '@ant-design/icons';
 
 interface FieldEditorProps {
@@ -18,6 +19,8 @@ interface FieldEditorProps {
   rows?: number;
   autoSize?: { minRows: number; maxRows: number };
   showGenerate?: boolean;
+  /** [2026-12-02] 标题旁的小问号：悬浮展示填写示例 / 标签格式说明（字符串保留换行） */
+  hint?: React.ReactNode;
   onTranslate: (field: string) => void;
   onPolish: (field: string) => void;
   onGenerate?: (field: string) => void;
@@ -37,6 +40,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
   rows = 1,
   autoSize,
   showGenerate = false,
+  hint,
   onTranslate,
   onPolish,
   onGenerate,
@@ -55,7 +59,22 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
 
   return (
     <div style={{ marginBottom: 16 }}>
-      <label style={{ display: 'block', marginBottom: 8, fontWeight: 600, color: '#1890ff' }}>{label}</label>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+        <label style={{ fontWeight: 600, color: '#1890ff' }}>{label}</label>
+        {hint && (
+          <Tooltip
+            title={typeof hint === 'string'
+              ? <div style={{ whiteSpace: 'pre-line', maxWidth: 360, lineHeight: 1.6 }}>{hint}</div>
+              : hint}
+            placement="topLeft"
+          >
+            <QuestionCircleOutlined
+              style={{ color: '#8c8c8c', fontSize: 12, cursor: 'help' }}
+              aria-label={`${label}填写说明`}
+            />
+          </Tooltip>
+        )}
+      </div>
       <div style={{ marginBottom: 8 }}>
         <InputComponent
           value={value}

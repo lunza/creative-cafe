@@ -69,6 +69,27 @@ class LoraService {
   }> {
     try {
       const baseEndpoint = endpoint.replace(/\/+$/, '');
+
+      /**
+       * [2026-10-28] 【重点标记 - 新增 LoRA 选不到】
+       * Forge 只在**启动时**扫描 models/Lora 目录，运行期间新放入的 .safetensors
+       * 不会出现在 /sdapi/v1/loras 里，表现为「文件明明存在，应用里却拉不到」。
+       * 每次拉列表前先触发一次轻量重扫（POST /sdapi/v1/refresh-loras，Forge/A1111 通用）；
+       * 端点不存在或刷新失败不影响后续读取（旧版本 WebUI 没有该路由）。
+       */
+      try {
+        const refreshUrl = `${baseEndpoint}/sdapi/v1/refresh-loras`;
+        const refreshResponse = await fetch(refreshUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(10000),
+        });
+        console.log('[LoraService] refresh-loras status:', refreshResponse.status);
+      } catch (refreshError) {
+        console.warn('[LoraService] refresh-loras failed (non-fatal):', refreshError);
+      }
+
       const url = `${baseEndpoint}/sdapi/v1/loras`;
 
       console.log('[LoraService] Fetching LoRA list from:', url);

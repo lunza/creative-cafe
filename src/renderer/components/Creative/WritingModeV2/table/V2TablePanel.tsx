@@ -1,20 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Button,
-  Checkbox,
-  Input,
-  Modal,
-  Popconfirm,
-  Progress,
-  Select,
-  Space,
-  Table,
-  Tabs,
-  Tag,
-  Tooltip,
-  theme,
-  message,
-} from 'antd';
+import { Button, Checkbox, Input, Popconfirm, Progress, Select, Space, Table, Tabs, Tag, Tooltip, theme, message } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../../../Common/AppModal';
 import {
   TableOutlined,
   PlayCircleOutlined,

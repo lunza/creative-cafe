@@ -166,7 +166,7 @@ describe('buildFinalSystemPrompt - chatHistoryItems injection (Task 7.5)', () =>
     );
 
     expect(result).toContain('<reference_materials readonly type="memory">');
-    expect(result).toContain('不要逐字引用或复述表格行');
+    expect(result).toContain('不要逐字引用或复述记忆条目');
     // 不应再出现旧的"区域 2：记忆表格数据"标签
     expect(result).not.toContain('【区域 2：记忆表格数据】');
   });

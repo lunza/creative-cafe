@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
-import { Card, Row, Col, Statistic, Button, Space, message, Modal, Typography, Tag } from 'antd';
+import { Card, Row, Col, Statistic, Button, Space, message, Typography, Tag } from 'antd';
+// [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
+import { AppModal as Modal } from '../Common/AppModal';
 import {
   BookOutlined,
   UserOutlined,
@@ -19,7 +21,6 @@ import { useDataStore } from '../../stores/dataStore';
 import { useWorldBookStore } from '../../stores/worldBookStore';
 import { useSettingStore } from '../../stores/settingStore';
 // Spec: settings-feature-optimization-report / N6, M-17（统一封装）
-import { getSettingAPI } from '../../services/settingServiceClient';
 import { useUIStore } from '../../stores/uiStore';
 import { useLogStore } from '../../stores/logStore';
 import { useVectorStore } from '../../stores/vectorStore';
@@ -37,7 +38,8 @@ const Dashboard: React.FC = () => {
   const fetchWorldBooks = useWorldBookStore(s => s.fetchWorldBooks);
   const worldBookError = useWorldBookStore(s => s.error);
   const setting = useSettingStore(s => s.setting);
-  const fetchSetting = useSettingStore(s => s.fetchSetting);
+  // 【页面进入性能】设置由 App 启动时全局加载，此处只读取加载状态，不再重复 fetchSetting
+  const settingLoading = useSettingStore(s => s.loading);
   const testConnection = useSettingStore(s => s.testConnection);
   const animationEnabled = useUIStore(s => s.animationEnabled);
   const addLog = useLogStore(s => s.addLog);
@@ -108,11 +110,10 @@ const Dashboard: React.FC = () => {
   }, [containerWidth, imageSize, setting?.dashboardBackgroundImage]);
 
   useEffect(() => {
-    fetchSetting();
     fetchWorldBooks();
     fetchCharacters();
     fetchAvatars();
-  }, [fetchSetting, fetchWorldBooks, fetchCharacters, fetchAvatars]);
+  }, [fetchWorldBooks, fetchCharacters, fetchAvatars]);
 
   // Fetch storage size on mount
   useEffect(() => {
@@ -137,11 +138,10 @@ const Dashboard: React.FC = () => {
   useEffect(() => {
     const testAiEngine = async () => {
       try {
-        // Spec: settings-feature-optimization-report / N6, M-17（统一封装 + Result 信封判空）
-        const loaded = setting
-          ? null
-          : await (getSettingAPI()?.load() ?? ({ success: false, error: 'setting API 不可用' } as const));
-        const testSetting = setting || (loaded && loaded.success ? loaded.setting : null);
+        // 【页面进入性能】不再自行 setting:load，直接复用 settingStore 的全局加载结果
+        const testSetting = setting;
+        // 设置仍在加载时保持 loading 状态，避免闪现「未配置」
+        if (!testSetting && settingLoading) return;
         if (!testSetting || !testSetting.aiEngines || testSetting.aiEngines.length === 0) {
           setAiEngineStatus({ connected: false, engineName: '未配置', model: '-' });
           setAiEngineLoading(false);
@@ -180,7 +180,7 @@ const Dashboard: React.FC = () => {
       }
     };
     testAiEngine();
-  }, [setting, testConnection]);
+  }, [setting, settingLoading, testConnection]);
 
   // Test vector engine connection on mount
   useEffect(() => {
