@@ -8,7 +8,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { createLogger } from './logger';
 import { getStorageManager, StorageManager } from './storageManager';
-import { CURRENT_VERSION } from './storage.types';
+import { CURRENT_VERSION, DEDICATED_JSON_FILES } from './storage.types';
 import { getUserDataPath } from '../utils/appPath';
 import { pathService } from './pathService';
 import { atomicWriteJsonSync, readSettingsFile, readSettingsFileAsync } from './settingsFileIO';
@@ -413,7 +413,7 @@ class StorageService {
         atomicWriteJsonSync(settingsPath, read.data);
       }
       if (read.data !== null) {
-        return read.data;
+        return this.stripDedicatedKeys(read.data);
       }
       // 文件不存在，回退到存储管理器
       return this.get(STORAGE_KEYS.SETTINGS);
@@ -423,9 +423,39 @@ class StorageService {
     }
   }
 
+  /**
+   * [2026-12-12] 从设置对象中剥离独立文件键（knowledgeBase 等）。
+   *
+   * `setting:load` 会把主进程读取的设置对象经 IPC 传给渲染层，
+   * 若其中含数十 MB 的知识库条目，每次启动都要做一次巨型结构化克隆；
+   * 渲染层保存时又会原样传回。这里统一在出口剥离，渲染层不消费这些键。
+   */
+  private stripDedicatedKeys(settings: any): any {
+    if (!settings || typeof settings !== 'object') return settings;
+    let changed = false;
+    const copy: Record<string, any> = { ...settings };
+    for (const key of Object.keys(DEDICATED_JSON_FILES)) {
+      if (key in copy) {
+        delete copy[key];
+        changed = true;
+      }
+    }
+    return changed ? copy : settings;
+  }
+
   // 清理配置中的向量数据，防止配置文件膨胀
   private sanitizeSettings(settings: any): any {
+    if (!settings || typeof settings !== 'object') return settings;
     const sanitized = { ...settings };
+
+    // [2026-12-12] 独立文件键（如 knowledgeBase）不属于设置内容：
+    // 若渲染层把 setting:load 拿到的对象原样回传，必须在这里剥离，
+    // 否则会把数十 MB 的知识库写回 settings.json，重新拖垮启动与保存。
+    for (const key of Object.keys(DEDICATED_JSON_FILES)) {
+      if (key in sanitized) {
+        delete sanitized[key];
+      }
+    }
     
     // 移除可能错误存储的顶级向量数据数组
     const vectorDataKeys = ['vectors', 'vectorData', 'embeddings', 'vectorArray', 'vectors_data'];
@@ -522,7 +552,7 @@ class StorageService {
         atomicWriteJsonSync(settingsPath, read.data);
       }
       if (read.data !== null) {
-        return read.data;
+        return this.stripDedicatedKeys(read.data);
       }
       return this.get(STORAGE_KEYS.SETTINGS);
     } catch (error) {

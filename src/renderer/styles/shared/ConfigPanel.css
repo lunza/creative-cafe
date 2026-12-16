@@ -698,6 +698,49 @@
   margin-top: 1px;
 }
 
+/* [2026-12-11] 上次检索溯源：显示本轮命中的来源文档清单 */
+.kb-rag-feedback {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--config-panel-sub-text-color, #94a3b8);
+}
+
+.kb-rag-feedback-summary {
+  line-height: 1.5;
+}
+
+.kb-rag-feedback-sources {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kb-rag-feedback-source-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.kb-rag-feedback-source-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--config-panel-text-color, #cbd5e1);
+}
+
+.kb-rag-feedback-source-meta {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
 /* 配置面板操作区域 */
 .config-panel-actions {
   padding: 8px 0;

@@ -106,12 +106,18 @@ const UploadDocumentModal: React.FC<UploadDocumentModalProps> = ({ pageSize, onP
 
   const handleDeleteDocument = async (docId: string) => {
     try {
-      await window.electronAPI.document.delete(docId);
-      message.success('文档已删除');
+      // 【重点标记·bug修复】原实现忽略返回值，无论删除成败都提示「文档已删除」，
+      // 用户会误以为删成功但列表仍在。现按真实结果反馈。
+      const ok = await window.electronAPI.document.delete(docId);
+      if (ok) {
+        message.success('文档已删除');
+      } else {
+        message.error('删除失败：后端未能删除该文档，请查看日志');
+      }
       loadProcessedDocuments();
       fetchItems();
-    } catch {
-      message.error('删除失败');
+    } catch (err) {
+      message.error(`删除失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 

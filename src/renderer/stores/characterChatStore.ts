@@ -22,6 +22,18 @@ interface ChatMessage {
     segmentIndex?: number;
     segmentTotal?: number;
   };
+  /**
+   * [2026-12-11] 检索溯源：本轮命中的知识库/世界书明细（按来源文档聚合）。
+   * 与 ChatMessage.ragSources 同构，持久化后在气泡上可回看。
+   */
+  ragSources?: Array<{
+    key: string;
+    name: string;
+    sourceType: string;
+    hitCount: number;
+    topScore: number;
+    chunkIndexes: number[];
+  }>;
 }
 
 // 角色卡测试对话
@@ -184,6 +196,8 @@ export const useCharacterChatStore = create<CharacterChatStore>((set, get) => ({
             imageAttachment: msg.imageAttachment,
             // [2026-12-08] 自驱标记透传（Spec: add-character-self-drive）
             selfDrive: msg.selfDrive,
+            // [2026-12-11] 检索溯源透传：持久化后回看历史轮次仍能看到命中了哪些知识库
+            ragSources: Array.isArray(msg.ragSources) && msg.ragSources.length > 0 ? msg.ragSources : undefined,
           };
 
           // 使用 JSON 序列化来检测循环引用

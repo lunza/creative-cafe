@@ -30,7 +30,12 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [ragFeedback, setRagFeedback] = useState<{ hitCount: number; tokenCount: number; timestamp: number } | null>(null);
+  const [ragFeedback, setRagFeedback] = useState<{
+    hitCount: number;
+    tokenCount: number;
+    timestamp: number;
+    sources?: Array<{ key: string; name: string; sourceType: string; hitCount: number; topScore: number }>;
+  } | null>(null);
 
   const fetchKnowledgeBases = useCallback(async () => {
     try {
@@ -84,6 +89,7 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
           hitCount: parsed.hitCount,
           tokenCount: parsed.tokenCount,
           timestamp: parsed.timestamp,
+          sources: Array.isArray(parsed.sources) ? parsed.sources : undefined,
         });
       } else {
         setRagFeedback(null);
@@ -145,6 +151,10 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
       knowledge: '知识库',
       manual_knowledge: '手动知识库',
       character_chat: '角色对话',
+      // [2026-12-11] 检索溯源可能出现记忆片段等额外来源
+      memory: '对话记忆',
+      worldbook_keyword: '世界书·关键词',
+      unknown: '未知来源',
     };
     return labels[type] || type;
   };
@@ -155,6 +165,8 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
       knowledge: '#3b82f6',
       manual_knowledge: '#22c55e',
       character_chat: '#f59e0b',
+      memory: '#14b8a6',
+      worldbook_keyword: '#a855f7',
     };
     return colors[type] || '#94a3b8';
   };
@@ -290,12 +302,29 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
       )}
 
       {boundKnowledgeBaseIds.length > 0 && (
-        <div style={{ fontSize: '12px', color: 'var(--config-panel-sub-text-color, #94a3b8)', marginTop: 8 }}>
+        <div className="kb-rag-feedback">
           {ragFeedback ? (
-            <span>
-              上次检索：命中 {ragFeedback.hitCount} 条，注入约 {ragFeedback.tokenCount} Token
-              {ragFeedback.timestamp ? `（${getRelativeTime(ragFeedback.timestamp)}）` : ''}
-            </span>
+            <>
+              <div className="kb-rag-feedback-summary">
+                上次检索：命中 {ragFeedback.hitCount} 条，注入约 {ragFeedback.tokenCount} Token
+                {ragFeedback.timestamp ? `（${getRelativeTime(ragFeedback.timestamp)}）` : ''}
+              </div>
+              {ragFeedback.sources && ragFeedback.sources.length > 0 && (
+                <ul className="kb-rag-feedback-sources">
+                  {ragFeedback.sources.map((s) => (
+                    <li key={s.key} className="kb-rag-feedback-source-item">
+                      <Tag color={getSourceTypeColor(s.sourceType)} style={{ fontSize: '10px', padding: '0 4px', margin: 0 }}>
+                        {getSourceTypeLabel(s.sourceType)}
+                      </Tag>
+                      <span className="kb-rag-feedback-source-name" title={s.name}>{s.name}</span>
+                      <span className="kb-rag-feedback-source-meta">
+                        {s.hitCount} 条 · {s.topScore.toFixed(2)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
           ) : (
             <span>尚无检索记录</span>
           )}

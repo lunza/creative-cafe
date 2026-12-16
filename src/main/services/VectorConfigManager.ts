@@ -154,9 +154,19 @@ export class VectorConfigManager {
       this.lastLoadTime = Date.now();
 
       // SubTask 3.11：dimension 变化时触发事件，通知所有 backend 重建
+      //
+      // 【重点标记·bug修复】原条件要求 oldDimension 必须是 number，但 settings.json 里
+      // 常常根本没有 dimension 字段（出厂默认值只存在于 DEFAULT_VECTOR_CONFIGS，不落盘）。
+      // 此时 oldDimension === undefined → 事件不触发 → 已初始化的 backend 继续停留在
+      // 初始化时推断出的维度（未知模型默认 4096），而实际模型输出 768。
+      // 结果：写入/检索的向量维度与 backend 固化维度不一致，检索静默返回空。
+      // 修复：oldDimension 缺失时也视为变更（按 0 处理），必须通知 backend 重建。
       const newDimension = cleanedConfig.dimension;
-      if (typeof oldDimension === 'number' && typeof newDimension === 'number' && oldDimension !== newDimension) {
-        this.emitDimensionChange(oldDimension, newDimension);
+      if (typeof newDimension === 'number' && newDimension > 0) {
+        const oldDim = typeof oldDimension === 'number' ? oldDimension : 0;
+        if (oldDim !== newDimension) {
+          this.emitDimensionChange(oldDim, newDimension);
+        }
       }
 
       console.log(`[VectorConfigManager] 配置保存成功，大小: ${configSize} bytes`);

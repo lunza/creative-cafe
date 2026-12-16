@@ -37,6 +37,30 @@ vi.mock('../agent/memory/sqliteBackend', () => ({
   initAgentBackendIfNeeded: vi.fn().mockResolvedValue(null),
 }));
 
+/**
+ * VectorConfigManager mock：维度自愈会调 loadVectorConfig / saveVectorConfig。
+ * 用 vi.hoisted 暴露可变状态，便于测试断言"是否写盘"与"写入了什么维度"。
+ */
+const vectorConfigState = vi.hoisted(() => ({
+  savedConfigs: [] as Array<Record<string, any>>,
+  currentConfig: {} as Record<string, any>,
+  saveSuccess: true,
+}));
+
+vi.mock('../VectorConfigManager', () => ({
+  vectorConfigManager: {
+    loadVectorConfig: vi.fn(() => vectorConfigState.currentConfig),
+    saveVectorConfig: vi.fn((config: Record<string, any>) => {
+      if (!vectorConfigState.saveSuccess) {
+        return { success: false, error: 'mock save failure' };
+      }
+      vectorConfigState.savedConfigs.push(config);
+      vectorConfigState.currentConfig = config;
+      return { success: true };
+    }),
+  },
+}));
+
 import { EmbeddingService } from '../EmbeddingService';
 import { resetEmbeddingCache } from '../EmbeddingCache';
 
@@ -89,6 +113,9 @@ function mockRemoteFetch(dim: number): { fetchMock: ReturnType<typeof vi.fn>; re
 describe('EmbeddingService 统一向量化管线（embedWithCache）', () => {
   beforeEach(() => {
     resetEmbeddingCache();
+    vectorConfigState.savedConfigs.length = 0;
+    vectorConfigState.currentConfig = {};
+    vectorConfigState.saveSuccess = true;
   });
 
   afterEach(() => {
@@ -252,6 +279,88 @@ describe('EmbeddingService 统一向量化管线（embedWithCache）', () => {
     });
   });
 
+  /**
+   * 【v1.45.1 现场回归】用户报错：
+   * 「向量测试 维度不匹配: 配置期望 4096 维, 实际返回 768 维」
+   *
+   * 根因：dimension 出厂默认是 4096，但用户模型实际输出 768 维。
+   * 用户从未设置过维度，却被当成显式配置硬性拦截，功能完全不可用。
+   *
+   * 修复：仅当配置 == 出厂默认 4096 且与真实输出不符时自动自愈；
+   * 用户显式设置过的维度（≠4096）仍严格校验。
+   */
+  describe('维度自愈（出厂默认值 vs 模型真实维度）', () => {
+    it('配置为出厂默认 4096、模型实际 768 维 → 自动采用真实维度并持久化，不报错', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, dimension: 4096 });
+      mockRemoteFetch(768); // 模型真实输出 768 维
+      vectorConfigState.currentConfig = { embeddingMode: 'remote', remoteModel: 'test-model', dimension: 4096 };
+
+      const result = await service.generateEmbedding('维度自愈测试');
+
+      expect(result.success).toBe(true);
+      expect(result.dimension).toBe(768);
+      // 已写盘且写入的是真实维度
+      expect(vectorConfigState.savedConfigs).toHaveLength(1);
+      expect(vectorConfigState.savedConfigs[0].dimension).toBe(768);
+      // 内存配置同步更新，后续调用不再触发自愈
+      expect((service as any).vectorConfig.dimension).toBe(768);
+    });
+
+    it('自愈后同一实例再次调用不再重复写盘（内存已同步）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, dimension: 4096 });
+      mockRemoteFetch(768);
+      vectorConfigState.currentConfig = { embeddingMode: 'remote', remoteModel: 'test-model', dimension: 4096 };
+
+      await service.generateEmbedding('第一次');
+      expect(vectorConfigState.savedConfigs).toHaveLength(1);
+
+      await service.generateEmbedding('第二次');
+      // 第二次维度已匹配（768 == 768），不再触发校验失败与写盘
+      expect(vectorConfigState.savedConfigs).toHaveLength(1);
+    });
+
+    it('用户显式设置过维度（如 1024）且不符 → 严格报错，不自动改写', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, dimension: 1024 });
+      mockRemoteFetch(768);
+      vectorConfigState.currentConfig = { embeddingMode: 'remote', remoteModel: 'test-model', dimension: 1024 };
+
+      const result = await service.generateEmbedding('显式维度测试');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('维度不匹配');
+      expect(result.error).toContain('1024');
+      expect(result.error).toContain('768');
+      // 关键：不覆盖用户显式配置
+      expect(vectorConfigState.savedConfigs).toHaveLength(0);
+      expect((service as any).vectorConfig.dimension).toBe(1024);
+    });
+
+    it('自愈写盘失败时降级为原报错（不静默放行维度不符的向量）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, dimension: 4096 });
+      mockRemoteFetch(768);
+      vectorConfigState.currentConfig = { embeddingMode: 'remote', remoteModel: 'test-model', dimension: 4096 };
+      vectorConfigState.saveSuccess = false;
+
+      const result = await service.generateEmbedding('写盘失败测试');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('维度不匹配');
+      // 内存配置不应被改写
+      expect((service as any).vectorConfig.dimension).toBe(4096);
+    });
+
+    it('报错文案包含具体修复指引（设置页 → 测试嵌入连接）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, dimension: 1024 });
+      mockRemoteFetch(768);
+      vectorConfigState.currentConfig = { embeddingMode: 'remote', remoteModel: 'test-model', dimension: 1024 };
+
+      const result = await service.generateEmbedding('文案测试');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('测试嵌入连接');
+    });
+  });
+
   describe('失败语义不变', () => {
     it('远程模式空结果返回 success:true + 空数组（调用方按整批失败处理）', async () => {
       const service = makeService(REMOTE_CONFIG);
@@ -334,6 +443,165 @@ describe('EmbeddingService 统一向量化管线（embedWithCache）', () => {
       expect(b.success).toBe(true);
       // 第二次命中缓存，无新增 fetch
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    /**
+     * 【重点标记·bug回归】批量入口未截断导致知识库长文档向量化整本失败。
+     *
+     * 现场报错：API 请求失败 (500): input (841 tokens) is too large to process.
+     * increase the physical batch size (current batch size: 512)
+     * 成因：DocumentProcessorService 按 1000 字符/块切分小说，每 10 块调 generateBatchEmbeddings，
+     * 而截断此前只在单条 generateEmbedding 入口生效，批量路径把 1000 字中文块（≈841+ tokens）
+     * 原样发给物理批上限 512 的 llama.cpp embedding server，整批被 500 拒收。
+     */
+    it('批量路径同样按预算截断（知识库 1000 字块不再触发 500）', async () => {
+      // 预算 480：模拟 llama.cpp physical batch 512 的留余量配置
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 480 });
+      const { fetchMock, requestBodies } = mockRemoteFetch(8);
+
+      // 构造 1000 个中文字符的"小说分块"（中文 ≈1 token/字，实际约 841~1000 tokens）
+      const novelChunk = '天'.repeat(1000);
+      const secondChunk = '地'.repeat(1000);
+
+      const result = await service.generateBatchEmbeddings([novelChunk, secondChunk]);
+
+      expect(result.success).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // 两条输入均被截断到预算内（480 字 < 1000 字）
+      const sentInputs: string[] = requestBodies[0].input;
+      expect(sentInputs).toHaveLength(2);
+      expect(sentInputs[0].length).toBeLessThanOrEqual(480);
+      expect(sentInputs[1].length).toBeLessThanOrEqual(480);
+      expect(sentInputs[0].length).toBeGreaterThan(0);
+      // 向量数量仍与输入 1:1 对齐（截断不影响返回条数）
+      expect(result.vectors).toHaveLength(2);
+    });
+
+    it('批量路径混合长短文本：短文本原样、长文本截断，位置不错位', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 10 });
+      const { requestBodies } = mockRemoteFetch(8);
+
+      const result = await service.generateBatchEmbeddings(['短', '这是一段明显超过十个字预算限制的长文本内容']);
+
+      expect(result.success).toBe(true);
+      const sentInputs: string[] = requestBodies[0].input;
+      expect(sentInputs[0]).toBe('短'); // 预算内不截断
+      expect(sentInputs[1].length).toBeLessThanOrEqual(10);
+      expect(result.vectors).toHaveLength(2);
+    });
+
+    it('embeddingMaxInputTokens 未配置时按默认 480 截断（不会被 512 上限拒收）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG }); // 未配置预算字段
+      const { requestBodies } = mockRemoteFetch(8);
+
+      await service.generateBatchEmbeddings(['长'.repeat(2000)]);
+
+      const sentInput: string = requestBodies[0].input[0];
+      expect(sentInput.length).toBeLessThanOrEqual(480);
+    });
+
+    /**
+     * 【v1.44.2 现场回归】预算 480 仍被服务端判为 544 tokens 超限。
+     *
+     * 现场第二次报错：`input (544 tokens) is too large ... (current batch size: 512)`
+     * 根因：启发式按 1 token/字估算，实测中文约 1.13 token/字（480 字 ≈ 544 tokens）。
+     * 修复：① 系数上调到 1.2；② 撞 500 时按上报 token 数自适应收缩重试。
+     */
+    it('中文估算系数按 1.2 保守计：480 预算截断到 400 字（避免 544 tokens 超限）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 480 });
+      const { requestBodies } = mockRemoteFetch(8);
+
+      await service.generateBatchEmbeddings(['字'.repeat(1000)]);
+
+      const sentInput: string = requestBodies[0].input[0];
+      // 480 / 1.2 = 400 字；若仍按 1.0 估算是 480 字 → 服务端算成 544 tokens 被拒
+      expect(sentInput.length).toBeLessThanOrEqual(400);
+      expect(sentInput.length).toBeGreaterThan(390);
+    });
+
+    it('服务端报 input 超限时自动收缩预算重试，最终成功且请求体变短', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 480 });
+      const requestBodies: any[] = [];
+      let call = 0;
+      // 第 1 次按现场格式返回 500（544 tokens > 512），第 2 次成功
+      vi.stubGlobal('fetch', vi.fn(async (_url: any, opts: any) => {
+        requestBodies.push(JSON.parse(opts.body));
+        call++;
+        if (call === 1) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => JSON.stringify({
+              error: { code: 500, message: 'input (544 tokens) is too large to process. increase the physical batch size (current batch size: 512)', type: 'server_error' },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ model: 'test-model', data: [{ object: 'embedding', index: 0, embedding: distinctVector(0, 8) }] }),
+        };
+      }));
+
+      const result = await service.generateBatchEmbeddings(['文'.repeat(1000)]);
+
+      expect(result.success).toBe(true);
+      expect(call).toBe(2); // 一次失败 + 一次重试成功
+      // 重试请求体的输入比第一次更短
+      const firstLen = requestBodies[0].input[0].length;
+      const secondLen = requestBodies[1].input[0].length;
+      expect(secondLen).toBeLessThan(firstLen);
+      expect(result.vectors).toHaveLength(1);
+    });
+
+    it('学习到的预算系数对后续调用生效（第二次不再撞 500）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 480 });
+      let call = 0;
+      vi.stubGlobal('fetch', vi.fn(async (_url: any, opts: any) => {
+        call++;
+        const input: string = JSON.parse(opts.body).input[0];
+        // 模拟分词更差的模型：1.4 token/字，超 512 即拒（预算按 1.2 估仍会偏低 → 首次必撞）
+        const tokens = Math.ceil(input.length * 1.4);
+        if (tokens > 512) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => `{"error":{"message":"input (${tokens} tokens) is too large to process. increase the physical batch size (current batch size: 512)"}}`,
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ model: 'test-model', data: [{ object: 'embedding', index: 0, embedding: distinctVector(0, 8) }] }),
+        };
+      }));
+
+      // 第一次：撞 500 后自适应收缩并成功
+      const first = await service.generateBatchEmbeddings(['甲'.repeat(500)]);
+      expect(first.success).toBe(true);
+      const callsAfterFirst = call;
+      expect(callsAfterFirst).toBe(2);
+
+      // 第二次：已学习到系数，首次请求就直接落在安全长度内 → 零失败重试
+      const second = await service.generateBatchEmbeddings(['乙'.repeat(500)]);
+      expect(second.success).toBe(true);
+      expect(call).toBe(callsAfterFirst + 1); // 只发 1 次，没有失败重试
+    });
+
+    it('非超限类 500 错误不重试，直接抛出（不影响原有错误语义）', async () => {
+      const service = makeService({ ...REMOTE_CONFIG, embeddingMaxInputTokens: 480 });
+      const fetchMock = vi.fn(async () => ({
+        ok: false,
+        status: 500,
+        text: async () => 'internal server error',
+      }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await service.generateBatchEmbeddings(['普通文本']);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('API 请求失败 (500)');
+      expect(fetchMock).toHaveBeenCalledTimes(1); // 无自动重试
     });
   });
 });

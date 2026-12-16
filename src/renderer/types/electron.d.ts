@@ -700,7 +700,7 @@ interface ElectronAPI {
   vector: {
     add: (id: string, vector: number[], metadata: Record<string, any>) => Promise<{ success: boolean; error?: string }>;
     addBatch: (items: Array<{ id: string; vector: number[]; metadata: Record<string, any> }>) => Promise<{ success: boolean; error?: string }>;
-    search: (query: number[], topK: number, filter?: Record<string, any>, scopeIds?: string[]) => Promise<{ success: boolean; results?: Array<{ id: string; score: number; metadata: Record<string, any> }>; error?: string }>;
+    search: (query: number[], topK: number, filter?: Record<string, any>, scopeIds?: string[]) => Promise<{ success: boolean; results?: Array<{ id: string; score: number; metadata: Record<string, any> }>; diagnostics?: { reason: 'dimension_mismatch'; message: string; mismatches: Array<{ queryDim: number; storeDim: number; staleDims: number[]; source: string; sourceId: string }> }; error?: string }>;
     update: (id: string, vector: number[], metadata?: Record<string, any>) => Promise<{ success: boolean; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; error?: string }>;
     count: () => Promise<{ success: boolean; count?: number; error?: string }>;

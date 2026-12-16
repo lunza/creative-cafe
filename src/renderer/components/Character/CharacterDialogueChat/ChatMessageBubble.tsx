@@ -10,6 +10,8 @@ import { EMOTION_PRESETS } from './PromptBuilder';
 import './ChatMessageBubble.css';
 import { formatTimestamp, buildGeneratingLabel } from './CharacterDialogueChat.utils';
 import { formatSelfDriveBadge } from './selfDrivePrompts';
+import { formatRagBadgeLabel, RAG_SOURCE_TYPE_LABEL } from './utils/ragProvenance';
+import { DatabaseOutlined } from '@ant-design/icons';
 // [2026-11-13] 四引擎接线（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
 // 自然语言形态判断走 isNaturalLanguageEngine（Qwen ∪ MiniMax），引擎名展示走 describeImageEngine
 import { isNaturalLanguageEngine, describeImageEngine } from './imageEngine';
@@ -93,6 +95,8 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
   const [isHovered, setIsHovered] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editContent, setEditContent] = useState('');
+  /** [2026-12-11] 检索来源明细弹层开关（点击气泡上的「检索 N 个来源」徽章打开） */
+  const [ragDetailOpen, setRagDetailOpen] = useState(false);
   // 【Spec: enhance-conversation-image-auditability / Task 5.3】标签面板展开状态
   const [tagsPanelExpanded, setTagsPanelExpanded] = useState(false);
   const [promptPanelExpanded, setPromptPanelExpanded] = useState(false);
@@ -465,6 +469,22 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
               >
                 <ClockCircleOutlined style={{ fontSize: '10px', marginRight: 3 }} />
                 {formatSelfDriveBadge(message.selfDrive)}
+              </span>
+            )}
+            {/* [2026-12-11] 检索溯源徽章：本轮触发了哪些知识库/世界书检索，点击看明细 */}
+            {!isUser && message.ragSources && message.ragSources.length > 0 && (
+              <span
+                className="chat-msg-rag-badge"
+                role="button"
+                tabIndex={0}
+                title="查看本轮检索命中的知识库与世界书明细"
+                onClick={(e) => { e.stopPropagation(); setRagDetailOpen(true); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setRagDetailOpen(true); }
+                }}
+              >
+                <DatabaseOutlined style={{ fontSize: '10px', marginRight: 3 }} />
+                {formatRagBadgeLabel(message.ragSources)}
               </span>
             )}
           </div>
@@ -907,6 +927,43 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
           )}
         </div>
       </div>
+
+      {/* [2026-12-11] 检索来源明细弹层：展示本轮命中哪些知识库文档/世界书条目及相似度 */}
+      {message.ragSources && message.ragSources.length > 0 && (
+        <Modal
+          open={ragDetailOpen}
+          title="本轮检索来源"
+          onCancel={() => setRagDetailOpen(false)}
+          footer={null}
+          width={560}
+        >
+          <div className="chat-msg-rag-detail">
+            <div className="chat-msg-rag-detail-summary">
+              共命中 <strong>{message.ragSources.reduce((sum, s) => sum + s.hitCount, 0)}</strong> 条内容，
+              来自 <strong>{message.ragSources.length}</strong> 个来源
+            </div>
+            <ul className="chat-msg-rag-detail-list">
+              {message.ragSources.map((doc) => (
+                <li key={doc.key} className="chat-msg-rag-detail-item">
+                  <div className="chat-msg-rag-detail-row">
+                    <Tag className="chat-msg-rag-detail-type">
+                      {RAG_SOURCE_TYPE_LABEL[doc.sourceType] || doc.sourceType}
+                    </Tag>
+                    <span className="chat-msg-rag-detail-name" title={doc.name}>{doc.name}</span>
+                  </div>
+                  <div className="chat-msg-rag-detail-meta">
+                    <span>命中 {doc.hitCount} 条</span>
+                    <span>最高相似度 {doc.topScore.toFixed(2)}</span>
+                    {doc.chunkIndexes.length > 0 && (
+                      <span>分块 #{doc.chunkIndexes.join(', #')}</span>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 };

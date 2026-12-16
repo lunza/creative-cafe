@@ -230,6 +230,35 @@ export interface KnowledgeMetadata {
   embeddingMode: EmbeddingMode;
   embeddingModel: string;
   tokenCount: number;
+  /**
+   * 【重点标记·bug修复】文档上传链路实际使用的字段。
+   *
+   * 此前接口未声明，但运行时大量读写（KnowledgeBaseDocumentService / DocumentProcessorService
+   * / KnowledgeBaseService 的向量注册表登记），导致新代码报 TS2339。
+   * 其中 documentId 是「知识条目 ↔ 向量存储 sourceId ↔ 注册表 sourceId」的唯一锚点，
+   * 三处必须一致，否则对话知识库绑定后检索为空。
+   */
+  documentId?: string;
+  fileName?: string;
+  worldBookEntryUid?: string;
+  worldBookEntryName?: string;
+  worldBookEntryKey?: string[];
+  worldBookEntryKeySecondary?: string[];
+  worldBookEntryComment?: string;
+  worldBookEntryContent?: string;
+  worldBookDescription?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  uploadedAt?: number;
+  processedAt?: number;
+  processingTime?: number;
+  /** 条目归属的向量源类型（知识库文档 / 手动知识 / 世界书等） */
+  sourceType?: VectorSourceType;
+  entryOrder?: number;
+  entryPosition?: number;
+  entryProbability?: number;
+  entryGroup?: string;
+  isWorldBookEntry?: boolean;
 }
 
 export interface CharacterWorldBookRelation {

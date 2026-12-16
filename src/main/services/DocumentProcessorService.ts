@@ -4,7 +4,12 @@ import { getUserDataPath } from '../utils/appPath';
 import { getEmbeddingService } from './EmbeddingService';
 import { vectorStoreService } from './VectorStoreService';
 import { vectorRegistryService, VectorSourceType } from './VectorRegistryService';
-import type { VectorItem, VectorSourceTypeStorageConfig } from '../types/vectorConfig';
+import type { VectorRegistryEntry } from './VectorRegistryService';
+import { vectorConfigManager } from './VectorConfigManager';
+import type { VectorItem } from '../types/vectorConfig';
+// 【重点标记·bug修复】此前 VectorSourceTypeStorageConfig 同时以 import type 与普通 import
+// 声明两次，导致模块加载直接抛 "Identifier has already been declared"（测试与运行时均受影响）。
+// 该值在 storeDocumentVectors 中实际被使用，保留普通 import 即可。
 import { VectorSourceTypeStorageConfig } from '../types/vectorConfig';
 
 export type DocumentFileType = 'pdf' | 'docx' | 'doc' | 'xlsx' | 'xls' | 'txt' | 'md' | 'json';
@@ -49,8 +54,22 @@ export interface ProcessingProgress {
   message: string;
 }
 
+/**
+ * 分块大小硬上限（字符）。
+ *
+ * 【重点标记·bug修复 v1.45.4】原实现固定用 1000 字符分块，而 embedding 输入预算默认只有
+ * 480 tokens（中文约 1.2 token/字 → 约 400 字）。超出部分在 EmbeddingService 内被截断，
+ * **不参与相似度计算** → 长分块的后半段永远无法被语义检索命中（检索盲区）。
+ *
+ * 现改为按模型预算动态推导（见 resolveChunkSize），此常量仅作为无配置时的兜底上限。
+ */
 const MAX_CHUNK_SIZE = 1000;
-const CHUNK_OVERLAP = 150;
+/** 分块硬下限：过小的块会丢失上下文，检索质量反而下降 */
+const MIN_CHUNK_SIZE = 120;
+/** 相邻分块重叠字符数（按分块大小等比缩放，见 resolveChunkSize） */
+const CHUNK_OVERLAP_RATIO = 0.15;
+/** 无 embeddingMaxInputTokens 配置时的预算兜底（与 EmbeddingService 默认值一致） */
+const DEFAULT_EMBEDDING_MAX_INPUT_TOKENS = 480;
 const SUPPORTED_EXTENSIONS = ['pdf', 'docx', 'doc', 'xlsx', 'xls', 'txt', 'md', 'json'] as const;
 
 export class DocumentProcessorService {
@@ -262,26 +281,34 @@ export class DocumentProcessorService {
       if (registryEntries.length > 0) {
         for (const entry of registryEntries) {
           console.log(`[DocumentProcessorService] deleteDocument: deleting from sourceType=${entry.sourceType}, sourceId=${entry.sourceId}`);
-          
-          // 根据 entry 中的 vectorFileId 或 sourceId 构建删除前缀
-          // worldbook 类型使用 wb_{vectorFileId}_ 前缀
-          // knowledge 类型使用 doc:{sourceId}: 前缀
-          let prefix: string;
+
+          // 【重点标记·bug修复】删除前缀必须与**实际写入时的 id 格式**一致。
+          // 知识库文档分块的 id 是 `kb_doc:{documentId}:{index}`（见 KnowledgeBaseDocumentService
+          // 的 `kb_doc:${docId}:${i}`），而原实现用 `doc:${sourceId}:` —— 前缀完全不匹配，
+          // 一条向量都删不掉；remainingCount 恒 > 0，注册表条目也被保留，用户看到"删不掉"。
+          // 现按来源类型分别构造正确前缀，并同时清理 `doc:` 旧格式（历史遗留）。
+          const prefixes: string[] = [];
           if (entry.sourceType === 'worldbook') {
-            prefix = `wb_${entry.vectorFileId}_`;
+            prefixes.push(`wb_${entry.vectorFileId}_`);
           } else {
-            prefix = `doc:${entry.sourceId}:`;
+            // 知识库：kb_doc:{docId}: 为主；doc:{docId}: 兼容早期写入格式
+            const docId = entry.sourceId;
+            prefixes.push(`kb_doc:${docId}:`);
+            prefixes.push(`doc:${docId}:`);
+          }
+
+          for (const prefix of prefixes) {
+            const deleted = await vectorStoreService.deleteByPrefix(prefix, {
+              sourceType: entry.sourceType,
+              sourceId: entry.sourceId,
+            });
+            totalDeleted += deleted;
+            console.log(`[DocumentProcessorService] deleteDocument: deleted ${deleted} vectors using prefix "${prefix}" from ${entry.sourceType}:${entry.sourceId}`);
           }
           
-          const deleted = await vectorStoreService.deleteByPrefix(prefix, {
-            sourceType: entry.sourceType,
-            sourceId: entry.sourceId,
-          });
-          totalDeleted += deleted;
-          console.log(`[DocumentProcessorService] deleteDocument: deleted ${deleted} vectors using prefix "${prefix}" from ${entry.sourceType}:${entry.sourceId}`);
-          
           // Step 2.5: 更新注册表中的向量计数并清理文件
-          const remainingCount = await vectorStoreService.countByPrefix(prefix);
+          const remainingCount = await vectorStoreService.countByPrefix(`kb_doc:${entry.sourceId}:`)
+            + await vectorStoreService.countByPrefix(`doc:${entry.sourceId}:`);
           if (remainingCount === 0) {
             console.log(`[DocumentProcessorService] deleteDocument: removing registry entry ${entry.id} and deleting vecstore files`);
             
@@ -320,7 +347,23 @@ export class DocumentProcessorService {
       } catch (err) {
         console.warn(`[DocumentProcessorService] deleteDocument: meta file not found (may already be deleted): ${metaPath}`);
       }
-      
+
+      // 【重点标记·bug修复】Step 4：同步删除知识库条目（knowledgeBase 数据）。
+      //
+      // 原实现只处理 documentProcessor 自己的 meta 文件与向量，**完全不碰 knowledgeBaseService**。
+      // 而文档上传时通过 createBatchWithVectors 把每个分块都写进了 knowledgeBase.items，
+      // 导致：即使向量删掉了，知识条目仍在 → 列表里文档依旧显示 → 用户认为"删不掉"。
+      // 现按 documentId 反查并删除对应条目（动态 import 避免循环依赖）。
+      try {
+        const { knowledgeBaseService } = await import('./KnowledgeBaseService');
+        const removed = await knowledgeBaseService.deleteByDocumentId(docId);
+        if (removed > 0) {
+          console.log(`[DocumentProcessorService] deleteDocument: removed ${removed} knowledge items for docId=${docId}`);
+        }
+      } catch (err) {
+        console.error('[DocumentProcessorService] deleteDocument: failed to remove knowledge items:', err);
+      }
+
       console.log(`[DocumentProcessorService] deleteDocument: completed, totalDeleted=${totalDeleted}`);
       return true;
     } catch (error) {
@@ -581,9 +624,46 @@ ${e.content}`;
   }
 
   /**
-   * 标准文本分块 - 按1000字符分割，按中文标点/换行寻找切分点
+   * 【v1.45.4】按 embedding 模型输入预算推导分块大小，消除检索盲区。
+   *
+   * 背景：分块文本只有落在模型输入预算内的部分才会参与向量计算。若分块（1000 字）
+   * 明显大于预算（480 tokens ≈ 400 中文字），超出的后半段无法被语义检索命中。
+   *
+   * 推导规则（与 EmbeddingService.truncateToTokenBudget 的保守系数保持一致）：
+   *  - 中文按 1.2 token/字估算，ASCII 按 0.3；
+   *  - 纯中文场景下可用字数 ≈ 预算 / 1.2；
+   *  - 再乘 0.95 留出标点、空白与分词粒度的余量；
+   *  - 结果裁剪到 [MIN_CHUNK_SIZE, MAX_CHUNK_SIZE]。
+   *
+   * @returns { chunkSize, overlap } —— overlap 为相邻块重叠字符数（约 15%）
+   */
+  private resolveChunkSize(): { chunkSize: number; overlap: number } {
+    let budgetTokens = DEFAULT_EMBEDDING_MAX_INPUT_TOKENS;
+    try {
+      const config = vectorConfigManager.loadVectorConfig();
+      const configured = config?.embeddingMaxInputTokens;
+      if (typeof configured === 'number' && configured > 0) {
+        budgetTokens = configured;
+      }
+    } catch (error) {
+      console.warn('[DocumentProcessorService] 读取 embedding 预算失败，使用默认值:', error);
+    }
+
+    // 中文 1.2 token/字，乘 0.95 余量
+    const estimatedChars = Math.floor((budgetTokens / 1.2) * 0.95);
+    const chunkSize = Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, estimatedChars));
+    const overlap = Math.max(20, Math.floor(chunkSize * CHUNK_OVERLAP_RATIO));
+    return { chunkSize, overlap };
+  }
+
+  /**
+   * 标准文本分块 - 按动态分块大小分割，按中文标点/换行寻找切分点
+   *
+   * 【v1.45.4】分块大小不再固定 1000，而是按 embedding 模型预算推导，
+   * 保证每个分块的完整文本都能参与向量计算，不留检索盲区。
    */
   private chunkStandardText(text: string): DocumentChunk[] {
+    const { chunkSize, overlap } = this.resolveChunkSize();
     const cleaned = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const paragraphs = cleaned.split(/\n\s*\n/).filter(p => p.trim().length > 0);
     
@@ -594,7 +674,7 @@ ${e.content}`;
     for (const para of paragraphs) {
       const trimmedPara = para.trim();
       
-      if (trimmedPara.length > MAX_CHUNK_SIZE) {
+      if (trimmedPara.length > chunkSize) {
         if (currentChunk) {
           chunks.push({ index: chunkIndex++, text: currentChunk.trim() });
           currentChunk = '';
@@ -602,17 +682,17 @@ ${e.content}`;
         
         let remaining = trimmedPara;
         while (remaining.length > 0) {
-          if (remaining.length <= MAX_CHUNK_SIZE) {
+          if (remaining.length <= chunkSize) {
             chunks.push({ index: chunkIndex++, text: remaining });
             break;
           }
           
-          const splitPoint = this.findBestSplitPoint(remaining, MAX_CHUNK_SIZE);
+          const splitPoint = this.findBestSplitPoint(remaining, chunkSize);
           
           const chunkText2 = remaining.slice(0, splitPoint).trim();
           chunks.push({ index: chunkIndex++, text: chunkText2 });
           
-          const overlapStart = Math.max(0, splitPoint - CHUNK_OVERLAP);
+          const overlapStart = Math.max(0, splitPoint - overlap);
           const newRemaining = remaining.slice(overlapStart).trimStart();
           
           if (newRemaining.length >= remaining.length) {
@@ -622,7 +702,7 @@ ${e.content}`;
           }
         }
       } else {
-        if (currentChunk.length + trimmedPara.length + 2 > MAX_CHUNK_SIZE && currentChunk) {
+        if (currentChunk.length + trimmedPara.length + 2 > chunkSize && currentChunk) {
           chunks.push({ index: chunkIndex++, text: currentChunk.trim() });
           currentChunk = trimmedPara;
         } else {

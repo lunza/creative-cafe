@@ -287,6 +287,88 @@
   white-space: nowrap;
 }
 
+/* [2026-12-11] 检索溯源徽章：显示本轮命中了几个来源，点击展开明细 */
+.chat-msg-rag-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  color: #60a5fa;
+  background: rgba(96, 165, 250, 0.12);
+  border: 1px solid rgba(96, 165, 250, 0.32);
+  padding: 1px 6px;
+  border-radius: 8px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+  user-select: none;
+}
+
+.chat-msg-rag-badge:hover {
+  background: rgba(96, 165, 250, 0.22);
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+.chat-msg-rag-badge:focus-visible {
+  outline: 2px solid rgba(96, 165, 250, 0.6);
+  outline-offset: 1px;
+}
+
+/* 检索明细弹层 */
+.chat-msg-rag-detail-summary {
+  font-size: 13px;
+  color: var(--text-secondary, #6b7280);
+  margin-bottom: 12px;
+}
+
+.chat-msg-rag-detail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.chat-msg-rag-detail-item {
+  padding: 8px 10px;
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.25));
+  border-radius: 8px;
+  background: var(--bg-elevated, rgba(148, 163, 184, 0.06));
+}
+
+.chat-msg-rag-detail-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-msg-rag-detail-type {
+  margin: 0;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.chat-msg-rag-detail-name {
+  font-size: 13px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-msg-rag-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary, #6b7280);
+}
+
 .chat-msg-bubble {
   padding: 12px 16px;
   word-break: break-word;

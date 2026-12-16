@@ -4,11 +4,44 @@ import { VectorConfig, EmbeddingResult, BatchEmbeddingResult, ConnectionTestResu
 import { embeddingWorkerService } from './EmbeddingWorkerService';
 import { getEmbeddingCache, SqliteEmbeddingCachePersistence } from './EmbeddingCache';
 import { initAgentBackendIfNeeded } from './agent/memory/sqliteBackend';
+import { vectorConfigManager } from './VectorConfigManager';
+
+/**
+ * 【v1.45.1】embedding 维度出厂默认值。
+ *
+ * 与 `settingDefaults.ts` 的 `DEFAULT_VECTOR_CONFIGS.{remote,local}.dimension` 保持一致（4096）。
+ * 用途：区分「用户从未设置过维度」与「用户显式指定了维度」——
+ * 只有前者才允许按模型真实输出自动自愈，后者必须严格校验。
+ */
+const DEFAULT_EMBEDDING_DIMENSION = 4096;
+
+/**
+ * 【v1.44.2】token 估算系数（无 tokenizer 的启发式）。
+ *
+ * 原实现按 CJK 1.0 token/字估算，实测服务端把 480 个中文字符算成 544 tokens
+ * （≈1.13 token/字），导致截断后仍超 512 物理批上限被 500 拒收。
+ * 现上调为 1.2（覆盖 1.13 并留约 6% 余量），宁可少截几个字也不再撞墙。
+ */
+const TOKEN_ESTIMATE_ASCII = 0.3;
+const TOKEN_ESTIMATE_CJK = 1.2;
+
+/** 服务端「输入超限」自动降级的最大重试次数（防止解析异常导致无限循环） */
+const EMBEDDING_OVERSIZE_MAX_RETRIES = 3;
 
 export class EmbeddingService {
   private vectorConfig: VectorConfig | null = null;
   /** Embedding 缓存（P1 性能修复：content-hash → vector LRU + SQLite 持久化） */
   private embeddingCache = getEmbeddingCache({ maxSize: 2000 });
+
+  /**
+   * 【v1.44.2】服务端超限自适应：key = `${mode}:${modelName}`，value = 学习到的预算缩放系数。
+   *
+   * 启发式 token 估算无法精确匹配各家分词器（实测 480 中文字符被算成 544 tokens，
+   * 约 1.13 token/字，而估算按 1.0 计）。撞到 500 时按服务端上报的真实 token 数
+   * 反推系数并记忆，后续请求直接按收缩后的预算截断，避免每批都撞一次墙。
+   * 仅在内存中维护：重启后重新学习一次，成本极低（最多 1 次失败重试）。
+   */
+  private shrinkFactors = new Map<string, number>();
 
   async initialize(): Promise<void> {
     try {
@@ -92,19 +125,10 @@ export class EmbeddingService {
         return { success: false, error: '文本为空' };
       }
 
-      // 【重点标记·bug修复】超长文本截断：EmbeddingGemma 等模型输入上限 512 token，
-      // 世界书等长条目整段向量化时会被服务端 500 拒收（"input too large"），导致条目丢失。
-      // 在缓存查询前按 embeddingMaxInputTokens 预算截断（默认 480），全部条目均可向量化。
-      // 完整内容仍存于调用方元数据供注入，截断仅影响用于检索的 embedding 文本。
-      const maxInputTokens = this.vectorConfig?.embeddingMaxInputTokens ?? 480;
-      const truncatedText = this.truncateToTokenBudget(text, maxInputTokens);
-      if (truncatedText.length !== text.length) {
-        console.log(`[EmbeddingService] 输入超长截断: ${text.length} -> ${truncatedText.length} 字符（预算 ${maxInputTokens} tokens）`);
-      }
-
+      // 超长文本截断已统一收敛到 embedWithCache 入口（单条/批量共用同一预算语义），此处直接传原文。
       // 委托统一管线（validateFresh=true：单条路径保留原有维度校验语义，
       // 维度不符抛错，错误文案与原版完全一致）。缓存键用截断后文本（同输入同向量，语义正确）。
-      const { vectors, model } = await this.embedWithCache([truncatedText], true);
+      const { vectors, model } = await this.embedWithCache([text], true);
       if (vectors.length === 0) {
         return { success: false, error: '向量化失败' };
       }
@@ -159,11 +183,33 @@ export class EmbeddingService {
       ? (this.vectorConfig?.localModel || 'local-default')
       : (this.vectorConfig?.remoteModel || 'text-embedding-3-small');
 
-    // 1. 逐条查缓存
+    // 【重点标记·bug修复】超长文本截断统一收敛到管线入口：EmbeddingGemma / llama.cpp
+    // 等服务的物理批上限（如 512）会把超长输入整批 500 拒收（"input is too large to process"）。
+    // 此前只有单条 generateEmbedding 入口截断，批量入口（知识库文档分块 1000 字符/块、
+    // tagRag 标签）完全绕过预算控制 → 小说类长文本整本文档向量化必然失败。
+    // 现于缓存查询前对每条输入统一按 budget 截断：
+    //  - 单条与批量共享同一预算语义，行为一致；
+    //  - 缓存键使用截断后文本（同输入同向量，语义正确，且避免历史缓存错位）；
+    //  - 完整内容仍存于调用方元数据供注入，截断仅影响用于检索的 embedding 文本。
+    //
+    // 【v1.44.2 二次修正】学习系数：启发式估算必然低估真实分词（实测 480 中文字符被
+    // 服务端算成 544 tokens，约 1.13 token/字）。一旦撞到 500，按上报的真实 token 数
+    // 收缩预算并记忆，后续调用直接按新预算截断，不再反复撞墙。
+    const configuredBudget = this.vectorConfig?.embeddingMaxInputTokens ?? 480;
+    const effectiveBudget = this.resolveEffectiveInputBudget(configuredBudget, modelName, mode);
+    const budgetedTexts = texts.map((t) => {
+      const truncated = this.truncateToTokenBudget(t, effectiveBudget);
+      if (truncated.length !== t.length) {
+        console.log(`[EmbeddingService] 输入超长截断: ${t.length} -> ${truncated.length} 字符（预算 ${effectiveBudget} tokens）`);
+      }
+      return truncated;
+    });
+
+    // 1. 逐条查缓存（一律使用截断后文本，保证键与推理输入一致）
     const aligned: (number[] | null)[] = new Array(texts.length).fill(null);
     const missIndexes: number[] = [];
     let cacheHits = 0;
-    texts.forEach((text, i) => {
+    budgetedTexts.forEach((text, i) => {
       const cached = this.embeddingCache.get(text, modelName);
       if (cached) {
         // 维度校验对缓存命中同样生效：不符则删除该条目并降级为未命中（自愈）
@@ -189,7 +235,8 @@ export class EmbeddingService {
     // 2. 未命中文本走真实推理
     let model: string | undefined;
     if (missIndexes.length > 0) {
-      const missTexts = missIndexes.map(i => texts[i]);
+      // 推理输入一律取预算截断后的文本（与缓存键一致）
+      const missTexts = missIndexes.map(i => budgetedTexts[i]);
 
       if (mode === 'local') {
         const initResult = await embeddingWorkerService.initializeLocalModel();
@@ -245,38 +292,68 @@ export class EmbeddingService {
             headers['Authorization'] = `Bearer ${this.vectorConfig.remoteApiKey.trim()}`;
           }
         }
-        const requestBody: Record<string, any> = {
-          model: this.vectorConfig.remoteModel || 'text-embedding-3-small',
-          input: validMissEntries.map(e => e.text.trim()),
-        };
-        if (keyTransmission === 'body' && this.vectorConfig.remoteApiKey) {
-          requestBody.api_key = this.vectorConfig.remoteApiKey.trim();
-        }
 
-        const fetchStart = Date.now();
-        const response = await fetch(apiUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(requestBody),
-          // 批量请求超时：按未命中数量动态调整（每 100 条 30s，最少 30s，最多 300s）。
-          // 单条 30s 与原单条路径一致；500 条全未命中约 150s，与原批量路径一致。
-          signal: AbortSignal.timeout(Math.min(300, Math.max(30, validMissEntries.length * 0.3)) * 1000)
-        });
-        console.log(`[EmbeddingService] Remote embedding fetch done in ${Date.now() - fetchStart}ms, status=${response.status}, misses=${validMissEntries.length}`);
+        // 【v1.44.2】服务端 500 "input is too large" 时自适应收缩预算重试。
+        // 启发式估算无法精确模拟各家分词器（实测中文 1.13 token/字而非 1:1），
+        // 因此以服务端上报的真实 token 数为准，循环降低预算直到成功。
+        let attemptEntries = validMissEntries;
+        let attemptBudget = effectiveBudget;
+        let data: any = null;
+        for (let attempt = 0; ; attempt++) {
+          const requestBody: Record<string, any> = {
+            model: this.vectorConfig.remoteModel || 'text-embedding-3-small',
+            input: attemptEntries.map(e => e.text.trim()),
+          };
+          if (keyTransmission === 'body' && this.vectorConfig.remoteApiKey) {
+            requestBody.api_key = this.vectorConfig.remoteApiKey.trim();
+          }
 
-        if (!response.ok) {
+          const fetchStart = Date.now();
+          const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(requestBody),
+            // 批量请求超时：按未命中数量动态调整（每 100 条 30s，最少 30s，最多 300s）。
+            // 单条 30s 与原单条路径一致；500 条全未命中约 150s，与原批量路径一致。
+            signal: AbortSignal.timeout(Math.min(300, Math.max(30, attemptEntries.length * 0.3)) * 1000)
+          });
+          console.log(`[EmbeddingService] Remote embedding fetch done in ${Date.now() - fetchStart}ms, status=${response.status}, misses=${attemptEntries.length}, budget=${attemptBudget}`);
+
+          if (response.ok) {
+            data = await response.json();
+            break;
+          }
+
           const errorText = await response.text();
+          const tooLarge = this.parseTooLargeTokens(errorText);
+          if (tooLarge !== null && attempt < EMBEDDING_OVERSIZE_MAX_RETRIES) {
+            // 按服务端上报的真实 token 数换算收缩比例，预留 5% 余量；上限收敛到 90% 避免退化过慢
+            const ratio = Math.min(0.9, Math.max(0.3, attemptBudget / tooLarge));
+            const nextBudget = Math.floor(attemptBudget * ratio);
+            this.rememberShrinkFactor(modelName, mode, attemptBudget, tooLarge);
+            console.warn(
+              `[EmbeddingService] 输入仍超服务端上限（上报 ${tooLarge} tokens > 预算 ${attemptBudget}），` +
+              `自动收缩预算至 ${nextBudget} 后重试（第 ${attempt + 1}/${EMBEDDING_OVERSIZE_MAX_RETRIES} 次）`
+            );
+            attemptBudget = nextBudget;
+            attemptEntries = validMissEntries.map(e => ({
+              text: this.truncateToTokenBudget(e.text, attemptBudget),
+              missIndex: e.missIndex,
+            }));
+            continue;
+          }
           throw new Error(`API 请求失败 (${response.status}): ${errorText}`);
         }
 
-        const data = await response.json();
         if (!data.data || !Array.isArray(data.data)) {
           throw new Error('API 响应格式不正确');
         }
 
         // API 按输入顺序 1:1 返回；逐条归一化 + 写回缓存
+        // 注意：缓存键必须用**实际发送**的文本（attemptEntries），而非原始 missTexts——
+        // 服务端超限降级后文本已被进一步截断，用原文作键会导致缓存与向量不对应且永不命中。
         data.data.forEach((item: any, k: number) => {
-          const entry = validMissEntries[k];
+          const entry = attemptEntries[k];
           if (!entry) return;
           const rawVector = item.embedding;
           if (rawVector && Array.isArray(rawVector) && rawVector.length > 0) {
@@ -317,24 +394,73 @@ export class EmbeddingService {
   /**
    * 估算 token 数并按预算截断文本（无 tokenizer 的启发式）。
    *
-   * 估算规则：ASCII（code < 0x7F）≈ 0.25 token/字符，其余（CJK/标点/符号）≈ 1 token/字符。
-   * CJK 按 1:1 估算是保守下界（多数分词器对 CJK 接近 1 token/字），保证不低估。
+   * 估算规则：ASCII（code < 0x7F）≈ 0.3 token/字符，其余（CJK/标点/符号）≈ 1.2 token/字符。
+   * 系数为**保守上界**：实测 EmbeddingGemma/llama.cpp 对中文约 1.13 token/字，
+   * 按 1.2 估算可确保截断结果不超 512 物理批上限（宁可少截几字也不撞 500）。
    * 超过 maxTokens 时在预算边界处截断。maxTokens <= 0 时不截断（视为未配置预算）。
    *
-   * 用于 generateEmbedding 入口：EmbeddingGemma 等模型输入上限 512 token，
-   * 世界书等长条目整段向量化会被服务端 500 拒收，截断后全部条目可正常向量化。
+   * 调用方：embedWithCache（单条/批量统一入口）。
    */
   private truncateToTokenBudget(text: string, maxTokens: number): string {
     if (maxTokens <= 0) return text;
     let tokens = 0;
     for (let i = 0; i < text.length; i++) {
       const code = text.codePointAt(i)!;
-      tokens += code < 0x7f ? 0.25 : 1;
+      tokens += code < 0x7f ? TOKEN_ESTIMATE_ASCII : TOKEN_ESTIMATE_CJK;
       if (tokens > maxTokens) {
         return text.slice(0, i);
       }
     }
     return text;
+  }
+
+  /**
+   * 【v1.44.2】计算本次请求实际使用的输入预算。
+   *
+   * 基础预算取配置值（默认 480），再叠加该模型历史上学习到的收缩系数：
+   * 一旦服务端报过「input (N tokens) is too large」，就知道启发式估算偏乐观，
+   * 后续调用按 `配置预算 × 学习系数` 提前截断，避免每批都先撞一次 500。
+   */
+  private resolveEffectiveInputBudget(configuredBudget: number, modelName: string, mode: string): number {
+    if (configuredBudget <= 0) return configuredBudget; // 0/负数 = 不截断（用户显式关闭预算）
+    const factor = this.shrinkFactors.get(this.shrinkKey(modelName, mode));
+    if (!factor) return configuredBudget;
+    return Math.max(32, Math.floor(configuredBudget * factor));
+  }
+
+  private shrinkKey(modelName: string, mode: string): string {
+    return `${mode}:${modelName}`;
+  }
+
+  /**
+   * 【v1.44.2】记录（并保守化）某模型的预算缩放系数。
+   *
+   * @param usedBudget 本次提交给服务端的预算（token）
+   * @param reportedTokens 服务端报错中给出的实际 token 数
+   */
+  private rememberShrinkFactor(modelName: string, mode: string, usedBudget: number, reportedTokens: number): void {
+    if (usedBudget <= 0 || reportedTokens <= 0) return;
+    // 真实估算偏差比 = 上报 token / 预算；乘 0.95 留 5% 余量
+    const ratio = Math.min(0.95, (usedBudget / reportedTokens) * 0.95);
+    if (ratio >= 0.99) return;
+    const key = this.shrinkKey(modelName, mode);
+    const prev = this.shrinkFactors.get(key);
+    const next = prev === undefined ? ratio : Math.min(prev, ratio);
+    this.shrinkFactors.set(key, next);
+    console.warn(`[EmbeddingService] 学习到预算系数 ${next.toFixed(3)}（模型 ${key}），后续按此提前截断`);
+  }
+
+  /**
+   * 【v1.44.2】从服务端 500 报错文本中解析真实 token 数。
+   *
+   * 兼容 llama.cpp 格式：`input (544 tokens) is too large to process`
+   * 解析失败返回 null（调用方按普通错误抛出，不做自动降级）。
+   */
+  private parseTooLargeTokens(errorText: string): number | null {
+    const match = /input \((\d+)\s*tokens?\)\s*is too large/i.exec(errorText || '');
+    if (!match) return null;
+    const tokens = Number(match[1]);
+    return Number.isFinite(tokens) && tokens > 0 ? tokens : null;
   }
 
   /**
@@ -362,15 +488,67 @@ export class EmbeddingService {
     }
     const expectedDim = this.vectorConfig?.dimension;
     if (expectedDim && expectedDim > 0 && result.vector.length !== expectedDim) {
+      const actualDim = result.vector.length;
+
+      // 【重点标记·bug修复】出厂默认值自动自愈。
+      //
+      // 问题：dimension 的出厂默认是 4096（settingDefaults.ts），但绝大多数 embedding
+      // 模型实际输出 768 / 1024 / 1536 / 2560 等。用户从未设置过维度，却被当成
+      // 「用户明确配置 4096」硬性拦截，整个向量化功能直接不可用，且报错不告诉怎么修。
+      //
+      // 修复：仅当配置维度**恰好等于出厂默认值**且与真实输出不符时，视为"用户没设置过"，
+      // 自动采用模型真实维度并持久化（saveVectorConfig 会触发维度变更事件重建后端）。
+      // 若用户显式设置过（≠ 4096），仍严格校验并报错——避免误改真实配置。
+      if (expectedDim === DEFAULT_EMBEDDING_DIMENSION) {
+        const healed = this.healDimensionToActual(actualDim, result.model);
+        if (healed) {
+          console.warn(
+            `[EmbeddingService] 维度自愈：配置为出厂默认 ${expectedDim} 维，模型实际输出 ${actualDim} 维，已自动采用真实维度`
+          );
+          return result; // 自愈成功，按真实维度放行
+        }
+      }
+
       console.warn(
-        `[EmbeddingService] 维度不匹配: 配置期望 ${expectedDim} 维, 实际返回 ${result.vector.length} 维 (model=${result.model || '?'})`
+        `[EmbeddingService] 维度不匹配: 配置期望 ${expectedDim} 维, 实际返回 ${actualDim} 维 (model=${result.model || '?'})`
       );
       return {
         success: false,
-        error: `维度不匹配: 配置期望 ${expectedDim} 维, 实际返回 ${result.vector.length} 维`
+        error: `维度不匹配: 配置期望 ${expectedDim} 维, 实际返回 ${actualDim} 维。` +
+          `请前往「设置 → 向量与 RAG」点击「测试嵌入连接」，系统会自动匹配模型真实维度，保存后即可正常向量化`
       };
     }
     return result;
+  }
+
+  /**
+   * 【重点标记·bug修复】把配置维度自动修正为模型真实维度并持久化。
+   *
+   * 仅在「配置维度 == 出厂默认值」时调用（见 validateDimension），
+   * 避免覆盖用户显式设置的维度。
+   *
+   * @returns 是否自愈成功（写盘失败时返回 false，让调用方按原维度不匹配处理）
+   */
+  private healDimensionToActual(actualDim: number, model?: string): boolean {
+    if (!Number.isFinite(actualDim) || actualDim <= 0) return false;
+    try {
+      const latest = vectorConfigManager.loadVectorConfig(true); // 强制刷新，避免 5s 缓存读到旧值
+      const cleaned: Partial<VectorConfig> = { ...latest, dimension: actualDim };
+      const saveResult = vectorConfigManager.saveVectorConfig(cleaned);
+      if (!saveResult.success) {
+        console.warn(`[EmbeddingService] 维度自愈写盘失败: ${saveResult.error || '未知错误'}`);
+        return false;
+      }
+      // 同步内存中的配置，本次调用后续逻辑立即生效
+      this.vectorConfig = { ...(this.vectorConfig || {}), dimension: actualDim } as VectorConfig;
+      console.log(
+        `[EmbeddingService] 已将向量维度更新为 ${actualDim} 维（模型 ${model || this.vectorConfig?.remoteModel || '?'}）`
+      );
+      return true;
+    } catch (error) {
+      console.warn('[EmbeddingService] 维度自愈异常:', error instanceof Error ? error.message : error);
+      return false;
+    }
   }
 
   async generateBatchEmbeddings(texts: string[]): Promise<BatchEmbeddingResult> {

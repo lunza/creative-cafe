@@ -1,5 +1,7 @@
 // 角色测试聊天类型定义
 
+import type { RagDocumentHit } from './utils/ragProvenance';
+
 // 角色选择器条目（【Phase 2 / M1】由 CharacterDialogueChat.tsx 迁入，供 ChatModal/ChatMessageArea 复用）
 export interface CharacterSelectorItem {
   name: string;
@@ -28,6 +30,16 @@ export interface ChatMessage {
    * 不参与对话上下文与持久化语义）。
    */
   knowledgeHits?: number;
+  /**
+   * [2026-12-11] 本轮检索溯源：按来源文档聚合后的命中明细。
+   *
+   * 需求：对话结束后用户要能看到「本次对话触发了哪些知识库检索」。
+   * 由 summarizeRagHits() 从检索结果聚合而来，气泡上以「检索 N 个来源」徽章展示，
+   * 点击展开明细（文档名 / 来源类型 / 命中条数 / 最高相似度 / 命中分块序号）。
+   *
+   * 仅含展示信息，不参与上下文与向量化；随消息一起持久化，便于回看历史轮次。
+   */
+  ragSources?: RagDocumentHit[];
   /**
    * [2026-12-08] 角色自驱（时间轴推进）标记（Spec: add-character-self-drive）。
    * 存在时表示该条 assistant 消息由「自驱」生成：不回复用户，而是叙述指定时长内的行动；

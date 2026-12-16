@@ -69,7 +69,15 @@ const VectorSearchPanel: React.FC = () => {
         message.success(`找到 ${formattedResults.length} 条相关结果`);
         setVectorSearchResults(formattedResults);
       } else {
-        message.warning('未找到相关结果，请尝试其他查询词');
+        // 【重点标记·bug修复】零结果时优先展示后端维度诊断（若有），
+        // 否则用户只会看到「未找到相关结果」，无法判断是维度错配还是确实无相关内容。
+        const reason = useVectorStore.getState().error;
+        if (reason && reason.includes('维度')) {
+          setVectorSearchError(reason);
+          message.error(reason);
+        } else {
+          message.warning('未找到相关结果，请尝试其他查询词');
+        }
         setVectorSearchResults([]);
       }
     } catch (error) {

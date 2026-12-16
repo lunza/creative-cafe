@@ -70,6 +70,18 @@ export class SqliteVecBackend implements IVectorBackend {
   /** rowid 降级方案下的自增 rowid 计数器（TEXT PK 方案无需此字段） */
   private rowidCounter: number = 0;
 
+  /**
+   * 最近一次检索因维度不符而返回空时的诊断信息（供上层汇总反馈给 UI）。
+   * null 表示上次检索未发生维度不符。
+   */
+  public lastDimensionMismatch: {
+    queryDim: number;
+    storeDim: number;
+    staleDims: number[];
+    source: string;
+    sourceId: string;
+  } | null = null;
+
   get initialized(): boolean {
     return this._initialized;
   }
@@ -348,11 +360,28 @@ export class SqliteVecBackend implements IVectorBackend {
 
     // 维度不匹配时返回空（避免无效搜索）
     if (query.length !== this.dimension) {
+      // 【重点标记·bug修复】原实现只打日志就返回空数组，用户看到的是「未找到相关结果」，
+      // 完全不知道真正原因是维度变更导致旧向量落在了别的维度目录。
+      // 现补充可诊断信息：检查是否有其它维度目录存在数据，若有则明确告知需要重新向量化。
+      const staleDims = await this.detectStaleDimensionDirs();
+      const hint = staleDims.length > 0
+        ? `；检测到历史维度目录 ${staleDims.join(', ')} 中存在旧向量（当前维度 ${this.dimension}）。` +
+          `维度变更后旧向量无法复用，请重新上传/重新向量化该文档`
+        : '';
       console.error(
-        `[SqliteVecBackend] search(): dimension mismatch - query has ${query.length} but store expects ${this.dimension}. Returning empty.`
+        `[SqliteVecBackend] search(): dimension mismatch - query has ${query.length} but store expects ${this.dimension}. Returning empty.${hint}`
       );
+      // 记录最后一次维度不符的详情，供上层（VectorStoreService）汇总后反馈给 UI
+      this.lastDimensionMismatch = {
+        queryDim: query.length,
+        storeDim: this.dimension,
+        staleDims,
+        source: this.source,
+        sourceId: this.sourceId,
+      };
       return [];
     }
+    this.lastDimensionMismatch = null;
 
     const queryVec = new Float32Array(query);
 
@@ -360,6 +389,38 @@ export class SqliteVecBackend implements IVectorBackend {
       return this.searchRowid(queryVec, topK, filter);
     }
     return this.searchTextPk(queryVec, topK, filter);
+  }
+
+  /**
+   * 【重点标记·bug修复】检测本 source 下其它维度目录中是否存在向量数据。
+   *
+   * 目录结构：`vectors/{source}/{safeSourceId}/{dimension}/vectors.db`
+   * 维度变更后旧文件会保留（设计如此，便于切回），但意味着数据"还在但用不上"。
+   * 检索维度不符时调用此方法，用于给用户明确提示，而不是静默返回空。
+   */
+  private async detectStaleDimensionDirs(): Promise<number[]> {
+    try {
+      const currentDimDir = path.dirname(this.getStoreFilePath());
+      const parentDir = path.dirname(currentDimDir);
+      const entries = await fsPromises.readdir(parentDir, { withFileTypes: true });
+      const currentDim = String(this.dimension);
+      const stale: number[] = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        // 只认纯数字目录名（维度）
+        if (!/^\d+$/.test(entry.name) || entry.name === currentDim) continue;
+        const dbPath = path.join(parentDir, entry.name, DB_FILE);
+        try {
+          const stat = await fsPromises.stat(dbPath);
+          if (stat.size > 0) stale.push(Number(entry.name));
+        } catch {
+          // 该维度目录下没有 db 文件，忽略
+        }
+      }
+      return stale.sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
   }
 
   /**

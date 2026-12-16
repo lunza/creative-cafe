@@ -77,6 +77,20 @@ export interface ParsedFileName {
 // 架构版本
 export const STORAGE_ARCHITECTURE_VERSION = '3.0.0';
 
+/**
+ * 独立 JSON 文件键映射（[2026-12-12] settings.json 膨胀治理）。
+ *
+ * 背景：`knowledgeBase` 曾作为 settings.json 的顶层键，条目内嵌 768 维向量数组，
+ * 5095 条即 87MB；而 `versions` 设置快照又会复制整份设置，两份大快照叠加后
+ * settings.json 达 413MB。启动时 `setting:load` 要把整份设置传给渲染层，
+ * 任何一次设置保存/知识库写入都要读改写整个 413MB 文件，导致应用整体卡死。
+ *
+ * 这些键改由独立文件承载，不再进入 settings.json 的读写路径。
+ */
+export const DEDICATED_JSON_FILES: Record<string, string> = {
+  knowledgeBase: 'knowledge-base.json',
+};
+
 // 旧存储键到新模块的映射
 export const LEGACY_KEY_TO_MODULE: Record<string, { module: StorageModule; file?: string }> = {
   'settings': { module: StorageModule.CONFIG, file: 'settings.json' },

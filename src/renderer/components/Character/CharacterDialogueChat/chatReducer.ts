@@ -4,6 +4,7 @@
 // 降低异步回调中状态管理的复杂度，预留 tokenUsage 状态字段。
 
 import type { ChatMessage } from './CharacterDialogueChat.types';
+import type { RagDocumentHit } from './utils/ragProvenance';
 
 // ==================== Reducer State ====================
 
@@ -46,6 +47,7 @@ export type ChatAction =
   | { type: 'UPDATE_MESSAGES'; messages: ChatMessage[] }
   /** [2026-12-07] 更新本轮知识库检索命中条数（生成占位文案用；null = 清空） */
   | { type: 'SET_KNOWLEDGE_HITS'; targetMessageId: string; count: number | null }
+  | { type: 'SET_RAG_SOURCES'; targetMessageId: string; sources: RagDocumentHit[] | null }
   | { type: 'SET_TOKEN_USAGE'; usage: { used: number; total: number } | null };
 
 // ==================== 初始状态 ====================
@@ -138,6 +140,17 @@ export function chatReducer(state: ChatReducerState, action: ChatAction): ChatRe
         messages: state.messages.map(msg =>
           msg.id === action.targetMessageId
             ? { ...msg, knowledgeHits: action.count && action.count > 0 ? action.count : undefined }
+            : msg
+        ),
+      };
+
+    case 'SET_RAG_SOURCES':
+      // [2026-12-11] 本轮检索溯源：按来源文档聚合的命中明细，供气泡「检索来源」徽章展示
+      return {
+        ...state,
+        messages: state.messages.map(msg =>
+          msg.id === action.targetMessageId
+            ? { ...msg, ragSources: action.sources && action.sources.length > 0 ? action.sources : undefined }
             : msg
         ),
       };

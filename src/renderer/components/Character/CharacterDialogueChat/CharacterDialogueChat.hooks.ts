@@ -50,6 +50,7 @@ import type { CharacterStateDef, RuntimeState } from '../../../../shared/charact
 import { triggeredWorldBookPaths, buildTriggeredWorldBookPrompt } from '../../../../shared/characterState/stateTrigger';
 import { stageIndex, getScale } from '../../../../shared/characterState/stageCalc';
 import { TokenCounter, ContextTruncator, DEFAULT_MAX_TOKENS } from './TokenManagement';
+import { summarizeRagHits } from './utils/ragProvenance';
 // Spec: analyze-llamacpp-model-compatibility（兜底值与模型系列模板同源）
 import { GENERIC_MODEL_PARAMS, getModelSeriesPreset } from '../../../../shared/modelParameterPresets';
 // Spec: enforce-forbidden-words-and-dialogue-naturalness（对话自然度：去AI味词表注入）
@@ -1439,6 +1440,32 @@ export function useCharacterDialogueChat(characterInfo: CharacterInfo) {
     if (vectorContextItems.length > 0) {
       dispatch({ type: 'SET_KNOWLEDGE_HITS', targetMessageId, count: vectorContextItems.length });
       addLog(`[CharacterDialogueChat] 知识库检索命中 ${vectorContextItems.length} 条，生成占位提示已更新`, 'info');
+    }
+
+    // [2026-12-11] 检索溯源：按来源文档聚合命中明细，写回该条 assistant 消息，
+    // 气泡上以「检索 N 个来源」徽章展示（点击可看命中哪几本文档/世界书、各命中几条、相似度）。
+    // 无命中时清空（重新生成场景会复用同一条消息，必须先清旧溯源，避免展示上一轮结果）。
+    {
+      const ragSources = summarizeRagHits(vectorContextItems);
+      dispatch({ type: 'SET_RAG_SOURCES', targetMessageId, sources: ragSources.length > 0 ? ragSources : null });
+      if (ragSources.length > 0) {
+        addLog(
+          `[CharacterDialogueChat] 检索溯源: ${ragSources.map(s => `${s.name}(${s.hitCount}条/${s.topScore.toFixed(2)})`).join(', ')}`,
+          'info'
+        );
+        // 同步写入 sessionStorage，供配置面板「上次检索」摘要展示
+        // （此前 KnowledgeBaseBindingPanel 只读不写，导致该摘要永远显示「尚无检索记录」）
+        try {
+          sessionStorage.setItem(`chat-rag-feedback-${characterInfo.characterCardId}`, JSON.stringify({
+            hitCount: vectorContextItems.length,
+            tokenCount: vectorContextItems.reduce((sum, item) => sum + (item.content ? item.content.length : 0), 0),
+            timestamp: Date.now(),
+            sources: ragSources,
+          }));
+        } catch {
+          // sessionStorage 不可用（隐私模式/超限）时静默跳过，不影响对话
+        }
+      }
     }
 
     // ========== 步骤 A2：对话历史 RAG 检索（Spec: optimize-chat-ai-intelligence / Task 7.5） ==========

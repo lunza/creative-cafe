@@ -398,8 +398,11 @@ export function appendSettingSnapshot(
 ): SettingVersion[] {
   const list = Array.isArray(existingVersions) ? existingVersions : [];
   if (!preSaveSetting) return list;
-  // 剥离 versions 字段，避免快照内容嵌套历史造成递归/膨胀
-  const { versions: _stripped, ...content } = preSaveSetting;
+  // 剥离 versions 字段，避免快照内容嵌套历史造成递归/膨胀；
+  // [2026-12-12] 同时剥离独立存储的大键（knowledgeBase）：它曾内嵌向量数组达 87MB，
+  // 若随快照复制，20 条历史会把 settings.json 撑到数百 MB，导致启动与保存整体卡死。
+  const source = preSaveSetting as AppSetting & { knowledgeBase?: unknown };
+  const { versions: _stripped, knowledgeBase: _dedicatedStripped, ...content } = source;
   const snapshot: SettingVersion = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     content: content as AppSetting,

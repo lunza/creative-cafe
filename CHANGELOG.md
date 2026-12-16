@@ -1,5 +1,484 @@
 # Changelog
 
+## [v1.45.5] - 2026-12-12 - 【重点】settings.json 膨胀到 413MB 导致应用整体卡死
+
+> **用户报障**：「好卡啊，几乎没法用了！」进一步确认：整个应用都卡，刚启动就卡。
+
+### 一、根因（两个大键撑爆 settings.json）
+
+实测 `appData/data/settings.json` = **413.5 MB**（历史正常值约 1.3 MB），
+顶层键体积：
+
+| 键 | 体积 | 说明 |
+| --- | --- | --- |
+| `versions` | 175 MB（array(20)） | 设置快照，其中 2 条各 87 MB |
+| `knowledgeBase` | 87 MB（array(5095)） | 每条知识条目内嵌 `vector: number[768]` |
+
+**放大链条**：
+`knowledgeBase` 条目内嵌向量 → `appendSettingSnapshot` 只剥离 `versions`、不剥离
+`knowledgeBase` → 每份设置快照都复制一份 87MB 知识库 → 两份大快照 = 175MB。
+
+**卡顿机制**：
+- 启动：`setting:load` 读取并解析 413MB，再把含 262MB 数据的对象经 IPC 传给渲染层；
+- 每次保存设置 / 每次知识库写入：`writeToSettingsFile` 读整个 413MB → 合并 → 原子写回 413MB；
+- 主进程事件循环被反复整文件 IO 阻塞，表现为「整个应用都卡」。
+
+排查时线程已空闲（5 秒采样 CPU≈0），说明卡顿来自阶段性整文件 IO，而非持续泄漏；
+同时 `llama-server` 常驻 35GB 使可用内存仅 7.9GB，进一步放大了卡顿体感。
+
+### 二、修复：knowledgeBase 拆到独立文件 + 一次性迁移
+
+1. `storage.types.ts` 新增 `DEDICATED_JSON_FILES`（`knowledgeBase` → `knowledge-base.json`）。
+2. `StorageManager`：
+   - `inferFromKey` 将独立文件键从 settings 键中分离；
+   - 新增 `readDedicatedJson` / `writeDedicatedJson` / `deleteDedicatedJson`，读写只碰独立小文件；
+   - 构造时执行 `migrateDedicatedKeysFromSettingsFile()`（幂等）：
+     写独立文件 → 读回校验条目数 → 备份 settings.json → 删除原键 →
+     清理 `versions[].content.knowledgeBase` 副本 → 原子写回。
+     任一步失败保留原键，不影响数据安全。
+3. `StorageService`：
+   - `getSettings` / `getSettingsAsync` 出口剥离独立文件键（`stripDedicatedKeys`），
+     避免启动时把数十 MB 经 IPC 传渲染层；
+   - `sanitizeSettings` 同样剥离，防止渲染层把旧对象原样回传时重新写回大键。
+4. `settingMapper.appendSettingSnapshot` 快照剥离 `knowledgeBase`，杜绝再次膨胀。
+
+迁移后 `settings.json` 回到常规体量，`knowledge-base.json` 独立承载知识库（含向量）。
+
+### 三、验证
+
+- 新增 `storageManagerDedicatedFiles.test.ts` 4 例：迁移/备份/快照清理、幂等、
+  独立文件读写不触碰 settings.json、目标已有条目按 id 并集合并；
+- `settingMapper.test.ts` 新增 1 例：快照剥离 `knowledgeBase`；
+- `npx vitest run` 两文件 **36 passed**；
+- `npx tsc --noEmit` 改动文件无新增错误（剩余为既有基线告警）。
+
+
+## [v1.45.4] - 2026-12-11 - 分块自适应 embedding 预算：消除长分块的检索盲区
+
+> **用户疑问**：日志一直报 `输入超长截断: 914 -> 406 字符（预算 480 tokens）`，
+> 担心"知识库不全"。
+>
+> **查证结论**：内容不会丢——完整正文存进了元数据、也完整注入给 AI（
+> `DocumentProcessorService` 存 `metadata.text = chunk.text`，
+> `ContextManager` 注入 `r.metadata.text`）。**截断只作用于"用于算相似度的向量文本"**。
+> 但确实存在**检索盲区**：分块 1000 字远大于预算覆盖的约 400 字，
+> 后半段永远无法被语义检索命中。
+
+### 一、问题量化
+
+```
+分块：  [———————— 914 字符 ————————]
+向量：  [—— 406 ——]                  ← 只有这段参与相似度
+盲区：              [—— 508 ——]      ← 无法被检索命中
+```
+
+旧实现 `MAX_CHUNK_SIZE = 1000` 是硬编码，与模型预算（默认 480 tokens）无关。
+
+### 二、修复：分块大小按模型预算动态推导
+
+- 新增 `resolveChunkSize()`：`预算 / 1.2（中文 token 系数）× 0.95（余量）`，
+  裁剪到 `[120, 1000]`；重叠按分块大小 15% 等比缩放（原为固定 150）。
+- `chunkStandardText()` 改用动态尺寸，保证**每个分块的完整文本都参与向量计算**。
+- 预算来源：`vectorConfigManager.loadVectorConfig().embeddingMaxInputTokens`，
+  未配置时按 480 兜底（与 `EmbeddingService` 一致）。
+
+| 预算 | 分块大小 | 说明 |
+| --- | --- | --- |
+| 480（默认） | 380 字 | 480/1.2×0.95 |
+| 8000（bge-m3） | 1000 字 | 受上限封顶 |
+| 64（极小） | 120 字 | 保底避免块过碎 |
+
+### 三、顺带修复
+
+`DocumentProcessorService` 存在 `VectorSourceTypeStorageConfig` 的**重复导入**
+（`import type` + 普通 import 各一次），会导致模块加载直接抛
+`Identifier has already been declared`——测试无法加载该模块。已合并为单一普通导入，
+并补上缺失的 `VectorRegistryEntry` 类型导入。`tsc --noEmit` **491 → 487**（净减 4）。
+
+### 四、验证
+
+- 新增 `DocumentProcessorService.chunk.test.ts` **9/9**：
+  - 预算 480 → 分块 380；未配置 → 同样 380；大预算 → 封顶 1000；极小预算 → 保底 120；
+  - 重叠按 15% 等比；
+  - **914 字长文本被切成多块且每块 ≤ 预算**（直接回归现场日志）；
+  - 短段落合并不超上限；分块索引连续无空洞。
+- 连同 `KnowledgeBaseRegistry` 13 + `EmbeddingService` 26 + `VectorConfigManager` 4 +
+  `EmbeddingCache` 18，共 **70 项全通过**。
+- `tsc --noEmit` 487 行（低于改动前 491）。
+
+### 五、代价与用户需知
+
+- 向量数量约增 2.5 倍（380 字/块 vs 1000 字/块），重新向量化耗时变长；
+- 单次检索注入的分块变短，但可检索覆盖率提升到 100%；
+- **已向量化的旧文档需重新上传/重新向量化**才能享受新分块粒度。
+
+## [v1.45.3] - 2026-12-11 - 【重点】向量化知识库无法删除：前缀不匹配 + 知识条目从未被清理 + 前端忽略返回值
+
+> **⚠️ 重点标记·用户报障**：知识库里已向量化的文档删除后仍在列表里，怎么都删不掉。
+
+### 一、根因（三处缺陷叠加）
+
+| # | 缺陷 | 后果 |
+| --- | --- | --- |
+| 1 | `DocumentProcessorService.deleteDocument` 删除向量用 `doc:{sourceId}:` 前缀，而条目 id 实际是 `kb_doc:{docId}:{i}` | **前缀完全不匹配 → 一条向量都删不掉**；`remainingCount` 恒 > 0 → 注册表条目也保留 |
+| 2 | 同一方法**完全不调用 `knowledgeBaseService`** | 文档分块写入的 `knowledgeBase.items` 从未被清理 → 列表里文档始终存在 |
+| 3 | `handleDeleteDocument` **忽略返回值**，无论成败都提示「文档已删除」 | 失败被彻底掩盖，用户以为删成功但刷新后仍在 |
+
+### 二、修复
+
+- **前缀修正**：按来源类型构造正确前缀——知识库用 `kb_doc:{docId}:`，
+  并兼容清理早期 `doc:{docId}:` 格式；删除后按两种前缀之和判断是否清空。
+- **补 Step 4**：`deleteDocument` 结尾按 `documentId` 调用新增的
+  `knowledgeBaseService.deleteByDocumentId()`，同步删除知识条目、向量与注册表登记项。
+- 新增 `KnowledgeBaseService.deleteByDocumentId(documentId)`：
+  - 按 `metadata.documentId` 与 `kb_doc:{docId}:` 前缀双重匹配，避免漏删；
+  - 清理注册表中该文档的登记项（含旧 bug 的 `kb_doc:...` 形式 sourceId）；
+  - 单条向量删除失败只告警，不阻塞其余清理；
+  - 空 `documentId` 直接返回 0（防御性，避免误删全部）。
+- **前端按真实结果反馈**：删除失败显示「后端未能删除该文档」，不再假报成功。
+
+### 三、验证
+
+- `KnowledgeBaseRegistry.test.ts` **13/13 通过**，新增 5 条：
+  - 按 documentId 删除全部分块且不误删其它文档；
+  - 同步清理注册表（含旧 `kb_doc:` 形式），不误删他文档登记；
+  - 文档不存在返回 0 不报错；
+  - 空 documentId 防御性返回 0；
+  - 单条向量删除失败不阻塞其余清理。
+- `tsc --noEmit` 491 行，与基线一致（列出的 `DocumentProcessorService` 重复导入等为既有问题）。
+
+### 四、教训
+
+- **删除链路要覆盖"所有写过的存储"**：上传时写了 meta、向量、知识条目、注册表四处，
+  删除只处理两处，必然残留。写与删必须成对设计。
+- **id 前缀是隐式契约**：`kb_doc:{docId}:{i}` 与 `doc:{docId}:` 差一个前缀就一条都删不掉，
+  且 `deleteByPrefix` 会静默返回 0——这类"删了 0 条"必须被判定为失败而不是成功。
+- **前端不能忽略删除结果**：假报成功会让用户反复重试，也掩盖了后端问题。
+
+## [v1.45.2] - 2026-12-11 - 【重点】刚向量化的 768 维文档检索不出来：维度变更事件未触发 + 空结果无诊断
+
+> **⚠️ 重点标记·用户报障**：用 8081 上的 768 维模型刚向量化完的小说文档，
+> 在向量测试里输入任何内容都查不出来，只提示「未找到相关结果」。
+
+### 一、根因（两个缺陷叠加）
+
+**缺陷 1：维度变更事件永远不触发**
+
+[VectorConfigManager.ts](file:///g:/AI/creative-cafe/src/main/services/VectorConfigManager.ts) 的
+`saveVectorConfig` 用这个条件决定是否通知 backend 重建：
+
+```ts
+const oldDimension = settings?.vector?.dimension;
+if (typeof oldDimension === 'number' && oldDimension !== newDimension) { emit... }
+```
+
+但 `settings.json` 里通常**没有 `dimension` 字段**——出厂默认 4096 只存在于
+`DEFAULT_VECTOR_CONFIGS`，从不落盘。于是 `oldDimension === undefined` →
+条件恒假 → 事件永不触发 → 已初始化的 backend 继续停留在初始化时推断的维度。
+
+**缺陷 2：初始化时的维度推断对未知模型默认 4096**
+
+`SqliteVecBackend.loadDimensionFromConfig` 在模型名匹配不到内置表时
+`console.warn('Unknown model ... defaulting to 4096')`，于是 backend 固化在 4096 维，
+打开 `vectors/{source}/{id}/4096/vectors.db`；而实际模型输出 768 维，
+写入/检索都走 768 → `search()` 维度校验失败 → **只打日志返回空数组**。
+
+用户看到的就是"输入什么都查不出来"，且完全无从判断原因。
+
+### 二、修复
+
+| 文件 | 改动 |
+| --- | --- |
+| `VectorConfigManager.ts` | `oldDimension` 缺失时按 `0` 处理并触发事件，确保 backend 必被通知重建；新维度非法（≤0）时不触发 |
+| `SqliteVecBackend.ts` | ① 维度不符时新增 `detectStaleDimensionDirs()`，扫描同 source 下其它维度目录中是否有旧数据；② 记录 `lastDimensionMismatch`（查询维度/库维度/历史维度/source）供上层汇总；③ 日志补明确修复指引 |
+| `VectorStoreService.ts` | `search()` 收集各 backend 的维度不符信息，零结果时汇总为 `lastSearchDiagnostics`，随 IPC 一并返回 |
+| `renderer/stores/vectorStore.ts` | 零结果且带诊断时写入 store.error，让 UI 能显示真实原因 |
+| `VectorSearchPanel.tsx` | 零结果时若 error 含「维度」，展示具象原因而非笼统「未找到相关结果」 |
+| `electron.d.ts` | `vector.search` 返回类型补 `diagnostics` 字段 |
+
+### 三、验证
+
+- 新增 `VectorConfigManager.dimension.test.ts` **4/4**：
+  - **settings 无 dimension 字段时保存 768 → 必须触发事件**（现场 bug 的直接回归）；
+  - 旧维度存在且不同 → 触发并携带正确新旧值；
+  - 维度未变化 → 不触发；
+  - 非法维度 → 不触发。
+- 连同 `KnowledgeBaseRegistry` 8 + `EmbeddingService` 26 + `EmbeddingCache` 18，共 **56 项全通过**。
+- `SqliteVecBackend.test.ts` 3 项失败经 `git stash` 对照确认**为既有环境问题**
+  （测试期望 `/tmp/test-userdata`，Windows 实际为 `G:\AI\...`），与本次改动无关。
+- `tsc --noEmit` 491 行与基线一致，改动文件零新增错误。
+
+### 四、用户需要做的
+
+修复后维度变更会真正触发 backend 重建。但**旧向量仍留在 `4096/` 目录**（设计上不删，便于切回），
+768 维下无法复用，**需要重新上传或重新向量化该文档**。这次检索会给出明确提示，不再是静默失败。
+
+### 五、教训
+
+- **「默认值不落盘」会让变更检测失效**：用 `typeof old !== 'number'` 判断"没变"，
+  在字段从未写入时会永远跳过。变更检测应对缺失值做显式兜底。
+- **静默返回空是最难排查的失败模式**：`return []` 让"没有数据"和"查不到数据"无法区分，
+  必须携带可诊断的原因上浮到 UI。
+- 维度是向量库物理路径的一部分（`.../{dimension}/vectors.db`），
+  因此维度一旦变更，旧数据天然不可用——这不是 bug 而是设计，但必须让用户知道。
+
+## [v1.45.1] - 2026-12-11 - 【重点】向量测试报「配置期望 4096 维，实际返回 768 维」：出厂默认值自动自愈
+
+> **⚠️ 重点标记·用户报障**：知识库页「向量测试」报
+> `维度不匹配: 配置期望 4096 维, 实际返回 768 维`，向量化功能完全不可用。
+
+### 一、根因
+
+`dimension` 的出厂默认值是 **4096**（[settingDefaults.ts](file:///g:/AI/creative-cafe/src/shared/settingDefaults.ts#L278)），
+而绝大多数 embedding 模型实际输出 768 / 1024 / 1536 / 2560 维。
+
+`validateDimension` 把配置值一律当作「用户显式设定」硬性校验：
+用户从未设置过维度，却因为拿的是默认值 4096 而被拦截，且报错只说数字不符、不说怎么修。
+
+### 二、修复：区分「默认值」与「用户显式配置」
+
+- 新增常量 `DEFAULT_EMBEDDING_DIMENSION = 4096`，与 `settingDefaults` 保持一致。
+- `validateDimension` 遇到维度不符时：
+  - **配置 == 出厂默认 4096** → 视为用户没设置过，调用 `healDimensionToActual()`
+    自动采用模型真实维度并持久化（`saveVectorConfig` 会触发维度变更事件重建向量后端），
+    本次调用直接按真实维度放行；
+  - **配置 ≠ 4096（用户显式设置过）** → 仍严格报错，**不覆盖用户配置**。
+- `healDimensionToActual()`：强制刷新配置（避开 5s 缓存）→ 写入真实维度 → 同步内存配置，
+  使同一实例的后续调用立即生效；写盘失败时返回 false，降级为原报错（不静默放行错误维度的向量）。
+- 报错文案补充修复指引：`请前往「设置 → 向量与 RAG」点击「测试嵌入连接」…`。
+
+### 三、安全性（为什么不担心误改）
+
+只有配置**恰好等于 4096** 才自愈。用户一旦手动改过维度（哪怕是 4096 以外的任意值），
+就进入严格校验分支，绝不会被自动改写。而 4096 本身也是一个"真实存在的模型维度"
+（如 qwen3-emb-8b），因此若用户确实用的是 4096 维模型，实测返回 4096 时根本不会触发自愈。
+
+### 四、验证
+
+- `EmbeddingService.test.ts` **26/26 通过**，新增 5 条：
+  - 默认 4096 + 实际 768 → 自动自愈、写盘、内存同步；
+  - 自愈后同实例再次调用不重复写盘；
+  - 用户显式 1024 + 实际 768 → 严格报错且零写盘；
+  - 写盘失败 → 降级为原报错、内存不改写；
+  - 报错文案包含「测试嵌入连接」指引。
+- `tsc --noEmit` 491 行，与改动前基线一致，改动文件零错误。
+
+### 五、教训
+
+- **出厂默认值不能当作用户意图**：默认值只是"没填时的占位"，用它做严格校验会把
+  「未配置」误判成「配置错误」，直接把功能锁死。
+- 遇到配置类报错，先问「这个值是谁写的」：若是默认值，正确做法是自愈或提示，
+  而不是硬性失败。
+
+## [v1.45.0] - 2026-12-11 - 对话检索溯源：气泡徽章展示本轮命中的知识库/世界书明细
+
+> **✨ 新功能**（用户需求）：对话结束后要能看到「本次对话触发了哪些知识库检索」，
+> 而不只是一个命中总数。
+
+### 一、功能
+
+- **气泡徽章**：assistant 消息名字行新增「检索 N 个来源 · M 条」蓝色徽章，
+  仅在该轮真正命中时出现；点击打开明细弹层。
+- **明细弹层**：逐条列出命中的来源，每项包含
+  来源类型标签（知识库 / 世界书 / 对话记忆）、文档名或条目名、
+  命中条数、最高相似度、命中的分块序号。
+- **配置面板同步**：绑定面板「上次检索」区域从只显示总数，扩展为列出上次命中的来源清单。
+- **可回看**：`ragSources` 随消息持久化，刷新/重启后历史轮次仍能看到当轮检索来源。
+
+### 二、实现
+
+- 新增 [ragProvenance.ts](file:///g:/AI/creative-cafe/src/renderer/components/Character/CharacterDialogueChat/utils/ragProvenance.ts)：
+  纯函数 `summarizeRagHits()` 把逐条命中按**来源文档**聚合（知识库按 `documentId`、
+  世界书按 `entryUid`），输出名称 / 类型 / 条数 / 最高分 / 分块序号，按相似度降序；
+  `formatRagBadgeLabel()` 生成徽章文案。
+- `ChatMessage` 新增 `ragSources?: RagDocumentHit[]`；reducer 新增 `SET_RAG_SOURCES`。
+- `CharacterDialogueChat.hooks.ts` 在检索完成后聚合分发；重新生成时先清空旧溯源，
+  避免复用同一条消息导致展示上一轮结果。
+- 顺带修复：`chat-rag-feedback-*` 此前**只被读取、从未被写入**，
+  导致配置面板永远显示「尚无检索记录」——现于检索命中时同步写入（含来源清单）。
+
+### 三、聚合口径（避免一本文档刷屏）
+
+| 来源 | 聚合键 | 展示名 |
+| --- | --- | --- |
+| 知识库文档 | `knowledge:<documentId>` | `metadata.fileName` |
+| 世界书条目 | `worldbook_entry:<entryUid>` | `entryName` / `entryComment` |
+| 其它（对话记忆等） | `<sourceType>:<sourceId>` | `sourceId` |
+
+同一文档命中 5 个分块只占一行（`命中 5 条`），不会平铺成 5 行。
+
+### 四、验证
+
+- 新增 `ragProvenance.test.ts` **12/12**：分块聚合 / 排序 / 同名不同文档分开 /
+  世界书向量+关键词同条目合并 / 混合来源 / 分块序号去重限 5 个 /
+  空输入 / 缺 metadata 回退 / 非法 score 不产生 NaN。
+- 新增 `chatReducer.ragSources.test.ts` **4/4**：写入目标消息不影响其它 /
+  null 清空 / 空数组清空 / 目标不存在时状态不变。
+- 连同既有 `KnowledgeBaseRegistry` 8 + `EmbeddingService` 21，共 **45 项全通过**。
+- `tsc --noEmit` 491 行，与改动前基线一致，新增功能零错误。
+- 视觉呈现（徽章配色、弹层排版）属纯样式，按 AGENTS.md §七 未验证。
+
+## [v1.44.3] - 2026-12-11 - 【重点】知识库文档在「绑定」列表里完全看不到：注册表 sourceId 错位 + 失败不留痕
+
+> **⚠️ 重点标记·用户报障**：小说已上传（显示成功），但在对话配置「记忆与知识库 → 知识库绑定」
+> 下拉列表里**完全找不到该文档**，无法绑定，对话永远检索不到小说内容。
+
+### 一、根因（`createBatchWithVectors` 三处缺陷）
+
+| # | 缺陷 | 后果 |
+| --- | --- | --- |
+| 1 | 注册表 `sourceId` 写的是**整条条目 id**（`kb_doc:doc_xxx:0`），而向量实际存在按 `documentId`（`doc_xxx`）划分的库里 | 即使能绑定，`ScopeIdsSearchStrategy` 用注册表 sourceId 开库 → 打开空库 → 检索 0 条 |
+| 2 | 整段注册包在 `if (vectorizedCount > 0)` 内 | 一条都没成功向量化时**注册被整段跳过** → 文档从绑定列表彻底消失，用户无从感知 |
+| 3 | `vectorizedCount++` 无条件执行，忽略 `vectorizeItem` 返回的布尔值 | 失败也计入「成功」，日志显示 vectorized N 条但向量库里是空的，掩盖了问题 |
+
+缺陷 2 + 3 叠加，正是 v1.44.0 那次 500 超限后的真实后果：**上传报成功、向量一条没有、文档连列表都进不去**。
+
+### 二、修复
+
+- 新增 `resolveDocSourceId(item)`：统一解析文档 sourceId（`metadata.documentId` →
+  从 `kb_doc:<docId>:<index>` 提取 → 条目 id），**存储侧与注册表侧共用同一实现**，
+  杜绝两处手写逻辑分叉。
+- `createBatchWithVectors` 的注册移出 `if (vectorizedCount > 0)`：无论成败都登记，
+  失败时 `vectorCount = 0`，绑定面板据此显示「未向量化」徽章，用户可感知并重试。
+- 三处批量方法（`createBatch` / `createBatchDeferred` / `createBatchWithVectors`）
+  改为按 `vectorizeItem` 返回值计数，失败不再计入成功。
+- `vectorizeItem` 写入向量时也改用 `resolveDocSourceId`，与批量路径保持一致。
+
+### 三、历史数据自愈（无需重新上传）
+
+已上传的文档在旧代码下已写坏，本次新增 `repairVectorRegistry()`：
+
+- 触发时机：`vector:getAvailableScopes`（即打开「知识库绑定」面板）前自动执行，失败不阻断列表；
+- 扫描知识库条目，按 `documentId` 分组，重建缺失或 `sourceId` 错位的注册项；
+- 识别并清理旧 bug 产物（`sourceId` 形如 `kb_doc:doc_xxx:0` 的重复条目），避免列表出现两行；
+- **幂等**：内容一致时不写盘；`worldbook` 来源与无 `documentId` 的条目自动跳过。
+
+### 四、顺带补全类型
+
+`KnowledgeMetadata` 此前只声明 6 个字段，而运行时实际读写 `documentId` / `fileName` /
+`chunkIndex` / `totalChunks` / `worldBookEntry*` 等十余个字段。本次补全声明，
+`tsc --noEmit` 错误数 **496 → 491**（净减少 5 条）。
+
+### 五、验证
+
+- 新增 `KnowledgeBaseRegistry.test.ts` **8/8 通过**：
+  - 注册表 sourceId 必须等于向量实际写入的 sourceId；
+  - 多分块只登记一条（绑定列表一本文档只出现一次）；
+  - 全部向量化失败时仍登记且 `vectorCount=0`；
+  - `vectorizeItem` 路径与预计算向量路径落到同一 sourceId；
+  - 缺失注册项按 documentId 补齐；
+  - 旧格式 `kb_doc:doc_xxx:0` 条目被重建并清理；
+  - 已正确时幂等（零写入）；
+  - `worldbook` / 无 documentId 条目跳过自愈。
+- `EmbeddingService.test.ts` 21 + `EmbeddingCache.test.ts` 18 全部通过（共 47 项）。
+- `tagRagService.test.ts` 6 项失败经 `git stash` 对照确认**为既有问题**（HEAD 基线同样失败），与本次改动无关。
+
+### 六、教训
+
+- **「上传成功」不等于「向量入库」**：写入路径的返回值必须被消费，`vectorizedCount++`
+  这种无条件累加会把失败伪装成成功，是排查时最容易被误导的地方。
+- **同一实体（文档）的标识必须只有一种**：知识条目 id、向量 `sourceId`、注册表 `sourceId`
+  三处各写一套拼接逻辑，必然分叉。收敛到一个 `resolveDocSourceId` 才是根治。
+- **注册表是「列表可见性」的唯一真源**：把注册包在成功分支里，等于让失败对用户完全隐身。
+
+## [v1.44.2] - 2026-12-11 - 【重点】截断后仍超限：中文系数上调 1.2 + 服务端超限自适应收缩
+
+> **⚠️ 重点标记·v1.44.1 修复不彻底**：修完批量截断后仍报
+> `input (544 tokens) is too large to process ... (current batch size: 512)`。
+> token 数从 841 降到 544，说明截断生效了，但**估算系数偏乐观**——边界值仍差 32 个 token。
+
+### 一、根因
+
+`truncateToTokenBudget` 按「CJK 1.0 token/字」估算，而该模型分词器实测约 **1.13 token/字**：
+
+- 预算 480 tokens → 按 1.0 估算截断到 **480 字**；
+- 服务端真实计算：480 × 1.13 ≈ **544 tokens** > 512 物理批上限 → 依旧 500。
+
+启发式估算永远无法精确匹配各家分词器（EmbeddingGemma / bge-m3 / Qwen3-Embedding 各不相同），
+只调系数只能治当前这个模型，换模型或换语言（日文/韩文/emoji）仍会复现。
+
+### 二、修复（两层防护）
+
+1. **系数保守化**：`TOKEN_ESTIMATE_CJK` 由 1.0 上调至 **1.2**（覆盖实测 1.13 并留约 6% 余量），
+   `TOKEN_ESTIMATE_ASCII` 由 0.25 上调至 0.3。480 预算现截断到约 400 字，
+   按 1.13 折算约 452 tokens，安全落在 512 以内。
+2. **服务端超限自适应**（真正的兜底）：
+   - 远程请求外层改为有限重试循环，解析 500 报错里的 `input (N tokens) is too large`；
+   - 命中该模式时，按 `预算 / 实际上报 tokens` 反推收缩比例，保留 5% 余量后再发；
+   - 把学到的系数按 `mode:model` 记入内存（`shrinkFactors`），**后续批次直接按收缩预算截断**，
+     不再每批都先撞一次 500；
+   - 最多重试 3 次；非「超限」类 500（如服务端内部错误）不重试，原始错误文案原样抛出。
+
+### 三、顺带修正
+
+- 重试成功后写缓存时，缓存键改用**实际发送的文本**（`attemptEntries`）而非原始长文本——
+  否则缓存文本与向量不对应，且下次用原文查询永远不命中。
+
+### 四、验证
+
+- `EmbeddingService.test.ts` **21/21 通过**，新增 4 条：
+  - 中文系数 1.2：480 预算 → 请求体 ≤ 400 字（旧实现是 480 字，正是 544 tokens 的来源）；
+  - 复现现场 500（`input (544 tokens) ...`）→ 自动收缩并第 2 次成功，请求体确实变短；
+  - 学习系数生效：第二次调用只发 1 次请求、零失败重试；
+  - 非超限类 500 不重试（原有错误语义不变）。
+- `tsc --noEmit` 496 行，与基线一致，改动文件零错误。
+
+### 五、教训
+
+- **启发式估算只能当"尽量别撞墙"的第一道闸，不能当保证**：真实分词规则在服务端，
+  必须准备"撞墙后按真实值回调"的第二道闸，否则换个模型就要再修一次。
+- 报错里给出的 `input (N tokens)` 是最可靠的 ground truth，应当直接用于反馈调节，
+  而不是继续猜系数。
+- 修复后要确认「数字是否真的变了」：841 → 544 证明截断生效但阈值不对，
+  这类"部分改善"的信号比"完全没变"更有价值，它直接指明了剩余偏差的量级。
+
+## [v1.44.1] - 2026-12-11 - 【重点】知识库小说向量化失败：批量入口未走 token 预算截断
+
+> **⚠️ 重点标记·用户报障**：上传小说做知识库素材时报
+> `向量化失败: API 请求失败 (500): input (841 tokens) is too large to process.
+> increase the physical batch size (current batch size: 512)`，整本文档无法入库。
+
+### 一、根因
+
+截断逻辑放错了层级：只有**单条**入口 `generateEmbedding` 做了 token 预算截断（默认 480），
+而知识库文档链路走的是**批量**入口——[DocumentProcessorService.ts](file:///g:/AI/creative-cafe/src/main/services/DocumentProcessorService.ts#L366-L385)
+按 `MAX_CHUNK_SIZE = 1000` 字符/块切分，再每 10 块调用 `generateBatchEmbeddings`。
+
+`generateBatchEmbeddings` → `embedWithCache` 全程没有预算控制，把 1000 字的中文块原样发给
+物理批上限 512 的 llama.cpp embedding server。中文约 1 token/字，1000 字块即 800~1000 tokens，
+必然被 500 拒收；重试 3 次同样失败，最终整本小说向量化中断。
+
+> 此前 v1.25.x 的世界书长条目修复只覆盖了单条路径，所以世界书正常、知识库小说必挂——
+> 两条链路走了不同的入口，是这次漏修的根源。
+
+### 二、修复
+
+- [EmbeddingService.ts](file:///g:/AI/creative-cafe/src/main/services/EmbeddingService.ts#L147-L162)：
+  将截断从 `generateEmbedding` 下沉到统一管线 `embedWithCache` 入口，
+  对 `texts` 逐条按 `embeddingMaxInputTokens`（默认 480）截断后再查缓存、再推理。
+  - 单条与批量共享同一预算语义，后续新增任何调用方自动受保护；
+  - 缓存键仍为**截断后文本**，与 v1.25.x 行为一致，不会错位历史缓存；
+  - 未配置 `embeddingMaxInputTokens` 时按 480 兜底，不会再撞 512 上限。
+- `generateEmbedding` 删除入口处重复的截断代码，改为直接传原文，避免二次截断与重复日志。
+- 截断只影响用于检索的 embedding 文本，完整正文仍完整存入向量元数据，
+  检索命中后注入给 AI 的内容不受损。
+
+### 三、验证
+
+- `EmbeddingService.test.ts` **17/17 通过**，新增 4 条批量回归：
+  - 1000 字 × 2 块（复现现场规模）→ 请求体 input 均 ≤ 480 字符，返回向量仍 1:1 对齐；
+  - 混合长短文本 → 短文本原样、长文本截断、位置不错位；
+  - 未配置预算字段 → 默认 480 兜底；
+  - 单条路径原有 3 条截断断言全部保持通过（行为未回归）。
+- `tsc --noEmit` 496 行，与改动前基线一致，本次改动文件 0 错误。
+
+### 四、教训
+
+- 预算/限流这类**横切约束**必须放在唯一收口的管线层，而不是各个入口各写一份——
+  本项目已把单条/批量收敛到 `embedWithCache`，但截断留在入口，于是批量成了盲区。
+- 报错里的 `physical batch size: 512` 是 llama.cpp 的**物理批**上限，与"一次请求发几条"无关；
+  即使每次只发 1 条，单条 token 数超限同样会 500，靠减小批次解决不了。
+
 ## [v1.44.0] - 2026-12-08 - 移动端极简躺读重构：零配置自动发现 + 配置全部回 PC
 
 > **✨ 重构**：手机端只剩「连上就能聊」。角色卡编写、人设、采样参数、知识库、记忆模式等

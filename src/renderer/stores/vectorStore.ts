@@ -182,7 +182,12 @@ export const useVectorStore = create<VectorState>()(
         set({ loading: true, error: null });
         try {
           const result = await window.electronAPI.vector.search(query, topK, filter, scopeIds);
+          // 【重点标记·bug修复】零结果且后端给出维度诊断时，抛出具象错误，
+          // 避免用户只看到「未找到相关结果」而不知道是维度变更导致查不到。
           if (result.success && result.results) {
+            if (result.results.length === 0 && result.diagnostics?.message) {
+              set({ error: result.diagnostics.message });
+            }
             return result.results;
           }
           throw new Error(result.error || 'Search failed');

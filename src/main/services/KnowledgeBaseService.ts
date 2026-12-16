@@ -208,8 +208,10 @@ export class KnowledgeBaseService {
       
       // 批处理模式：传入 skipPersist=true，避免每个条目都持久化
       try {
-        await this.vectorizeItem(id, true);
-        vectorizedCount++;
+        // 【重点标记·bug修复】vectorizeItem 返回布尔值，必须按返回值计数。
+        // 原先无条件 ++ 会把向量化失败也计入成功，导致日志与实际向量数不符。
+        const ok = await this.vectorizeItem(id, true);
+        if (ok) vectorizedCount++;
       } catch (error) {
         console.error(`[KnowledgeBaseService] createBatch: failed to vectorize ${id}:`, error);
       }
@@ -248,10 +250,13 @@ export class KnowledgeBaseService {
 
       // 批处理模式：传入 skipPersist=true，避免每个条目都持久化
       try {
-        await this.vectorizeItem(id, true);
-        vectorizedCount++;
-        if (count % 10 === 0) {
-          console.log(`[KnowledgeBaseService] createBatchDeferred: vectorized ${vectorizedCount}/${count} items`);
+        // 【重点标记·bug修复】按 vectorizeItem 返回值计数，失败不得计入成功
+        const ok = await this.vectorizeItem(id, true);
+        if (ok) {
+          vectorizedCount++;
+          if (vectorizedCount % 10 === 0) {
+            console.log(`[KnowledgeBaseService] createBatchDeferred: vectorized ${vectorizedCount}/${count} items`);
+          }
         }
       } catch (error) {
         console.error(`[KnowledgeBaseService] createBatchDeferred: failed to vectorize ${id}:`, error);
@@ -299,8 +304,8 @@ export class KnowledgeBaseService {
       // If item already has a vector, store it directly without re-vectorizing
       if (newItem.vector && newItem.vector.length > 0) {
         try {
-          // 使用 document ID 作为 sourceId（去除 kb_doc: 前缀）
-          const sourceId = id.startsWith('kb_doc:') ? id.split(':')[1] : id;
+          // 使用统一的文档 sourceId 解析（与注册表登记保持一致，见 resolveDocSourceId）
+          const sourceId = this.resolveDocSourceId(newItem);
           await vectorStoreService.add(id, newItem.vector, {
             text: newItem.content,
             source: 'knowledge',
@@ -318,8 +323,9 @@ export class KnowledgeBaseService {
       } else {
         // No pre-computed vector, vectorize it
         try {
-          await this.vectorizeItem(id, true);
-          vectorizedCount++;
+          // 【重点标记·bug修复】按 vectorizeItem 返回值计数，失败不得计入成功
+          const ok = await this.vectorizeItem(id, true);
+          if (ok) vectorizedCount++;
         } catch (error) {
           console.error(`[KnowledgeBaseService] createBatchWithVectors: failed to vectorize ${id}:`, error);
         }
@@ -330,15 +336,27 @@ export class KnowledgeBaseService {
     if (vectorizedCount > 0) {
       await vectorStoreService.persist();
       console.log(`[KnowledgeBaseService] createBatchWithVectors: batch persisted ${vectorizedCount} vectors`);
-      
-      // 注册到向量注册表
+    }
+
+    // 【重点标记·bug修复】注册向量文件（无论向量化成功与否都要登记）。
+    //
+    // 原先有两个缺陷，导致知识库上传的文档在对话「知识库绑定」列表里完全看不到：
+    //  1. 注册表 sourceId 用了整条条目 id（`kb_doc:doc_xxx:0`），而向量实际写在按
+    //     documentId（`doc_xxx`）划分的库里。绑定面板以注册表为准、ScopeIdsSearchStrategy
+    //     又用注册表 sourceId 开库 → 即使能绑定也检索 0 条。
+    //  2. 整段注册包在 `if (vectorizedCount > 0)` 内：本条全部向量化失败时注册被完全跳过，
+    //     文档从列表消失，用户无从感知"上传成功但没进向量库"。
+    // 现改为：统一用 documentId 作 sourceId（与 vectorizeItem / 存储侧一致），
+    // 且失败也登记（vectorCount=0），前端据此显示「未向量化」徽章提示重试。
+    if (items.length > 0) {
       try {
-        const docId = items[0]?.id?.split(':')[1] || 'unknown';
-        const fileName = items[0]?.metadata?.fileName || 'unknown';
+        const firstItem = items[0];
+        const docSourceId = this.resolveDocSourceId(firstItem);
+        const fileName = firstItem?.metadata?.fileName || 'unknown';
         await vectorRegistryService.registerVectorFile({
-          vectorFileId: docId,
+          vectorFileId: docSourceId,
           sourceType: VectorSourceType.KNOWLEDGE,
-          sourceId: items[0]?.id || '',
+          sourceId: docSourceId,
           sourceName: fileName,
           vectorCount: vectorizedCount,
           createdAt: now,
@@ -355,6 +373,23 @@ export class KnowledgeBaseService {
     await this.persist();
     console.log(`[KnowledgeBaseService] createBatchWithVectors: created ${count} items, vectorized ${vectorizedCount}`);
     return count;
+  }
+
+  /**
+   * 【重点标记·bug修复】解析一条知识条目对应的文档 sourceId。
+   *
+   * 必须与向量写入侧（createBatchWithVectors / vectorizeItem 的 `metadata.sourceId`）
+   * 保持完全一致，否则注册表登记的库路径与实际存储路径对不上，绑定后检索为空。
+   *
+   * 取值优先级：metadata.documentId → 从 `kb_doc:<docId>:<index>` 中提取 docId → 条目 id。
+   */
+  private resolveDocSourceId(item: KnowledgeItem | undefined): string {
+    if (!item) return 'unknown';
+    const documentId = item.metadata?.documentId;
+    if (typeof documentId === 'string' && documentId) return documentId;
+    const match = /^kb_doc:([^:]+):/.exec(item.id || '');
+    if (match && match[1]) return match[1];
+    return item.id || 'unknown';
   }
 
   async update(id: string, updates: Partial<KnowledgeItem>): Promise<boolean> {
@@ -387,6 +422,61 @@ export class KnowledgeBaseService {
     }
 
     return true;
+  }
+
+  /**
+   * 【重点标记·bug修复】按 documentId 删除该文档的所有知识条目与向量。
+   *
+   * 背景：文档上传时每个分块都写入 knowledgeBase.items（id 形如 `kb_doc:{docId}:{i}`）。
+   * 而 `document:delete` 原先只删 documentProcessor 的 meta 与部分向量，
+   * 从不清理 knowledgeBaseService —— 知识条目残留导致列表里文档删不掉。
+   *
+   * @returns 删除的条目数
+   */
+  async deleteByDocumentId(documentId: string): Promise<number> {
+    await this.ensureInitialized();
+    if (!documentId) return 0;
+
+    const targetIds: string[] = [];
+    for (const [id, item] of this.items.entries()) {
+      const belongsByMeta = item.metadata?.documentId === documentId;
+      const belongsById = id.startsWith(`kb_doc:${documentId}:`);
+      if (belongsByMeta || belongsById) {
+        targetIds.push(id);
+      }
+    }
+    if (targetIds.length === 0) return 0;
+
+    for (const id of targetIds) {
+      this.items.delete(id);
+    }
+
+    // 向量删除尽力而为：单个失败不阻塞其余清理
+    await Promise.all(
+      targetIds.map(id => vectorStoreService.delete(id).catch((err) => {
+        console.warn(`[KnowledgeBaseService] deleteByDocumentId: 删除向量失败 id=${id}:`, err);
+      }))
+    );
+
+    // 清理注册表中该文档的登记项（含旧 bug 遗留的 `kb_doc:...` 形式 sourceId）
+    try {
+      const scopes = await vectorRegistryService.getAvailableScopes();
+      for (const scope of scopes) {
+        if (scope.sourceType !== VectorSourceType.KNOWLEDGE) continue;
+        const matched = scope.sourceId === documentId
+          || scope.sourceId.startsWith(`kb_doc:${documentId}:`)
+          || this.extractDocumentIdFromRegistrySourceId(scope.sourceId) === documentId;
+        if (matched) {
+          await vectorRegistryService.deleteVectorFile(scope.id);
+        }
+      }
+    } catch (error) {
+      console.warn('[KnowledgeBaseService] deleteByDocumentId: 清理注册表失败:', error);
+    }
+
+    await this.persist();
+    console.log(`[KnowledgeBaseService] deleteByDocumentId: 已删除文档 ${documentId} 的 ${targetIds.length} 个知识条目`);
+    return targetIds.length;
   }
 
   async delete(id: string): Promise<boolean> {
@@ -548,7 +638,10 @@ export class KnowledgeBaseService {
     await vectorStoreService.add(id, embedResult.vector, {
       text: item.content,
       source: sourceType,
-      sourceId: item.metadata?.documentId || id,
+      // 【重点标记·bug修复】统一用 resolveDocSourceId 解析，保证与注册表登记值一致；
+      // 原先直接取 metadata.documentId，而上传链路走 createBatchWithVectors（另一套写法），
+      // 两条路径写入的 sourceId 不一致会导致绑定后检索不到。
+      sourceId: this.resolveDocSourceId(item),
       title: item.title,
       category: item.category,
       tags: item.tags,
@@ -585,6 +678,135 @@ export class KnowledgeBaseService {
     }
 
     return { success: true, processed };
+  }
+
+  /**
+   * 【重点标记·bug修复】注册表自愈：按知识库条目重建缺失/错位的文档注册项。
+   *
+   * 旧版 createBatchWithVectors 写入的注册项 sourceId 是整条条目 id
+   * （`kb_doc:doc_xxx:0`）而非 documentId，且向量化全失败时完全跳过注册。
+   * 这两种情况都会让已上传文档在对话「知识库绑定」列表里消失。
+   *
+   * 本方法扫描内存中的知识条目，按 documentId 分组：
+   *  - 该文档没有注册项 → 补登（vectorCount 取实际有向量的条目数）；
+   *  - 已有注册项但 sourceId / vectorCount 与实际不符 → 更新。
+   *
+   * 幂等：内容一致时不写盘；只有发生变更才 persist。
+   */
+  async repairVectorRegistry(): Promise<{ repaired: number }> {
+    await this.ensureInitialized();
+
+    // 按 documentId 聚合同一文档的所有分块
+    const groups = new Map<string, { fileName: string; total: number; vectorized: number; firstCreatedAt: number }>();
+    for (const item of this.items.values()) {
+      const documentId = item.metadata?.documentId;
+      // 仅处理文档上传产生的分块（手动知识条目由 vectorizeItem 自己登记）
+      if (typeof documentId !== 'string' || !documentId) continue;
+      if (item.source === 'worldbook') continue;
+
+      const existing = groups.get(documentId);
+      const hasVector = Array.isArray(item.vector) && item.vector.length > 0;
+      if (existing) {
+        existing.total += 1;
+        if (hasVector) existing.vectorized += 1;
+      } else {
+        groups.set(documentId, {
+          fileName: item.metadata?.fileName || documentId,
+          total: 1,
+          vectorized: hasVector ? 1 : 0,
+          firstCreatedAt: item.metadata?.createdAt || Date.now(),
+        });
+      }
+    }
+
+    if (groups.size === 0) return { repaired: 0 };
+
+    // 读取现有注册项，建立 docId → entry 索引
+    let scopes: Awaited<ReturnType<typeof vectorRegistryService.getAvailableScopes>>;
+    try {
+      scopes = await vectorRegistryService.getAvailableScopes();
+    } catch (error) {
+      console.warn('[KnowledgeBaseService] repairVectorRegistry: 读取注册表失败，跳过自愈:', error);
+      return { repaired: 0 };
+    }
+
+    // 注册项可能以 docId 或「整条条目 id」两种形式存在（后者是旧 bug 产物）
+    const byDocId = new Map<string, typeof scopes[number]>();
+    const staleLegacyIds: string[] = [];
+    for (const scope of scopes) {
+      if (scope.sourceType !== VectorSourceType.KNOWLEDGE) continue;
+      const matchedDocId = this.extractDocumentIdFromRegistrySourceId(scope.sourceId);
+      if (matchedDocId && groups.has(matchedDocId)) {
+        // 优先保留 sourceId 正确的条目；旧格式条目记下来以便清理
+        if (scope.sourceId === matchedDocId && !byDocId.has(matchedDocId)) {
+          byDocId.set(matchedDocId, scope);
+        } else {
+          staleLegacyIds.push(scope.id);
+        }
+      }
+    }
+
+    let repaired = 0;
+    for (const [docId, info] of groups) {
+      const existing = byDocId.get(docId);
+      const needsRegister = !existing;
+      const needsUpdate = !!existing && existing.vectorCount !== info.vectorized;
+
+      if (!needsRegister && !needsUpdate) continue;
+
+      try {
+        await vectorRegistryService.registerVectorFile({
+          // 用 docId 作为 vectorFileId：注册表按它去重（同文档不会重复出现）
+          vectorFileId: docId,
+          sourceType: VectorSourceType.KNOWLEDGE,
+          sourceId: docId,
+          sourceName: info.fileName,
+          vectorCount: info.vectorized,
+          createdAt: info.firstCreatedAt,
+          updatedAt: Date.now(),
+          status: 'active',
+          additionalMetadata: {
+            knowledgeItemCount: info.total,
+            repairedBy: 'repairVectorRegistry',
+          },
+        });
+        repaired++;
+      } catch (error) {
+        console.error(`[KnowledgeBaseService] repairVectorRegistry: 登记 ${docId} 失败:`, error);
+      }
+    }
+
+    if (repaired > 0) {
+      console.log(`[KnowledgeBaseService] repairVectorRegistry: 已修复 ${repaired} 个文档注册项（扫描 ${groups.size} 个文档）`);
+    }
+
+    // 清理旧 bug 留下的错位条目（sourceId 形如 kb_doc:doc_xxx:0，与修复后的 docId 条目重复）
+    if (repaired > 0 && staleLegacyIds.length > 0) {
+      for (const legacyId of staleLegacyIds) {
+        try {
+          await vectorRegistryService.deleteVectorFile(legacyId);
+        } catch {
+          // 清理失败无碍：错误的重复条目最多让列表多一行，不影响检索
+        }
+      }
+    }
+
+    return { repaired };
+  }
+
+  /**
+   * 从注册表 sourceId 中提取 documentId。
+   *
+   * 兼容两种历史格式：
+   *  - `doc_1765000000000_abc123`               （正确格式，直接返回）
+   *  - `kb_doc:doc_1765000000000_abc123:0`      （旧 bug 产物，提取中间的 docId）
+   */
+  private extractDocumentIdFromRegistrySourceId(sourceId: string): string | null {
+    if (!sourceId) return null;
+    const legacy = /^kb_doc:(doc_[^:]+):/.exec(sourceId);
+    if (legacy) return legacy[1];
+    if (sourceId.startsWith('doc_')) return sourceId;
+    return null;
   }
 
   private async textSearch(query: string, topK: number): Promise<SearchResult[]> {

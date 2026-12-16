@@ -111,6 +111,23 @@ export class VectorStoreService {
   private cache: VectorCache;
   private initialized = false;
 
+  /**
+   * 【重点标记·bug修复】最近一次检索的维度诊断信息。
+   *
+   * 背景：`SqliteVecBackend.search` 在维度不符时只返回空数组，用户看到的是
+   * 「未找到相关结果」，完全无法判断是"确实没有相关内容"还是"维度错配导致查不到"。
+   * 这里在 search 内汇总各 backend 的维度不符详情，供 IPC 层随结果一起返回，
+   * 让 UI 能显示真实原因与修复指引。
+   */
+  public lastSearchDiagnostics: {
+    reason: 'dimension_mismatch';
+    message: string;
+    mismatches: Array<{ queryDim: number; storeDim: number; staleDims: number[]; source: string; sourceId: string }>;
+  } | null = null;
+
+  /** search 执行期间的维度不符临时收集（每次 search 开始清空） */
+  private dimensionMismatches: Array<{ queryDim: number; storeDim: number; staleDims: number[]; source: string; sourceId: string }> = [];
+
   // 测试相关状态
   private testLogs: VectorTestLog[] = [];
   private testResults: VectorTestResult[] = [];
@@ -507,6 +524,9 @@ export class VectorStoreService {
   }): Promise<SearchResult[]> {
     await this.ensureInitialized();
 
+    // 【重点标记·bug修复】检索前清空上一次的维度诊断，避免陈旧信息误导
+    this.lastSearchDiagnostics = null;
+
     // 修复：缓存 key 需包含 topK/filter/scopeIds，否则相同查询文本换 topK 会命中旧缓存
     const queryHash = this.hashVector(query);
     const scopeKey = options?.scopeIds && options.scopeIds.length > 0 ? options.scopeIds.slice().sort().join(',') : '';
@@ -528,7 +548,9 @@ export class VectorStoreService {
       },
       searchSource: async (source, sourceId, q, k, f) => {
         const sourceStore = await this.ensureStoreInitialized(source, sourceId);
-        return sourceStore.search(q, k, f);
+        const results = await sourceStore.search(q, k, f);
+        this.collectDimensionMismatch(sourceStore);
+        return results;
       },
       searchAll: async (q, k, f) => {
         const allResults: SearchResult[] = [];
@@ -549,6 +571,7 @@ export class VectorStoreService {
             }
           }
           const sourceResults = await store.search(q, k * 2, f);
+          this.collectDimensionMismatch(store);
           allResults.push(...sourceResults);
         }
         return allResults.sort((a, b) => b.score - a.score).slice(0, k);
@@ -566,11 +589,35 @@ export class VectorStoreService {
 
     const results = await strategy.search(query, topK, filter);
 
+    // 【重点标记·bug修复】零结果 + 存在维度不符 → 汇总为可诊断信息，
+    // 让 UI 能显示真实原因（维度变更导致旧向量不可用），而不是笼统的「未找到相关结果」。
+    if (results.length === 0 && this.dimensionMismatches.length > 0) {
+      const details = this.dimensionMismatches.map(m =>
+        `${m.sourceId}（库 ${m.storeDim} 维 / 查询 ${m.queryDim} 维${m.staleDims.length > 0 ? `，历史目录 ${m.staleDims.join(',')} 维有旧数据` : ''}）`
+      );
+      this.lastSearchDiagnostics = {
+        reason: 'dimension_mismatch',
+        message: `检索结果为空：向量库维度与当前查询维度不一致。${details.join('；')}。` +
+          `若模型维度已变更，请重新向量化相关文档`,
+        mismatches: [...this.dimensionMismatches],
+      };
+      console.warn(`[VectorStoreService] ${this.lastSearchDiagnostics.message}`);
+    }
+    this.dimensionMismatches = [];
+
     if (results.length > 0) {
       await this.cache.setSearchResult(cacheKey, results);
     }
 
     return results;
+  }
+
+  /** 收集单个 backend 的维度不符信息（由 search 内部调用） */
+  private collectDimensionMismatch(store: SqliteVecBackend): void {
+    const mismatch = store.lastDimensionMismatch;
+    if (mismatch) {
+      this.dimensionMismatches.push(mismatch);
+    }
   }
 
   async update(id: string, vector: number[], metadata?: Record<string, any>): Promise<void> {
@@ -766,11 +813,26 @@ export class VectorStoreService {
 
     ipcMain.handle('vector:search', this.wrapIpc(async ({ query, topK, filter, scopeIds }) => {
       const results = await this.search(query, topK, filter, { scopeIds });
-      return { results };
+      // 【重点标记·bug修复】随结果返回维度诊断：零结果时 UI 可显示真实原因
+      return { results, diagnostics: this.lastSearchDiagnostics || undefined };
     }));
 
     ipcMain.handle('vector:getAvailableScopes', async () => {
       try {
+        // 【重点标记·bug修复】注册表自愈：打开「知识库绑定」面板前，先补齐历史遗留的
+        // 缺失/错位注册项。旧版 createBatchWithVectors 有两处缺陷——
+        //   ① sourceId 写成整条条目 id（`kb_doc:doc_xxx:0`）而非 documentId；
+        //   ② 向量化全部失败时整段注册被跳过。
+        // 结果是已上传的文档在绑定列表里完全不出现（用户报障）。
+        // 自愈按知识库条目里的 documentId 重建注册项，用户无需重新上传。
+        // 失败不阻断列表返回：自愈只是尽力而为。
+        try {
+          const { knowledgeBaseService } = await import('./KnowledgeBaseService');
+          await knowledgeBaseService.repairVectorRegistry();
+        } catch (repairError) {
+          console.warn('[VectorStoreService] Registry self-repair skipped:', repairError instanceof Error ? repairError.message : repairError);
+        }
+
         const { vectorRegistryService } = await import('./VectorRegistryService');
         const scopes = await vectorRegistryService.getAvailableScopes();
         return { success: true, scopes };
