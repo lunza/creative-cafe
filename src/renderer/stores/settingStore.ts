@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { AppSetting } from '../settings';
+import { AppSetting } from '../../shared/settings';
 import { AppSetting as AppSettingType } from '../types/setting';
 import { useLogStore } from './logStore';
 // Spec: settings-feature-optimization-report / H-1（日志脱敏：api_key 不落日志）

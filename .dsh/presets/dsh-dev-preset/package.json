@@ -1,0 +1,12 @@
+{
+  "name": "@local/dsh-dev-preset",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent preset `dev`: every capability of the builtin cordis preset plus a mandatory long-term memory workflow (read AGENTS.md + .dsh/memory/MEMORY.md in full before any work).",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

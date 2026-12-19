@@ -24,6 +24,8 @@ import {
 
 interface CharacterInfoAuditModalProps {
   controller: CharacterInfoAuditController;
+  /** 内联模式：不渲染 Modal 外壳，直接把内容随父容器渲染（供「质检中心」页嵌入） */
+  inline?: boolean;
 }
 
 const FIELD_LABEL: Record<'description' | 'tags', string> = {
@@ -38,12 +40,12 @@ const STAGE_TEXT: Record<string, string> = {
   aggregating: '正在由 AI 聚合比对…',
   reviewing: '请审核建议',
   merging: '正在由 AI 融合到角色信息…',
-  applying: '正在写入表单字段…',
+  applying: '正在写入角色信息…',
   done: '已应用',
   error: '分析失败',
 };
 
-const CharacterInfoAuditModal: React.FC<CharacterInfoAuditModalProps> = ({ controller }) => {
+const CharacterInfoAuditModal: React.FC<CharacterInfoAuditModalProps> = ({ controller, inline = false }) => {
   const {
     isOpen, stage, progress, suggestions, decisions, images, skipped, error, logWarning,
     applyWarning, acceptedCount, start, cancel, close, accept, reject, setEditedValue, acceptAll, apply,
@@ -96,7 +98,7 @@ const CharacterInfoAuditModal: React.FC<CharacterInfoAuditModalProps> = ({ contr
     if (merging || stage === 'applying') {
       return [
         <Button key="busy" type="primary" loading disabled>
-          {merging ? '正在由 AI 融合…' : '正在写入表单…'}
+          {merging ? '正在由 AI 融合…' : '正在写入角色信息…'}
         </Button>,
       ];
     }
@@ -127,16 +129,8 @@ const CharacterInfoAuditModal: React.FC<CharacterInfoAuditModalProps> = ({ contr
     ];
   })();
 
-  return (
-    <Modal
-      open={isOpen}
-      title="通过图片素材反查角色信息"
-      width={880}
-      onCancel={close}
-      closable={!busy && !merging && stage !== 'applying'}
-      maskClosable={!busy && !merging && stage !== 'applying'}
-      footer={footer}
-    >
+  const content = (
+    <>
       <Alert
         type="info"
         showIcon
@@ -330,16 +324,46 @@ const CharacterInfoAuditModal: React.FC<CharacterInfoAuditModalProps> = ({ contr
               type="success"
               showIcon
               style={{ marginTop: 12 }}
-              message="已写入表单字段"
+              message={inline ? '已应用到角色信息' : '已写入表单字段'}
               description={
                 applyWarning
-                  ? '本次降级为逐条替换，建议应用后到「角色信息」页签手工润色措辞。改动仅在编辑表单中生效，仍需点击「保存」才会写入角色卡文件；本次操作已记录到审计日志。'
-                  : '已由 AI 把确认项自然融合进原文。改动仅在编辑表单中生效，仍需点击「保存」才会写入角色卡文件；本次操作已记录到审计日志。'
+                  ? inline
+                    ? '本次降级为逐条替换，建议应用后到「角色卡」页手工润色措辞。改动已应用到角色信息并写回角色卡文件；本次操作已记录到审计日志。'
+                    : '本次降级为逐条替换，建议应用后到「角色信息」页签手工润色措辞。改动仅在编辑表单中生效，仍需点击「保存」才会写入角色卡文件；本次操作已记录到审计日志。'
+                  : inline
+                    ? '已由 AI 把确认项自然融合进原文，并已写回角色卡文件；本次操作已记录到审计日志。'
+                    : '已由 AI 把确认项自然融合进原文。改动仅在编辑表单中生效，仍需点击「保存」才会写入角色卡文件；本次操作已记录到审计日志。'
               }
             />
           )}
         </>
       )}
+    </>
+  );
+
+  // [2026-12-16] 内联模式：供「质检中心」页嵌入，不渲染 Modal 外壳；
+  // 未开始分析时（isOpen=false）不占位，由宿主页提供「开始分析」按钮。
+  if (inline) {
+    if (!isOpen) return null;
+    return (
+      <div>
+        {content}
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>{footer}</div>
+      </div>
+    );
+  }
+
+  return (
+    <Modal
+      open={isOpen}
+      title="通过图片素材反查角色信息"
+      width={880}
+      onCancel={close}
+      closable={!busy && !merging && stage !== 'applying'}
+      maskClosable={!busy && !merging && stage !== 'applying'}
+      footer={footer}
+    >
+      {content}
     </Modal>
   );
 };

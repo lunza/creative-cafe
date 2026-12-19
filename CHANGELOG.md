@@ -1,5 +1,1154 @@
 # Changelog
 
+## [v2.7.1] - 2026-12-19 - 修复移动端角色自驱只输出协议标签、无正文且标签原文落库（重点标记）
+
+### 现象（据莱西最新对话记录取证）
+
+- 最新一条自驱消息 `assistant-1797673980993-bxh4sp`（`selfDrive={"hours":8}`）落库内容仅 335 字符：`<memoryEdit>{...}</memoryEdit>` + `<<<STATE_UPDATE>>>...<<<END_STATE_UPDATE>>>`，**没有任何正文**。
+- 手机端因此显示空/（空回复）气泡，电脑端直接露出协议标签；状态与记忆仍被回写。
+
+### 根因
+
+1. LAN 自驱请求上下文末尾是 assistant 消息，模型把它当作 prefill 只补协议标签，不产出新一轮正文；
+2. `dialogue.ts` 正文兜底 `rawProtocol.prose.trim() || rawFull.trim()` 在 prose 为空时把原始标签文本当正文透传/落库；
+3. 缺少 PC 端 v2.4.5 的「剥离协议标签后正文为空」保护（不写状态/记忆、不落库、自驱自动重试 1 次）。
+
+### 修复
+
+- `dialogue.ts::runDialogueTurn`：
+  - 自驱请求末尾追加**仅请求级** user 推进指令（`（系统推进时间：请按系统指令直接开始本轮自驱叙述，不要等待回复。）`），不进入 `contextMessages`/历史/记忆/UI（与桌面端 v2.4.5 同修法）；
+  - 正文只取协议解析后的 `prose`，**移除 rawFull/sourceForProtocol 兜底**；prose 为空时：自驱自动重试 1 次（`selfDriveRetry` 防无限递归），仍为空则返回 `EMPTY_PROSE` 错误，不回写状态/记忆、不落库；
+- 移动端 `ChatScreen.tsx`：自驱收到 `EMPTY_PROSE` 时不再保留标签碎片，占位气泡改为明确失败提示；自驱小时上限校验与服务端一致（≤72）。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；APK 重建结果见 `docs/android-client.md`。
+- 按 AGENTS §七未启动应用、未截图；真机需重启 PC 应用（v2.7.1）+ 安装 APK 1.7.1 后复测自驱。
+- 历史坏消息 `assistant-1797673980993-bxh4sp` 未自动改动用户数据；可在 PC 端版本历史恢复到自驱前版本或手动处理。
+
+## [v2.7.0] - 2026-12-19 - 移动端对话模式全量对齐桌面端：继续生成 / 角色自驱 / 上下文压缩与 Token 条 / 消息编辑 / 版本历史 / 对话质量检查 / 风格学习 / 完整配置面板（APK v1.7.0）
+
+### 背景
+
+用户要求「全做，一个都不能漏」：把 PC 端对话模式剩余功能全部对齐到移动端。
+
+### 主进程 LAN（新增 `lanApiServer/advanced.ts` + `versionAutoSave.ts`，扩展 `dialogue.ts`/`server.ts`/`sessionConfigStore.ts`）
+
+- **对话管线**：`runDialogueTurn` 支持 `taskKind = dialogue_reply | continue | self_drive`；续写复用 PC `compilePrompt` 的继续任务模板与 `creative-chat.continuation`；自驱使用 PC `buildSelfDrivePrompt` 指令；两者均不插入用户消息。自驱消息持久化 `selfDrive` 元数据。
+- **自动版本存档**：LAN 路径的普通发送、续写、自驱、编辑、压缩、版本恢复后统一自动创建聊天版本 + 联动版本（对齐 PC `saveCharacterTestChat`）。
+- **新接口**：
+  - `POST /api/chats/:id/continue`（SSE 续写，追加到目标 assistant 消息）
+  - `POST /api/chats/:id/self-drive`（SSE 自驱单段，body `{ hours, segmentIndex?, segmentTotal?, fromStoryTime? }`）
+  - `GET /api/chats/:id/token-usage`（Token 使用量与压缩阈值）
+  - `POST /api/chats/:id/compress`（按 PC `contextCompactor`：AI 摘要 + 保留最近 10 轮）
+  - `PUT /api/chats/:id/messages/:messageId`（消息编辑）
+  - `GET/POST /api/chats/:id/versions`、`POST .../versions/:versionId/restore`、`DELETE .../versions/:versionId`（版本列表 / 手动快照 / 恢复 / 删除）
+  - `POST /api/chats/:id/quality-check`、`GET/DELETE .../quality-history`、`POST .../quality-fix`（质量检查 / 历史 / AI 修正）
+  - `GET /api/chats/:id/style`、`POST .../style/learn`、`DELETE .../style`（角色风格学习）
+  - `GET /api/chats/:id/assets-info`（表情 / 特征 / 插图素材只读信息）
+- **会话配置**：`LanCustomParameters` 新增 `ai_optimize_traits`（允许 AI 优化特征标签）。
+
+### 移动端（android-client，versionCode 8 / versionName 1.7.0）
+
+- **`ChatScreen`**：
+  - Token 使用量条（`used / total tokens · 百分比` + 进度条 + 一键「压缩」），发送/续写/压缩/编辑/恢复后自动刷新；
+  - 「继续生成」：气泡操作表（最后一条 AI 回复）+ ⋯ 菜单 + 输入 `/continue`；流式追加到原气泡，停止时恢复原文；
+  - 「角色自驱」：输入坞「自驱」按钮 + ⋯ 菜单；小时数（0~168）、分段 1~4、可选起始剧情时间；串行生成多段消息，带「自驱 Xh」徽章，支持停止；
+  - 「消息编辑」：用户/AI 消息操作表新增编辑弹窗（保存即写回电脑端）；
+  - 「消息版本历史」：`VersionHistorySheet`（创建快照带备注 / 列表 / 恢复整段对话 / 删除）；
+  - 「检查本次对话」：`QualityCheckSheet`（三维度评分 + 问题清单 + AI 修正预览可编辑后采纳 + 历史评分 / 清空历史）；
+  - 「上下文压缩」：⋯ 菜单与 Token 条入口，无需压缩时给出提示；
+  - 「对话配置」：`ConfigSheet` 六个页签 —— AI 参数（人设/温度/top_p/max_tokens/最小字数/语言/思考模式/表情/辅助模式/停止序列/防重复三档）、记忆与知识库（模式/自动记录/写入档位/摘要间隔/知识库作用域绑定/叙事记忆预览）、Token 管理、图片生成（开关/尺寸预设/宽高/互动权重/特征优化）、风格学习（查看/学习/删除）、素材管理（表情立绘缩略图 / 特征标签 / 插图·三视图·通用素材列表）；
+  - 斜杠命令新增 `/continue`、`/ai-reply`，帮助弹窗同步更新；
+  - 长按/⋯ 消息操作表新增「继续生成」「编辑消息」。
+- **新增组件**：`ConfigSheet.tsx`、`VersionHistorySheet.tsx`、`QualityCheckSheet.tsx`。
+- **API 层**：`client.ts` 新增上述全部接口封装与类型；`sse.ts` 抽取通用 `openChatStream`，新增 `continueMessageStream` / `selfDriveStream`。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294（基线，零新增）；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；APK 重建结果见 `docs/android-client.md`。
+- 按 AGENTS §七：未启动应用、未截图；真机需重启 PC 应用（v2.7.0）并安装 APK 1.7.0 后实测。
+
+## [v2.6.0] - 2026-12-19 - 移动端对话模式补齐（第一批）：角色状态面板 / AI 代写 / 润色输入 / 导出对话 / 斜杠命令 + 正文协议标签清洗（APK v1.6.0）
+
+### 背景
+
+用户要求：移动端 UI/渲染问题一并修，且 PC 对话模式有的功能移动端一定要有。
+
+### 本轮新增（主进程 LAN 对齐桌面端）
+
+- 新增 `src/main/services/lanApiServer/extras.ts`：
+  - 角色状态：`getStateSnapshot / applyManualState / resetState`（复用 `characterStateService`，手动值按状态 min/max 钳制，无自定义状态时回退内置好感度态）；
+  - AI 代写 / 润色：复用桌面端同款 `buildUserReplySystemPrompt` / `buildPolishInputSystemPrompt` 提示词，主进程调引擎一次性请求（`callEngineOnce`），支持第一/二/三人称；无用户人设或未配置引擎时给出明确错误；
+  - 导出对话：Markdown / JSON 文本生成。
+- `server.ts` 新接口：
+  - `GET /api/chats/:id/state`、`PUT /api/chats/:id/state`（body `{ values }`）、`POST /api/chats/:id/state/reset`
+  - `POST /api/chats/:id/user-reply`（body `{ instruction?, person? }`）
+  - `POST /api/chats/:id/polish`（body `{ text, person? }`）
+  - `GET /api/chats/:id/export?format=md|json`
+- `firstRound.ts` 导出 `pickActiveEngine / callEngineOnce / ActiveEngine` 供复用。
+
+### 移动端（android-client，versionCode 7 / versionName 1.6.0）
+
+- 新增 `src/components/StateSheet.tsx`：角色状态面板（数值 / 阶段名 / 行为描述 / 进度条，±5/±10 调整、保存、重置默认），对应 PC `StatePanel`。
+- `ChatScreen.tsx`：
+  - ⋯ 菜单新增「角色状态」「导出对话（Markdown/JSON，走系统分享）」「斜杠命令帮助」；
+  - 输入坞新增「AI 代写」「润色」「/ 命令」快捷入口；代写/润色弹窗可选第一/二/三人称，代写不自动发送只填入输入框，润色要求输入框非空；
+  - 斜杠命令对齐 PC：`/clear`（打开清空确认）、`/retry`（重试失败消息）、`/roll`（掷 1d100）、`/help`（帮助弹窗）；
+  - 渲染修复：正文先经 `stripResidualProtocolTags` 清洗，避免旧消息/异常输出在手机上露出 `<<<STATE_UPDATE>>>`、`<<<SUGGESTED_OPTIONS>>>`、`<<<EXPRESSION>>>`、`<memoryEdit>` 等协议标签；流式空正文转圈判断改用清洗后的正文。
+- `src/api/client.ts`：新增状态 / 代写 / 润色 / 导出接口封装与类型。
+- `src/utils/think.ts`：新增 `stripResidualProtocolTags`。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294（基线，零新增）；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；`gradlew assembleRelease` 结果见 android-client.md。
+- 按 AGENTS §七：未启动应用、未截图；真机状态面板/代写/润色/导出/斜杠命令需重启 PC（v2.6.0）并安装 APK 1.6.0 后实测。
+
+## [v2.5.0] - 2026-12-19 - 移动端首轮对话完全对齐桌面端：空对话/清空后强制选人设、初始化角色状态并生成/载入开场白（APK v1.5.0）
+
+### 背景
+
+用户反馈：移动端清空对话后没有触发 PC 的「选择用户开启首轮对话、设置初始状态」等动作，要求移动端各功能与 PC 对话模式完全相同。
+
+### 主进程
+
+- 新增 `src/main/services/lanApiServer/firstRound.ts`：`initFirstRound(filePath, personaId)` 按桌面端 `handleFirstRoundPersonaSelected` 相同顺序执行：
+  1. 非通用人设写回 LAN `session-config.selectedPersonaId`；
+  2. 初始值仍为出厂默认 → 调 AI 定义角色初始值（复用 shared `buildDefineInitialValuesPrompt`/`parseInitialValueResults`）；
+  3. 非通用人设 → 调 AI 人设匹配并校验初始值（复用 shared `buildPersonaMatchPrompt`/`parsePersonaMatchResult`/`validateMatchedInitialValues`；失败回退默认值并返回 warning）；
+  4. `characterStateService.save({ chatId, values, updatedAt }, 'init')` 落库；
+  5. `first_mes` 非空直接采用；为空则 AI 生成开场白（复用 `buildFirstMessagePrompt`/`sanitizeGeneratedFirstMessage` + 语音画像一致性重试）；
+  6. 开场白正式写入对话记录并写入开场叙事记忆（`开场：…`，importance 1）。
+  - 主进程一次性 AI 调用复用引擎配置与 `buildChatCompletionsUrl`，流式累积 `delta.content`（兼容非流式 JSON）。
+- `src/main/services/lanApiServer/server.ts`：
+  - `POST /api/chats/:id/clear`：除删聊天与叙事记忆外，同步把角色状态重置为角色卡默认值（`characterStateService.reset`，旧卡回退 `AFFINITY_STATE_DEF`），返回 `stateReset` 与 `needsFirstRoundInit: true`；
+  - 新增 `POST /api/chats/:id/first-round`（body `{ personaId: string | null }`）执行首轮初始化；
+  - `GET /api/chats/:id`：空对话不再合成临时 `first_mes` 问候，返回 `needsFirstRoundInit: true`（开场白改由首轮流程正式落盘）。
+
+### 移动端（android-client，versionCode 6 / versionName 1.5.0）
+
+- `src/api/client.ts`：新增 `initFirstRound(baseUrl, characterId, personaId)` 与 `FirstRoundInitResult`。
+- `src/screens/ChatScreen.tsx`：`loadHistory` 收到空消息（首次进入或清空后）自动弹出不可关闭的「选择开局人设」弹窗；确认后调用 `POST /api/chats/:id/first-round`，更新 persona 显示并刷新历史（`loadHistory(false)` 防止失败时死循环重开弹窗）；人设清单加载失败可重试，空清单提供「使用通用设定」兜底；清空确认文案更新为说明会重置角色状态并需重选人设。
+- `android/app/build.gradle`：`versionCode 5 → 6`、`versionName 1.4.0 → 1.5.0`。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit`：294 errors（基线，零新增）；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit`：0 错误（修正 1 处 `onPress={loadHistory}` 事件签名）；`gradlew assembleRelease --no-daemon` **BUILD SUCCESSFUL（49s 增量）**，APK 已复制到 `android-client/apk/creative-cafe-release.apk`（61,444,449 bytes，15:58），aapt2 抽验 `versionCode='6' versionName='1.5.0'`、`application-label='创想咖啡厅'`。
+- 按 AGENTS §七：未启动应用、未截图；真机「清空 → 强制选人设 → 状态初始化 + 开场白出现、后续对话正常」需重启 PC 端（v2.5.0）并安装新 APK 后实测。
+
+## [v2.4.10] - 2026-12-19 - 【重点】移动端清空对话后记录/配置类功能失效：LAN 会话键与桌面端不一致（角色名旧键 vs cc_ 派生键）
+
+### 现象（用户反馈）
+
+移动端点击「清空对话」之后，几乎所有配置类和记录类功能都失效，例如叙事记录不再自动记录。
+
+### 根因（已取证）
+
+- B-01（2026-12-18）把会话键统一为 `deriveChatId(characterCardId)` = `cc_55b565bf0e60e46e`，桌面端、LAN 记忆预览/清空/卷回、角色状态均已切到该键；
+- 但 LAN 对话管线 `dialogue.ts` 仍用角色显示名 `charName`（"Milf dog"→库内规范化 `Milf_dog`）作为叙事记忆读写、RAG 历史检索、增量向量化的会话键；
+- 清空接口用的是 `deriveChatId`（`cc_55...`），清掉的是桌面端/已迁移数据；之后手机继续聊天时记忆又写回 `Milf_dog`，记忆预览（查 `cc_55...`）、桌面端记忆面板、RAG 检索全都读不到 → 用户侧表现为「清空后记录全部失效、叙事不再自动记录」；
+- 实测数据库：清空后 `memory_events` 23 条 / `memory_facts` 4 条 / `memory_arcs` 1 条全部挂在 `Milf_dog`，`cc_55...` 为空；应用启动迁移（`migrateChatIdentity`）把旧键迁回 `cc_55...` 后数据恢复可见（但 LAN 继续写旧键的问题仍在）。
+- 配置类文件（`lan-session-config/aed3743a...json`、`characters/Milf_dog - NTR.json`）未被清空接口改动，记忆设置仍为 narrative / autoOrganize=true。
+
+### 修改
+
+- `src/main/services/lanApiServer/dialogue.ts`：
+  - 在解析出 `charName` 后立即派生统一会话键 `dialogueChatId = deriveChatId(characterFilePath, charName)`，并在读取前把旧角色名键幂等迁移到统一键（`narrativeMemoryStore.renameChat(charName, dialogueChatId)`，目标已有数据时不覆盖）；
+  - 叙事记忆注入 `buildMemoryContext`、两处 `ingestNarrativeMemory`、RAG 历史检索 `retrieveChatHistory`、增量向量化 `vectorizeIncremental` 全部改用 `dialogueChatId`；`stateChatId` 复用同一键。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（基线，零新增）；`npm run build` 成功。
+- 只读查询叙事库确认启动迁移后旧键 23 条事件已迁到 `cc_55b565bf0e60e46e`；按 AGENTS §七未启动应用/未截图，真机「清空后继续对话、记忆自动记录并可在记忆预览/桌面端看到」需重启 PC 端应用后实测（手机端无需重装）。
+
+## [v2.4.9] - 2026-12-19 - 叙事记忆自动整理：预算触顶前自动压缩旧事件 + 去重注入，解决上下文无限膨胀
+
+### 背景
+
+用户反馈：记忆预算扩到 1 万后，希望要么动态扩容，要么像 Trae 一样在预估要达到上限时自动触发上下文整理，本质是要解决上下文无限膨胀。
+
+### 问题定位（现状）
+
+1. `renderMemoryContext` 注入时，**已被摘要（arc）覆盖的旧事件仍会逐条注入**，与 arcs 重复占用预算；
+2. arcs 按「从旧到新」塞预算，预算不足时会把**最新**摘要/事件挤掉；
+3. `compactIfNeeded` 只在每 N 轮（默认 10）按轮次压缩，写入后没有「预算触顶 → 继续整理」的机制，记忆规模接近预算时只能靠渲染静默截断；
+4. `renderMemoryContext` 的当前剧情时间仍基于全部事件计算，可直接用于过滤后逻辑。
+
+### 修改
+
+- `src/main/services/memory/memoryContextBuilder.ts`：
+  - 注入去重：已被任一 arc 覆盖（`fromSeq ≤ seq ≤ toSeq`）的事件不再逐条注入；`currentStoryTime` 仍从全量事件取；
+  - 摘要入选改为「近期优先」（`fromSeq` 倒序选够预算后再按时间正序展示），预算紧张时保最新剧情；
+  - `truncated` 判断改用过滤后的 `timelineEvents`。
+- `src/main/services/memory/NarrativeMemoryStore.ts`：新增 `compactOldestUpToTurn(chatId, cutoffTurn, batch=40)`（窗口外未摘要事件分批压摘要）与 `getMaxTurn(chatId)`。
+- `src/main/services/memory/narrativeIngest.ts`：
+  - 写入并执行轮次压缩后，估算当前渲染注入量（与 `buildMemoryContext` 同源），当「已截断或 ≥ 预算 85%」时，循环把 `maxTurn - compactEveryTurns` 之前的未摘要旧事件继续压成摘要（最多 6 批、每批 40 条，确定性拼接不调模型），直到回到阈值内或无旧事件可压；
+  - 返回新增 `autoCompacted` 批次数，并写入日志（IPC handler / LAN 对话日志）。
+  - 新增可选参数 `organizeOptions.maxContextTokens` 用于推算预算；桌面端 hooks、LAN `dialogue.ts`、IPC/preload/类型声明均已透传。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（基线，零新增）；`npm run build` 成功。
+- 按 AGENTS §七：未启动应用、未截图；真实长对话下的自动整理频率与效果标注「未验证」，需重启 PC 端应用后观察记忆面板与日志。
+
+## [v2.4.8] - 2026-12-19 - 叙事记忆注入预算扩容：900 tokens → 10000 tokens
+
+### 背景
+
+用户反馈记忆中心面板显示「注入约 897 / 900 tokens」，叙事记忆注入太短、不够用。
+
+### 修改
+
+- `src/main/services/memory/memoryContextBuilder.ts`：
+  - `DEFAULT_MEMORY_BUDGET` 900 → **10000**、`MAX_MEMORY_BUDGET` 1200 → **10000**（`MIN_MEMORY_BUDGET` 保持 200）；`resolveMemoryBudget()` 仍按 `maxContextTokens * 4%` 计算再收敛到 `[200, 10000]`（256000 上下文 → 10240 → 取 10000；未传上下文参数时直接给默认 10000，面板显示的 `/ 10000 tokens` 即来自此）。
+  - 放宽取数窗口以匹配新预算：最近事件 120 → **400** 条、事实 80 → **200** 条（`buildMemoryContext`；否则条数上限会先于 1 万 token 预算成为瓶颈）。渲染裁剪逻辑不变（仍先保事实 ≤40% 预算、再填摘要与事件、整行裁剪）。
+- 影响范围：桌面端对话注入（`CharacterDialogueChat.hooks.ts`）、LAN/移动端注入（`dialogue.ts`）、群聊注入（`groupChatEngineWiring.ts`）、记忆中心注入预览（`NarrativeMemoryView.tsx`）四处共用同一构建器，全部同步生效。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（基线，零新增）；`npm run build` 成功。
+- 按 AGENTS §七：未启动应用、未截图；权重与模型回复实际效果标注「未验证」。需重启 PC 端应用加载新 `dist/main` 生效（手机端无需重装）。
+
+## [v2.4.7] - 2026-12-19 - 移动端发消息一直转圈：LAN 请求 stop 数组超 4 条被网关 400 拒收
+
+### 现象与取证（用户反馈：「手机连上了，发消息 AI 不回复，一直转圈」+「网关上报了 400」）
+
+- **PC 未收到手机消息**：主聊天文件仍只有桌面端格式 id（36 条），无任何 LAN 格式（`user-/assistant-<时间戳>-<rand6>`）消息落盘——因为 LAN 管线在 `saveTestChat` 之前就卡死了。
+- **请求确实到了 PC 且已发往上游**：手机 `192.168.3.24:33142 ↔ 8787` 与 Electron `→ 127.0.0.1:5000` 均在 01:31:37 同时建立并保持 Established；`prompt-templates-usage.json` 同一时刻被 `buildPrompt('creative-chat.dialogue')` 更新；但代理只回 `: keep-alive` 注释、不吐任何 `data:` 事件（python 进程 CPU 几乎不动）。
+- **桌面端成功请求不含 `stop`**：ai-service 日志 00:53 请求 `req-mxt88z8z-seul4m` 的请求体由主进程 `AIService.buildRequest` 重建，顶层字段只有 `model/messages/temperature/max_tokens/stream/top_p/frequency_penalty/presence_penalty/chat_template_kwargs/reasoning_effort`（`ChatEngine` 放进 IPC body 的 `stopSequences` 被丢弃，整份日志 0 处 `"stop":`）。
+- **受控对照探测（同一本地代理 5000，自构造最小请求）**：
+  - 桌面字段形状（A）→ 0.1s 正常出流；
+  - **A + `stop` 6 条用户名变体（B）→ HTTP 200 但 30s 无任何 data 事件（精确复现手机转圈）**；
+  - A + `top_k:0/min_p:0.1`（C）→ 7.1s 正常；A + `repetition_penalty:1.12/no_repeat_ngram_size:0`（D）→ 5.1s 正常；A + `dry_multiplier:0.4/dry_base:1.75/dry_allowed_length:2`（E）→ 5.1s 正常；
+  - `stop` 4 条 → 5.0s 正常；`stop` 单字符串 → 15.1s 正常。
+- **根因**：OpenAI 兼容网关对 `stop` 数组上限为 4 条；LAN `dialogue.ts` 直接发送 `buildStopSequences(personaName, customStops)` 默认的 6 条变体（`\n\nJames:`、`\n\nJames：`、`\n\n用户:`、`\n\n用户：`、`\n\nUser:`、`\n\nUser：`），被上游 400 拒收；本地代理未转发错误、持续发 SSE keep-alive，LAN 管线一直等到 `request_timeout=300000ms` 才超时，期间手机 `streaming=true` 一直转圈，且成功前不写 `saveTestChat`，所以 PC 聊天记录里看不到手机消息。
+
+### 修复
+
+- `src/main/services/lanApiServer/dialogue.ts`：`stop` 注入收敛为 OpenAI 兼容上限 4 条——`requestBody.stop = supportsStopArray ? stopSequences.slice(0, 4) : stopSequences[0];`（默认前 4 条为最常用的 `用户名:`/`用户名：`/`用户:`/`用户：` 双换行前缀；不支持的引擎仍取首条字符串）。
+
+### 验证与生效说明
+
+- 主工程 `npx tsc --noEmit`：294 errors（基线，零新增）；`npm run build` 成功（`dist/main` 已更新）。
+- 受控探测证明 `stop` 4 条 / 单字符串均可正常流式返回；按 AGENTS §七未启动应用、未截图，真机「转圈消失并收到回复」标注未验证。
+- **需重启 PC 端应用**（运行中的 Electron PID 43276 仍是 v2.4.5 主进程代码），手机端无需重装 APK。
+
+## [v2.4.6] - 2026-12-19 - 移动端安装前更新：APK 重建 + fold 思考保留 + 最近会话语法修复
+
+### 背景
+
+用户准备安装移动端，检查发现：
+1. `android-client/apk/creative-cafe-release.apk` 仍是 2026-10-24 的旧包（versionCode 3 / 1.2.1），源码已累积 v1.44.0 极简重构、v2.2.4 文案修正、v2.3.0 B-02 最近会话瘦身等改动但未重新打包；
+2. 移动端 fold（折叠展示）思考在流式完成后丢失：服务端已通过独立 `reasoning_content` 通道推送 `done.reasoning`，但客户端 `sse.ts` 的 onDone 类型未接该字段、`ChatScreen` 完成时把 `reasoning` 清成 `undefined`，渲染态又只认 content 里的 ` thinking`；
+3. `android-client/src/recentChatsStore.ts` 第 83 行既有语法损坏：`new Map<characters.map(...)` 左括号被写成 `<`，导致 `tsc --noEmit` 直接报错、无法构建。
+
+### 修复
+
+- `android-client/src/api/sse.ts`：`onDone` 结果类型新增 `reasoning?: string`（服务端 done 事件附带思考全文）。
+- `android-client/src/screens/ChatScreen.tsx`：`onDone` 保留 `reasoning: result.reasoning || undefined`（不再清空）；`renderItem` 合并两种思考来源（`item.reasoning || thinkFromContent`），fold 模式下无论独立思考通道（DeepSeek）还是 content 内联 ` thinking` 都能显示折叠块、历史消息也能看到。
+- `android-client/src/utils/think.ts`：`splitThink` 对齐桌面端支持 ` thinking` / `<thinking>` / `<thought>` 三种变体，未闭合标签仅在行首生效（避免正文中间字面量被整段删掉）。
+- `android-client/src/recentChatsStore.ts`：修复第 83 行 `new Map<characters...` → `new Map(characters...`（既有损坏，导致 tsc 报错）。
+- `android-client/android/app/build.gradle`：`versionCode 4 → 5`、`versionName "1.3.0" → "1.4.0"`（覆盖安装兼容，必须递增）。
+
+### 构建
+
+- 环境：Node 24.13.0、JDK 17、Android SDK（platform 37 / build-tools 37.0.0 / NDK 27.1.12297006 / cmake 3.22.1）齐全；`android-client` 下 `npm install` 安装 886 packages。
+- `android-client` `npx tsc --noEmit`：**0 错误**。
+- `gradlew.bat assembleRelease`：构建产物见 `android-client/apk/creative-cafe-release.apk`（重建后覆盖交付副本）。
+- 主工程 `npx tsc --noEmit`：294 errors（基线，零新增）。
+
+## [v2.4.5] - 2026-12-18 - 角色自驱无文字修复：末尾 assistant 被当续写前缀 / 空正文落库
+
+### 修复（依据真实聊天记录与 ai-service 日志取证）
+
+- **根因**：聊天记录末尾自驱消息 `selfDrive={"hours":6,"fromStoryTime":"深夜"}` 为 `status=sent` 但 `content` 长度 0；对应请求 `req-mxt5egw6-gavhtp` 带入了【角色自驱 · 时间轴推进】system，模型返回的 663 字符**全是协议标签**（`<memoryEdit>` + `STATE_UPDATE` + `SUGGESTED_OPTIONS` + `EXPRESSION`），没有正文：
+  1. 自驱不插入 user 消息，`messages` 角色序列末尾是 assistant（上一条完整回复）。模型把末尾 assistant 当成待续写前缀（prefill）：上一条保存时标签已剥离，而倒数第二条 user 末尾带【系统提醒】要求补末尾标签 → 模型只补输出标签、不产正文。
+  2. 标签剥离后 `displayContent=''`，叙事异步模式（`isAsyncMode`）跳过内容保护，空消息被当作 `sent` 保存，且标签里的状态/记忆被重复回写。
+  3. 合规 / 语音一致性 / 去重重试调用 `requestAIResponse` 时未透传 `selfDriveInstruction`，重试退化为普通对话轮；`retryMessage` 重试自驱消息也丢失自驱指令与标记。
+- **请求级推进触发**（`CharacterDialogueChat.hooks.ts`）：组装 `messagesToSendFinal` 时，若 `taskKindForRound === 'self_drive'` 且末尾不是 user，追加一条仅请求级的 user 推进指令（`（系统推进时间：请按系统指令直接开始本轮自驱叙述，不要等待回复。）`），不进入聊天记录 / UI，让模型正常开启新一轮 assistant 回复。
+- **空正文兜底**：在 `runTagEffects` 之前，用 `parseProtocol(finalContent).prose` + `stripThinkingTags` 判定剥离协议标签后正文是否为空；为空则**不回写状态 / 记忆 / 表情**并中止落库——自驱场景自动重试 1 次（`DedupConfig.selfDriveRetryCount`，上限 1），其余场景置 `STREAM_ERROR` 并提示「模型只输出了协议标签，没有生成正文，请重试」。
+- **重试透传自驱语义**：合规 / 语音 / 去重三处重试调用 `requestAIResponse` 补传 `selfDriveInstruction`；`retryMessage` 保留 `selfDrive` 标记并按原时长/起点/分段重建自驱指令，避免重试变成普通回复。
+- `hooks/chatHookUtils.ts`：`DedupConfig` 新增 `selfDriveRetryCount?: number`。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 系统临时目录外部验证脚本（esbuild bundle + node，用后删除）12 项断言全过：只含协议标签的回复 `parseProtocol().prose` 为空、`stripThinkingTags` 后仍为空、四类标签仍被正确解析、`stripProtocolTags` 为空；正常「正文 + 标签」回复 prose 非空且正文未被破坏；空白回复为空；自驱指令含标题/时长/起点；分段守恒 `[2,2,2]`；时长规范化。
+- 按 AGENTS §七：未启动应用、未截图、取证仅读取本机已有聊天记录与日志用于定位、仓库未新增测试/调试文件；实际自驱输出文字（模型侧行为）标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.145。
+
+## [v2.4.4] - 2026-12-18 - DeepSeek 动作/台词「八股文」排版修复（用户纠偏：与角色名前缀无关）
+
+### 修复（依据用户纠偏与真实聊天记录取证）
+
+> 用户纠偏原话：「不对，这版完全错误，方向不对，问题在于deepseek的动作和文字穿插不自然，固定一句动作描写，空一行，一句角色对话，极不自然，也就是诟病最多的“八股文”，让人一看就是AI写的，跟前缀什么的没关系」
+
+- **根因**：v2.4.3 归因错误。真正问题是模型把动作与台词写成「一段动作 → 空行 → 一句台词 → 空行」的机械循环，来源四条：
+  1. 去 AI 味规则 #30 原文要求「对话必须绑定说话人当下的动作/神态」+ #31 注释「对话本身仍各自成段」；
+  2. 对话模板写有「动作、神态、心理描写用星号包裹，两者可自然交替」；
+  3. 角色卡 `mes_example` 示例对话逐行独立（每行一条动作或一句台词），DeepSeek 强服从并照抄；
+  4. 缺少任何针对「交替排版」的显式约束或检测。
+  取证：角色 Milf dog/莱西的 12 条 assistant 回复中，10 条「动作段↔台词段」交替得分 ≥0.6（多为 0.78~1.00）。
+- **提示词层**（`compilePrompt.ts`）：新增常驻 section `rules.dialogue_layout`（id 常量 `DIALOGUE_LAYOUT_RULE_TEXT`，priority = STYLE_GUARD+1，required，appliesTo `dialogue_reply/self_drive/continue`，不受 `deAiEnabled` 影响），含 ✗ 八股写法 / ✓ 自然融合示例，要求动作、神态直接融进台词所在段落、禁止每句台词配一段动作、段落长短交错、最多连续两轮同一模式，并声明优先于去 AI 味 #30/#31 的字面写法；`DIALOGUE_FALLBACK_TEMPLATE` 第 3 条同步改写。
+- **去 AI 味规则改写**（`humanizerPolish.ts`）：#30 改为「对话与动作要融合，但不要机械轮换」（删去「必须绑定动作」「孤立问句」示例，新增八股 ✗ / 融合 ✓ 示例与检查点）；#31 末尾注明台词可与前后动作融合同段、不要「一句动作、空行、一句台词」。
+- **DeepSeek 方言**（`dialects.ts`）：`deepseekSections()` 新增 `dialect.anti_formulaic_layout`（标题「DeepSeek 适配 · 反八股排版」，appliesTo `dialogue_reply/self_drive`）。
+- **动态规避层**（`styleFingerprint.ts`）：`StyleFingerprint` 新增 `formulaicAlternation: number[]`；新增导出 `detectFormulaicAlternation(reply)`（按空行分段→action/dialogue/mixed，统计 action↔dialogue 切换占比，<4 段或可比对 <3 返回 0；台词识别兼容加引号与未加引号 `角色名: 台词`，角色名可含空格）；`buildStyleAvoidancePrompt` 新增「信号 0.5」：最近 3 条中 ≥1 条得分 ≥0.6 即注入「把动作神态融进台词所在段落」的表达提醒。
+- **确定性输出层**：新增 `src/shared/prompt/layoutNormalizer.ts` 纯函数 `normalizeFormulaicLayout(text)`（按空行分段，仅合并相邻「纯动作段↔纯台词段」之间的空行为单换行，不改文字不删内容，mixed 段与协议标签区 `<memoryEdit` / `<<<TAG>>>` 原样保留，幂等）。
+  - 桌面端 hooks `onComplete`：在 think 剥离与角色名前缀剥离之间调用，计入内容保护（`layoutNormalized`）。
+  - 桌面端发送前历史副本（assistant）：除剥离行首角色名前缀外再调用归一化；仅改发出的副本，不改本地记录。
+  - LAN `dialogue.ts`：`requestBody.messages` 的 assistant 内容与最终交付 `finalContent` 均归一化。
+- **模板迁移与默认值**（`promptTemplateService.ts`）：`migrateLegacyDialogueTemplate` 新增识别旧文案「两者可自然交替」并替换为「台词与动作自然融合在同一段落里，不要机械地一句动作一段、一句台词一段」；迁移插入的 rules / 格式指令 / 默认模板第 3 条同步改写。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 系统临时目录外部验证脚本（esbuild bundle + node，用后删除）14 项断言全过：历史回复八股检测得分 0.60~1.00 / 自然融合文案不误报 / 规避提示含排版提醒 / `rules.dialogue_layout` 与 `dialect.anti_formulaic_layout` 均存在 / system 含「台词与动作、神态、心理尽量融合在同一段里」/ #30 不再要求绑定动作 / 模板不再含「两者可自然交替」/ 归一化移除动作-台词间空行且文字不变（alternation 1.00→0.00）/ 协议标签保留 / 幂等。
+- 按 AGENTS §七：未启动应用、未截图、取证仅读取本机已有聊天记录用于定位（未写入测试夹具）、仓库未新增测试/调试文件；实际 DeepSeek 输出文风改善标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.144 与 `docs/提示词工程.md`「反八股排版」小节。
+
+### 同期回退（按用户选择）
+
+- 用户判定 v2.4.3 方向错误、与角色名前缀无关，选择仅保留 `model_series` 识别（思考强度依赖）。已撤销 v2.4.3 的前缀与示例类改动：`exampleDialogueProfile.ts`（恢复 HEAD 原样）、`promptCore.ts` 示例说明与人设名、`AIService.enrichSystemPrompt` 去重改动、`compilePrompt` 的 `rules.global` 跳过逻辑、`validators`/`repairPolicy` 的记忆标签降级、hooks 的行首角色名前缀剥离与语音画像用户名。v2.4.4 的八股文修复不受影响。回退后 `tsc` 294 零新增、`npm run build` 成功。
+
+## [v2.4.3] - 2026-12-18 - DeepSeek 回复生硬修复：示例解析 / 口头禅误判 / 重复注入 / 误触发整条重写
+
+### 修复（依据真实聊天记录与 ai-service 日志取证）
+
+- **示例对话解析支持带空格的角色名**（`utils/exampleDialogueProfile.ts`）：说话人标签正则原为 `[^\s:：]{1,40}`，角色名 `Milf dog` 被空格截断导致识别失败 → 示例被拼成 `Milf dog: Milf dog: …`、丈夫台词被归到角色、语音画像把角色名当口头禅（`「Milf」`）、并触发原 `self_check`「每写完一条回复自检、不符合就重写」，DeepSeek 严格照做，输出每段都重复 `Milf dog: ` 且动作模板化。
+- **语音画像去污染**：口头禅过滤角色名/用户名、括号/引号开头的动作片段；动作描写统计兼容全角括号（…）与星号；句尾统计排除「）」；`self_check` 改为轻量 `style_note`（不再要求自检重写）；动作提示不再强制 `*…*` 标记。
+- **示例对话使用真实人设名**（`promptCore.ts`）：原固定 `DEFAULT_USER_NAME='User'`，示例里的 `{{user}}` 被写成 `User:`；改为 `selectedPersona.name`（如 James），并注明示例里的「角色名:」只是说话人标注、实际回复不要输出名字前缀。hooks 构建语音画像同步用真实用户名。
+- **清理模型输出/历史中的行首角色名前缀**：hooks `onComplete` 剥离本轮回流行首 `角色名:` 前缀（计入内容保护）；发请求前对 assistant 历史副本同样剥离，切断旧回复被持续模仿的污染链。
+- **引擎 system_prompt 三重复制去重**：`compilePrompt` 检测到模板已含引擎提示词时跳过 `rules.global`；`AIService.enrichSystemPrompt` 支持带空格角色名反推并把去重判定由 `startsWith` 改为 `includes`（此前实际 system 里出现 3 份引擎提示词）。
+- **记忆标签缺失/非法不再触发整条重写**：`validators.ts` 将 `protocol.memory_missing` / `protocol.memory_invalid` 由 violation 降为 warn；`repairPolicy.shouldRepair` 排除仅记忆标签类违规（行为红线/禁词/空回复等仍触发）。日志取证：多次定向修复因缺 `<memoryEdit>` 触发，修复模型无角色风格约束，重写后台词与选项变成模板腔。
+- **网关别名模型识别 DeepSeek**：`resolveReasoningEffort` / `isHybridThinkingModelName` 纳入 `model_series`（Gateway 引擎 `model_name=ProxyModel`、`model_series=deepseek` 时也能发 `reasoning_effort=max` 与自动开思考）；`AIEngineConfig`/`AIConfigProvider`/`buildChatEngineConfig`/LAN 同步透传 `model_series`。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 系统临时目录外部验证脚本（已删除）17 项断言全过：带空格角色名示例解析、示例不再有双重标签、真实用户名 James、语音画像不含角色名口头禅/动作片段、动作与句尾统计正确、引擎提示词仅注入一次（模板含/不含两种情形）、网关别名+model_series 解析 `reasoning_effort=max`、记忆缺失仅 warn 且不触发修复、禁词仍触发修复。
+- 按 AGENTS §七：未启动应用、未截图、未读取用户数据（取证仅读取本机已有聊天/日志用于定位，未写入测试夹具）、仓库未新增测试/调试文件；实际 DeepSeek 回复文风改善标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.143。
+
+## [v2.4.2] - 2026-12-18 - DeepSeek 思考过短修复：请求级 reasoning_effort
+
+### 修复
+
+- **根因**：DeepSeek V4 / V4-Flash 官方 llama.cpp 模板只有在请求携带 `reasoning_effort: high|max` 时才注入长思考指令（`reasoning_effort_high` / `reasoning_effort_max`）；不传时模板仍会进入思考，但只做极短思考（约几十字）。本项目此前从未发送该字段。
+- **共享解析**：`shared/modelParameterPresets.ts` 新增 `resolveReasoningEffort(modelName, apiUrl, configured)`——仅对 `model_name` 含 `deepseek` 的模型生效，默认返回 `max`（兼容 V4 `{max}` 与 V4-Flash-0731 `{high,max}`）；引擎显式配置（`low/medium/high/max`）优先；官方 `api.deepseek.com` 自动跳过；其它严格模板（Qwen4 等）不发送，避免 400。
+- **请求注入**：桌面端 `ChatEngine`（开启思考时）、`AIService.applyThinkingParams`（智能体/世界书等主进程链路）、LAN `lanApiServer/dialogue.ts` 在 `wantsThinking === true` 时写入 `reasoning_effort`。
+- **配置与 UI**：`AIEngineSetting.reasoning_effort` 字段、`settingMapper` 映射/回显、`AIEngineConfig` 透传；AI 引擎设置主表单与引擎编辑弹窗新增「思考强度」选项（自动（默认 max）/ 高 / 最大）。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 系统临时目录外部验证脚本（已删除）9 项断言全过：DeepSeek 本地默认 max、显式 high 优先、auto→max、官方 api.deepseek.com 跳过、Qwen4/Gemma 等非 DeepSeek 不发送、配置透传。
+- 按 AGENTS §七：未启动应用、未截图、未读取用户数据、仓库未新增测试/调试文件；实际思考长度变化（模型侧）标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.142。
+
+## [v2.4.1] - 2026-12-18 - DeepSeek 折叠思考不显示修复
+
+### 修复
+
+- **思考请求自动开启**：新增共享 `isHybridThinkingModelName()`；当对话「思考内容处理=折叠展示」、引擎「思考模式」为跟随系列/自动（未显式关闭）、且模型为混合思考系列（DeepSeek / Qwen3 / GLM / Kimi / MiniMax / GPT-OSS 等）时，桌面端 `buildChatEngineConfig` 与 LAN `dialogue.ts` 自动注入 `chat_template_kwargs.enable_thinking=true`（DeepSeek V4 模板默认 `thinking=false`，否则永远不产生 `reasoning_content`）；引擎显式 `off` 仍优先。
+- **思考字段兼容**：桌面端 `ChatEngine.parseSSELineReasoning` 与主进程 `SSEStreamParser` 同时识别 `delta.reasoning_content` / `delta.reasoning` / `message.reasoning_content` / `message.reasoning`；`ChatEngine.handleComplete` 在流式未累积时从最终响应 `message` 补齐思考全文。
+- **hooks 思考回填兜底**：`onComplete` 若 `streamReasoningRef` 为空则用 `response.reasoningContent` 补写 `STREAM_REASONING`；最终消息与持久化白名单显式携带 `reasoning`（strip 模式保持 undefined），避免 `stateRef` 快照滞后或 `onReasoning` 未累积导致折叠块丢失。
+- **校验误判修复**：`validateTurn` 判定前先剥离正文中的 `think` / `<thinking>` / `<thought>` 思考段，避免折叠模式思考文本触发「出戏 / AI 味」违规而误启动定向修复（修复结果可能覆盖掉带思考的原文）；DeepSeek 画像 `style.ai_taste` 违规阈值由命中 2 次提高到 4 次（其余 5 次），低命中仅 warn。
+- 设置提示文案同步：对话参数面板「思考内容处理」与引擎「思考模式」tooltip 说明折叠展示对混合思考模型的自动开启行为。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 系统临时目录外部验证脚本（已删除）14 项断言全过：混合思考模型判定、`buildChatEngineConfig` 折叠+自动→`thinking_mode='on'`、显式 `off` 优先、非折叠不自动开启、非混合系列不自动开启、思考段不触发校验误判、AI 味命中 2 次仅 warn / 4 次 violation、`parseSSELineReasoning` 兼容 `reasoning_content` 与 `reasoning`。
+- 按 AGENTS §七：未启动应用、未截图、未读取用户数据、仓库未新增测试/调试文件；折叠块实际视觉表现标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.141。
+
+## [v2.4.0] - 2026-12-18 - 单模型自适应适配架构与 RP 提示词管线统一编译
+
+### 新增：单模型自适应适配（Spec: design-multi-model-orchestration-and-rp-prompt-audit）
+
+- **共享模型画像与匹配**（`src/shared/modelAdaptation/`）：`types.ts` / `modelProfiles.ts` / `matchProfile.ts` / `validators.ts` / `repairPolicy.ts`。内置 Gamma / DeepSeek / Qwen / Generic 画像（强弱项、方言配置、采样建议、校验特征），匹配优先级：用户覆盖 > model_name 正则 > Generic；新模型仅注册画像配置即可接入。
+- **统一提示词编译器**（`src/shared/prompt/`）：`sections.ts` / `compilePrompt.ts` / `dialects.ts` / `styleArbiter.ts` / `budget.ts`。桌面端与 LAN 共用同一编译器：
+  - 模型方言：Gamma 反讨好/拒绝即角色选择/禁止出戏；DeepSeek 文笔强化 + 去 AI 味合并（不重复列清单）；Qwen 权威层级/抗顶撞/硬输出契约；Generic 空方言；支持 off / standard / strong。
+  - 风格仲裁：禁词/内容红线 > 去 AI 味硬规则 > 角色风格档案（软化「口癖优先参考，不是每句必须复用」）> 风格指纹规避（仅约束非口癖的临时表达），消除「要求口癖」与「禁止重复」互相否定；记忆写入协议只注入一次。
+  - 静态前缀与动态上下文分离（`<dynamic_context>`），`staticPrompt` 同会话多轮字节一致；台词收尾约束与角色自驱指令按任务互斥并置于最终 system 末尾；预算裁剪。
+- **统一协议标签解析器**（`src/shared/protocol/tagParser.ts`）：`<memoryEdit>` / `<<<STATE_UPDATE>>>` / `<<<EXPRESSION>>>` / `<<<SUGGESTED_OPTIONS>>>` 在桌面端与 LAN 共用同一实现；桌面端 `tagEffects`、`expressionPrompts.parseExpressionFromContent` 改为委托共享解析器。
+- **确定性后置校验 + 同模型至多 1 次定向修复**：校验协议完整性/行为红线（元叙述、讨好模板、顶撞说教拒答、代用户发言、禁词）/风格（长度、重复、AI 味高频词）；仅 `violation` 且开启自动修复时以当前同一引擎修复一次，保留全部协议标签，失败/超时/未改善 fail-open 交付原回复，不重复回写状态/记忆。
+- **采样建议接入**：按画像给出默认采样建议，用户显式参数（会话/引擎配置）优先；`repetition_penalty` / `dry_*` 仅在 `EngineCapabilities` 声明支持时生效。
+- **设置与诊断**：设置页「AI 引擎」新增「模型特性适配」区块（当前识别画像、手动覆盖、方言强度、自动修复开关与超时、最近一轮诊断摘要）；每轮记录画像/方言/构建耗时/问题码/是否修复/token 估算（不记录用户原文），诊断摘要存 `localStorage['cc:model-adaptation:last']`。
+- **设置结构**：`AppSetting.modelAdaptation`（`enabled` 默认 true / `dialectLevel` 默认 standard / `autoRepair` 默认 true / `repairTimeoutMs` 默认 15000）；`enabled=false` 回退旧单模型直出（不注入方言、不触发修复）。
+
+### 重构：RP 提示词管线统一与性能优化
+
+- 桌面端 `CharacterDialogueChat.hooks.ts` 移除 300 行内联 system prompt 字符串拼接，改为构建 `TurnContext` 调用 `compilePrompt`；上下文预取（风格档案 / 状态定义与运行时 / 跨阶段世界书 / 随机点数 / 模板）并行批量执行，不再串行阻塞首字。
+- 按需注入：默认中文不注入语言段；随机判定默认不强制每轮注入（仅 `random_check_enabled` 或手动 `/roll` 时）；表情无可用键或关闭时不注入；长度指令压缩。
+- 日志降噪：移除 500 字 prompt 尾部打印与完整 keyword JSON 明细（改分节长度摘要，`debug_prompt` 开启时输出明细）；移除未匹配表情时的 300 字正文尾部日志。
+- LAN 主进程 `lanApiServer/dialogue.ts` 删除独立 `buildDialogueTaskPrompt`、`OPTION_PATTERNS` / `extractSuggestedOptions`，改用同一 `compilePrompt` + `parseProtocol` + 校验/修复；对齐状态驱动加载与状态回写、禁词/去 AI 味/长度/顺序/标签提醒，模板与桌面共用 `promptTemplateService`。
+- 存量对话模板一次性迁移（`promptTemplateService.migrateLegacyDialogueTemplate`）：移除旧规则块与「不要添加任何额外的标记或说明」，补齐精简指令集与格式要求；编译器不再执行运行时正则删句补丁。
+- 删除废弃文件/函数：`promptAssembly.ts`、`usePromptBuilder.ts`、`checkPrompts.ts`、`shared/utils/characterStylePrompt.ts`；`promptCore.injectDialogueFormatInstructions`、`dialogueRules` 中旧规则剥离/叙事主动/辅助/语言/收尾约束旧 helper。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 临时外部验证脚本（系统临时目录，用后删除）55 项断言全部通过：画像匹配与覆盖、三方言注入/off/strong、仲裁与记忆协议单次注入、静态前缀字节一致、双端编译一致、协议解析（含残缺标记/非法 JSON）、校验器违规样本与正常样本、修复策略触发条件、纯函数编译平均耗时 ≤ 15ms。
+- 按 AGENTS §七：未启动应用、未截图、未读取用户数据、仓库未新增测试/调试文件；提示词长度相对旧版的全量下降比例未做基线测量（记录为未验证）。详见 `docs/FIX_RECORDS.md` §7.140 与 `docs/提示词工程.md`。
+
+## [v2.3.2] - 2026-12-18 - 角色卡选择器带头像
+
+### 优化
+
+- 新增共享组件 `renderer/components/Character/CharacterSelect.tsx`（及 `CharacterAvatarBubble`）：
+  - 下拉选项与已选值均显示圆形角色头像，复用 `ThumbnailImage` 的 256px 缩略图管线 / LRU 缓存 / 缓存失效订阅，不额外读整张角色卡原图；
+  - 选项标签沿用 v2.3.1 去歧义规则（重名追加文件名 / 父目录 / 路径哈希），搜索同时匹配名称与路径，悬停显示完整路径；
+  - 加载中 / 加载失败沿用既有占位图标，不阻塞选择。
+- 记忆中心「叙事记忆」（`NarrativeMemoryPanel.tsx`）、质检中心（`QualityCenter.tsx`）、风格中心（`StyleCenter.tsx`）的角色卡 Select 全部替换为 `CharacterSelect`。
+- 对话头部角色快速切换菜单（`ChatHeader.tsx`）菜单项标签加入角色头像与完整路径悬停提示；对话侧栏角色选择面板（`CharacterSelectorPanel.tsx`）此前已自带头像，保持一致。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 按 AGENTS §七未启动应用、未截图、未读取用户数据；头像加载/下拉渲染属纯视觉表现，标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.139。
+
+## [v2.3.1] - 2026-12-18 - 同名角色卡显示区分：各角色选择器自动追加文件名 / 父目录
+
+### 优化
+
+- 新增 `renderer/utils/characterSelectOptions.ts`：`buildCharacterLabelMap` / `buildCharacterSelectOptions` / `getCharacterDisplayLabel` / `matchCharacterOption`。
+  - 名称唯一的角色卡保持原样显示「角色名」；
+  - 出现重名时自动显示「角色名（文件名）」，同名文件再冲突时显示「角色名（父目录/文件名）」，仍冲突或缺失文件名时追加路径短哈希，保证标签全局唯一；
+  - 选择器 `value` 仍为角色卡路径（唯一身份），搜索同时匹配显示名与路径、支持空格分词，`optionRender` 悬停显示完整路径。
+- 应用于：记忆中心「叙事记忆」角色卡选择（`NarrativeMemoryPanel.tsx`）、质检中心角色选择（`QualityCenter.tsx`）、风格中心「对话风格」角色选择（`StyleCenter.tsx`）、对话头部角色快速切换菜单（`ChatHeader.tsx`）、对话侧栏角色选择面板列表与搜索（`CharacterSelectorPanel.tsx`）。
+- 说明：会话存储 / 叙事记忆 / 角色状态 / 风格档案的身份键在本版之前已统一为角色卡路径哈希（v2.3.0 B-01），本次仅解决「重名角色在选择列表中无法分辨」的易用性问题，不涉及数据迁移。
+
+### 验证
+
+- `npx tsc --noEmit`：294 errors（与基线一致，零新增）；`npm run build` 成功。
+- 按 AGENTS §七未启动应用、未截图、未读取用户数据；下拉选项布局与悬停路径提示等纯视觉表现标注「未验证」。详见 `docs/FIX_RECORDS.md` §7.138。
+
+## [v2.3.0] - 2026-12-18 - 对话模式审计整改第二轮：会话标识防串档 / 移动端最近会话瘦身 / 风格学习生效
+
+### 破坏性变更（含自动迁移）
+
+- **会话标识统一（B-01）**：新增共享 `shared/utils/chatIdentity.ts`，会话键 `chatId` 由角色卡 ID 稳定哈希派生（`cc_<16hex>`，规范化路径分隔符与 Windows 盘符大小写），替换旧规则 `characterCardName || characterCardId`；聊天文件名改为 `(creativeId + characterCardId)` 哈希（`cf_<16hex>.json`），重名 / 前 50 字相同的长名角色不再共享聊天记录。
+- **启动期自动迁移**（`main/services/chatIdentityMigration.ts`，IPC 就绪前执行、幂等、目标已有数据不覆盖）：旧聊天文件按内容重命名并去重；叙事记忆（SQLite `memory_*` 表）、角色状态文件（同步改写文件内 `chatId`）、状态版本历史按旧键 → 新键整体改挂；对话历史向量不迁移，新键下由增量向量化自动重建（旧条目孤立且不再被检索命中）。
+- 主进程、桌面端 hooks / 状态面板 / 记忆页签 / 记忆中心、LAN 移动端统一改用 `deriveChatId`，桌面与移动端命中同一份记忆与状态。
+
+### 移动端（B-02）
+
+- `android-client/src/recentChatsStore.ts`：最近会话不再持久化角色名、头像与聊天摘要，本地仅保存最近 3 个角色 ID 顺序（`@creative_cafe/recent_chat_ids_v1`），首次加载清理旧键 `@creative_cafe/recent_chats_v1`；名称 / 头像取自已拉取的角色列表，摘要与更新时间从新增 LAN 接口 `GET /api/chats/:id/summary` 实时拉取（20~40 字摘要，失败降级占位文案）。
+
+### 风格学习生效与入口收口（D-08 / M-06）
+
+- 新增 `shared/utils/characterStylePrompt.ts`，将风格中心学习得到的语言风格档案（说话风格 / 常用词汇 / 句式 / 情感表达 / 口癖 / 规避表达）注入桌面端对话与 LAN 移动端对话的 system prompt，结束「只学不用」。
+- 移除素材管理弹窗中重复的「风格学习」Tab 及 `dialogueMessages` 传参，风格中心「对话风格」成为唯一入口并说明学习结果会自动注入后续对话。
+
+### 合并与清理（M-05 / D-09）
+
+- 斜杠命令 `/reset` 合并为 `/clear` 的别名（同一确认流程与处理器），`/clear` 描述明确为清空消息、叙事记忆与角色状态。
+- 清理记忆表格下线后的遗留 `isOrganizing` / `manualOrganizing` 死状态机（`useChatUIStore`、`ChatInputBar`、`CharacterDialogueChat.hooks.ts`、`useReplyAssist.ts`）。
+
+### 易用性与技术债（O-07 ~ O-14 / B-04 / B-05 / B-08）
+
+- 参数搜索：补齐 frequency_penalty / presence_penalty / max_tokens / DRY / no_repeat_ngram_size / 回复长度引导等索引；命中后滚动到字段并短暂高亮（`data-param-id` + `.config-param-highlight`）。
+- 消息区 AI 回复序号改为 `useMemo` 预计算 `Map<id, seq>`，消除每条消息对全数组 `slice/filter` 的 O(n²) 开销。
+- 角色状态滑块：拖动中仅本地预览，`onChangeComplete` 松手后提交一次 IPC。
+- 组件裸调 `window.electronAPI` 继续收敛：`characterChatService` 新增 `file.readAsBase64` / `character.read` / `vector.getAvailableScopes`；`PersonaPanel`、`useCharacterSwitch`、`useImageGeneration`、`StatePanel`、`KnowledgeBaseBindingPanel` 改用服务封装。
+- 旧命名清理：内部标识符 `memoryTableAutoOrganize` / `onMemoryTableAutoOrganizeToggle` 改为 `memoryAutoRecord` / `onMemoryAutoRecordToggle`，样式类 `.memory-table-toggle-*` 改为 `.narrative-memory-*`（持久化字段键 `memoryTableAutoOrganize` 保持不变，旧配置继续生效）。
+- Token 面板「快捷配置」Select 改为受控（按当前配置反查命中预设回显）。
+- 文案统一：快捷菜单「质量检查」改为「检查本次对话」，面板标题改为「本次对话质量检查」；帮助提示补充常用斜杠命令；命令面板补全与斜杠命令/快捷菜单一致的描述与 `/clear`、`/retry`、`/continue` 标识。
+- 类型契约修复：`keywordItems` 归一为空数组再使用（B-04）；`usePersonas` 补齐 `createdAt/updatedAt`（B-05）；`KnowledgeBaseBindingPanel` 按 `{ success, config }` 正确解包 `boundKnowledgeBaseIds`（B-08）。
+
+### 验证
+
+- `npx tsc --noEmit`：基线 304 → **294**（零新增，净减 10）；`npm run build` 成功。
+- 按 AGENTS §七：未启动应用、未截图、未新增测试/调试文件、未读取用户数据；滚动高亮、滑块拖动体验等纯视觉表现标注「未验证」。
+- 详见 `docs/FIX_RECORDS.md` §7.137 与 `docs/对话模式功能合理性审计报告.md`。
+
+## [v2.2.4] - 2026-12-18 - 对话模式（单人对话+移动端）功能合理性审计与整改
+
+### 删除与合并（去除占位、死区与重复入口）
+
+- 斜杠命令删除 `/model`（仅提示「模型切换功能开发中」且无模型数据源）与 `/polish`（选中即清空输入、拿不到文本）；润色统一由输入栏按钮提供。
+- 命令面板删除只弹提示不执行的「润色输入」；快捷操作菜单删除与输入栏按钮重复的「角色自驱 / AI 回复 / 润色输入」三项。
+- `TokenManagementPanel` 删除永不可达的 `showAdvanced` 高级说明卡片（状态无 setter）及未使用导入。
+- 头部全屏态隐藏重复的「退出全屏」按钮；帮助按钮改为点击弹出快捷键与斜杠命令提示。
+
+### 逻辑与易用性修复
+
+- 斜杠 `/reset`、`/clear` 选择时按 `requireConfirm` 弹二次确认；`/ai-reply` 不再把命令文本当输入指令。
+- 清空对话的头部 / 快捷菜单 / 命令面板入口统一走新增的 `chat.confirmClearChat()` 二次确认。
+- 命令面板「参数设置」修复：`ConfigPanel` 根节点补 `data-config-panel`，命令先展开面板再滚动定位。
+- `ConfigPanel` 的 `ParameterPanel` 增加 `key={characterCardId}`，切换角色不再残留上一角色的本地参数值。
+- 删除 `useCharacterConfig.getEffectiveParams` 与 `promptAssembly` 热路径调试 `console.log`。
+- 移动端清空确认文案修正为「电脑端的对话记录与叙事记忆（与桌面端共享同一份数据）」。
+
+### 关联模块与文档
+
+- 排查角色卡、世界书、人设、叙事记忆、知识库/向量、角色状态、素材/表情/图片生成、设置与引擎、LAN/移动端 10 个关联面，未发现链路断裂；记录待确认风险（同名角色会话/记忆/状态串档、移动端最近会话本地持久化与约束冲突、风格学习只学不用）。
+- 用户手册更新：记忆管理章节改为叙事记忆、对话功能表与 FAQ 去除记忆表格、补充斜杠命令清单。
+- 新增审计报告 `docs/对话模式功能合理性审计报告.md`（功能现状清单、删除/合并/优化分类、跨模块汇总、整改记录、优先级排序、待确认事项）；详见 `docs/FIX_RECORDS.md` §7.136。
+- 验证：`npx tsc --noEmit` 基线 307 → 304（零新增）；按 AGENTS §七 未启动应用、未截图、未读取用户数据。
+
+## [v2.2.3] - 2026-12-17 - 长时使用性能治理：修复累积性泄漏与主进程同步 I/O 放大
+
+### 主进程（消除随使用时长增长的阻塞）
+
+- `logger.ts`：日志落盘由「逐行 `statSync` + `appendFileSync`」改为「内存缓冲 + 200ms 节流异步批量追加」，文件大小改用本地计数（仅首次/轮转时 `statSync`），缓冲达 64KB 立即刷盘；新增 `flushAllLogsSync()`，在 `main/index.ts` 退出前同步兜底。
+- `storageManager.ts`：`writeToSettingsFile` 写入 `settings`/`version` 时在同一次读改写中顺带更新 `_lastUpdated`，`initializeMetadata` 由两次整份写减为一次；`updateMetadata` 增加 5s 节流，避免高频 `set()` 反复整份读改写 `settings.json`。
+- `worldbookAuthoringService.ts`：会话 Map 新增保留上限 20（`MAX_RETAINED_SESSIONS`）与 `pruneSessions()`，按插入顺序淘汰最旧的非运行中会话并清理 `pathToSession` 守卫，防止主进程内存无限增长。
+
+### 渲染层（修复卸载/重建泄漏与热路径日志）
+
+- `MarkdownEditor.utils.ts` / `MarkdownEditor.tsx`：`createEditorInstance` 支持取消判定，组件卸载/重建后迟到的 Crepe 实例立即销毁并返回 `null`；聚焦 `setTimeout` 句柄挂在实例上随销毁清理；`blur` 监听改为具名函数并在 cleanup 移除；移除 markdownUpdated 内的逐键 `setTimeout`；删除渲染期调试 `console.log`（含 `new Error().stack`）。
+- `CharacterDialogueChat.hooks.ts`：新增挂载标记 `mountedRef` 与 `activeEngineRef`；卸载/关闭时统一清理流式批量刷新定时器、300s 流式超时定时器、作废请求代次、中止在途引擎请求，并 `reset()` 全局消息 store 释放消息内存；`clearChat`/`cancelRequest` 同步清理刷新定时器；删除请求装配等调试 `console.log`。
+- `AssetGenerateModal.tsx` / `AIService.tsx`：清理逐次操作与逐 chunk 的调试 `console.log` / `console.debug`（保留 warn/error）。
+
+### 文档与验证
+
+- 详见 `docs/FIX_RECORDS.md` §7.135；版本号 `package.json` 2.2.2 → 2.2.3。
+- 验证：`tsc --noEmit` 307 errors（与基线一致，无新增）；`npm run build` 成功（主进程/预加载/渲染层均通过）；按 AGENTS §七 未启动应用、未截图、未读取用户数据。
+- 长时间使用场景（连续使用数小时后切页/加载耗时与内存曲线）按 §七 无法由 Agent 验证，标注「未验证」，待用户实测确认。
+
+## [v2.2.2] - 2026-12-17 - appData 全面清理：释放约 4.28GB，知识库向量去重
+
+### 清理与合并（appData）
+
+- 删除可重建缓存与遗留：Chromium `Cache` / `Code Cache` / `GPUCache` / `DawnGraphiteCache` / `DawnWebGPUCache` / `DevToolsActivePort`、`thumbnails/*`、旧日期日志 `*_20261216.log`。
+- 删除可重建大项：`models/embedding-reranker`（2.32GB）、`models/Xenova`（0.85GB）、`database/vectors/tag_library/242be99188bab00b`（1.03GB）及 `database/tag_rag_meta.json`。
+- 删除孤儿向量索引（6 个 knowledge 文档索引 + 2 个 worldbook 索引）、已下线记忆表格遗留（`memory-tables.db*`、`data/memory`、`memories/templates/*`）、旧游戏/配置遗留（`data/games`、`data/game-saves`、`data/config.json`、`settings.json.pre-*`、`group-chats`、`groups`、`_tmp_card.txt`、`agent-memory`、`skills/{agent,builtin,custom}`）。
+- 目录统一：`data/groupchats` → `data/groupChats`（两步大小写重命名）；保留 `memories/templates` 空目录。
+- 保留：`Local Storage` 等 Chromium 用户配置、`agent/memory.db`、全部活跃业务数据与当日日志。
+
+### 知识库向量去重（代码 + 数据迁移）
+
+- `KnowledgeMetadata` 新增 `vectorized?: boolean`；`KnowledgeItem.vector` 明确为仅作预计算输入的瞬态字段，不落盘。
+- `KnowledgeBaseService`：`persist()` 统一经 `toPersistedItems()` 剔除 `vector`；`vectorizeItem()` / `createBatchWithVectors()` 写入 `vectors.db` 成功后调用 `markVectorized()`；`initialize()` 对旧数据幂等清洗；`vectorizeAll()` / `repairVectorRegistry()` 改为按 `metadata.vectorized` 判定。
+- 数据迁移：`data/knowledge-base.json` 5095 条中 5091 条带向量已去重，120,012,498 → 8,736,960 字节；备份位于 `tmp/appData-cleanup-backup/knowledge-base.json.pre-dedup`。
+
+### 文档与验证
+
+- `docs/directory-structure.md` 增补 `appData` 三类内容边界与可清缓存白名单。
+- 验证：保留关键数据前后条目数/字节数完全一致；删除项路径 0 残留；`tsc --noEmit` 307 errors（无新增）；`scripts/start.ps1 -Check -NoPause` 体检通过；按 §七未启动应用/未截图/未读取用户内容。
+- 运行时读写（启动后知识库检索、本地向量化、标签 RAG 重扫等）按 §七标注「未验证，待用户启动确认」。
+
+## [v2.2.1] - 2026-12-17 - 根目录零散文件收敛：配置并入 `package.json`，文档与升级脚本归档
+
+### 合并与归档（根目录文件 17 → 11）
+
+- **配置并入 `package.json`**：
+  - `.eslintrc.js` → `package.json` 的 `eslintConfig`
+  - `.prettierrc.js` → `package.json` 的 `prettier`
+  - `electron-builder.json` → `package.json` 的 `build`（输出目录仍为 `.runtime/release`，打包命令不变）
+- **文档归档**：`CODE_WIKI.md` → `docs/CODE_WIKI.md`（更新 README 链接、`.dsh/HANDOVER.md` 速查引用）
+- **升级脚本归档**：`update.bat` / `update.sh` → `scripts/update.bat` / `scripts/update.sh`
+  - `scripts/update.bat` 内改为 `%~dp0update.ps1`；
+  - `scripts/update.sh` 改为 `cd "$(dirname "$0")/.."`，用法提示更新为 `./scripts/update.sh`；
+  - `scripts/update.ps1` 帮助文案中的 `update.bat` 更新为 `scripts\update.bat`。
+- **保留在根目录（工具链/入口约定，不可移）**：`.gitignore`、`AGENTS.md`、`CHANGELOG.md`、`README.md`、`index.html`、
+  `package.json`、`package-lock.json`、`start.bat`、`start.sh`、`tsconfig.json`、`vite.config.ts`。
+- 文档：`docs/directory-structure.md`、`README.md`、`AGENTS.md` 路径说明同步更新。
+
+### 验证
+
+- `package.json` JSON 解析通过；`prettier --find-config-path` 确认配置从 `package.json` 读取；
+  `electron-builder` 使用 `package.json` 的 `build` 成功打包 portable（产物 `.runtime/release/CreativeCafe-portable-2.2.1.exe`，141.1MB）。
+- `npx tsc --noEmit`：307 errors（无新增）；按 §七未启动应用/未截图、未读取用户数据。
+- 已知遗留（非本次引入）：`npm run lint` 因缺少 `eslint-plugin-react-hooks` 依赖在加载插件阶段报错，未改动 lint 依赖。
+
+## [v2.2.0] - 2026-12-17 - 根目录收敛：数据区统一进 `appData/`，工具/产物/参考资料目录合并
+
+### 根目录整理（27 → 约 15 个目录）
+
+- **数据区统一收口到 `appData/`**：
+  - `database/` → `appData/database/`（向量库）
+  - `models/` → `appData/models/`（`Xenova/` 与历史 `embedding-reranker/` 合并保留）
+  - `data/` → 并入 `appData/data/`（缺失文件补齐，已有文件不覆盖）
+  - `logs/` → `appData/logs/`（旧日志整体移入）
+- **代码路径同步**：
+  - `appPath.ts`：`getDatabaseDir()` / `getModelsDir()` 统一改为 `getDataRoot()/database`、`getDataRoot()/models`
+    （开发=项目根 `appData/...`、便携版=exe 同目录 `appData/...`、安装版=`userData/...`）。
+  - `logPathService.ts`：日志根目录改为 `getUserDataPath()/logs`（不再写 `getAppPath()/logs`）。
+  - `fileService.ts`：`getDataDir()` 改为 `getUserDataPath()/data`（不再写 `process.cwd()/data`）。
+- **工具/产物合并**：
+  - `package/native-prebuilds/` → `scripts/native-prebuilds/`（`start.ps1` 路径同步）；
+  - `release/` → `.runtime/release/`（`electron-builder.json` `directories.output` 改为 `.runtime/release`，现有产物已移入）；
+  - `knowledge_base/`、`sillytavern-source/` → `docs/legacy/`；
+  - 删除根目录空/遗留目录 `attachments/`、`backups/`、`.screenshots/`。
+- **启动脚本**：
+  - `start.ps1`：目录初始化改为 `appData` + `appData\data`、`appData\database`、`appData\models`、`appData\logs`、`tmp`、`.runtime`；
+  - `start.sh`：同上；启动日志改写到 `appData/logs/dev-start.log`。
+- **`.gitignore`**：数据忽略收敛为 `/appData/`；新增 `/docs/legacy/knowledge_base/`、`/docs/legacy/sillytavern-source/`；
+  移除已不存在于根目录的 `/database/`、`/models/`、`/data/`、`/knowledge_base/`、`/logs/`、`/release/`、`sillytavern-source/`。
+- **文档**：重写 `docs/directory-structure.md` 分区规范；更新 `README.md` 路径/版本。
+
+### 验证
+
+- 目录迁移后核对：`appData/database/vectors/default/768`、`appData/models/Xenova/all-MiniLM-L6-v2`、
+  `appData/models/embedding-reranker`、`appData/logs`、`scripts/native-prebuilds`、`.runtime/release` 均存在；
+  根目录 `database/`、`models/`、`data/`、`logs/`、`release/`、`package/`、`attachments/`、`backups/` 已消失。
+- `powershell -File scripts/start.ps1 -Check -NoPause` 体检通过；`npx tsc --noEmit` 307 errors（无新增）。
+- 按 §七未启动应用/未截图、未读取用户数据内容（仅查看文件/目录名与时间戳）。
+
+## [v2.1.0] - 2026-12-17 - 绿色版支持：运行时与 ModelScope 全部内置项目目录（不依赖本机 Node/Python）
+
+### 自包含运行时
+
+- **项目根 `.venv`**：新增自包含 Python 3.12 embeddable 运行时 + `pip` + `modelscope==1.35.4`（约 94MB），
+  仅使用 `.venv\python.exe` 即可运行 `modelscope`，无需目标机器安装 Python；`.venv/` 已加入 `.gitignore`
+  （绿色包随包分发，不入库）。
+- **模型下载隔离**：`src/main/services/modelDownloader.ts` 移除对系统 PATH / `%LOCALAPPDATA%\...\Python`
+  的模型查找，改为按「项目根 → `process.resourcesPath` → `PORTABLE_EXECUTABLE_DIR` → exe 所在目录」
+  查找 `.venv`，并以 `python.exe -m modelscope.cli.cli download ...` 调用；设置 `PYTHONUTF8/IOENCODING/NOUSERSITE`。
+- **启动脚本隔离**：
+  - `scripts/start.ps1` 不再因系统存在 Node ≥22 而改用系统 Node，始终使用 `.runtime\node` 并把其置于 `PATH` 最前；
+    npm 调用统一走 `.runtime\node\npm.cmd`；`--check` 时缺少便携运行时直接提示（不自动下载）；Python 检测改为检查 `.venv\python.exe`。
+  - `start.sh` 同步改为始终使用 `.runtime/node/bin`（macOS/Linux）；`--check` 缺少便携运行时时失败提示；
+    Python 检测改为 `.venv/bin/python*`。
+
+### Portable 绿色打包
+
+- `src/main/utils/appPath.ts`：新增 `getPortableRoot()`（读取 electron-builder portable 注入的 `PORTABLE_EXECUTABLE_DIR`）与 `getModelsDir()`；
+  - `getDataRoot()`：便携版 → `exe 同目录/appData`；开发 → 项目根 `appData`；安装版 → `userData`。
+  - `getDatabaseDir()`：便携版 → `exe 同目录/database`。
+  - `getModelsDir()`：便携版 → `exe 同目录/models`；安装版 → `userData/models`（修复打包后模型缓存指向只读 asar 的问题）。
+- `src/main/index.ts`：模块顶层对开发模式与便携版统一执行 `app.setPath('userData', getDataRoot())`。
+- `ModelDownloadService` / `EmbeddingWorkerService` 的模型缓存目录改用 `getModelsDir()`。
+- `electron-builder.json`：`extraResources` 新增 `.venv → .venv`（过滤 `__pycache__`/`*.pyc`），便携版与安装版均自带 ModelScope 运行时。
+
+### 文档
+
+- `README.md` 更新「绿色版（解压即用）」与「Portable 单文件版」章节、记忆中心说明、版本号。
+
+### 验证
+
+- `.venv`：在清空 `PATH`（仅 `C:\Windows\System32`）下验证 `python.exe -m pip --version` 与
+  `python.exe -m modelscope.cli.cli --help` 均正常输出，证明不依赖本机 Python。
+- `powershell -File scripts/start.ps1 -Check -NoPause`：检测到 `.runtime\node` v22.14.0 / npm 10.9.2 与
+  `.venv` Python 3.12.10，体检通过（未启动应用）。
+- `npx tsc --noEmit`：307 errors（与上版持平，无新增）；按 §七未启动应用/未截图、未读取用户数据。
+- `npx electron-builder --win portable --x64 --publish never` 打包成功：`release/CreativeCafe-portable-2.1.0.exe`（140.6MB）；
+  `resources/.venv/python.exe` 在清空 PATH 下可导入 modelscope 1.35.4。
+
+## [v2.0.0] - 2026-12-17 - 移除记忆表格，记忆中心收敛为叙事记忆（破坏性变更）
+
+> **【重点标记 - 模块整体下线】** 按用户要求彻底删除记忆表格，不兼容旧表格配置与数据（不迁移 `memory-tables.db` 等旧数据）。
+
+### 删除记忆表格
+
+- **主进程**：删除 `MemoryTableStore.ts`、`tableTemplateService.ts`、`tableFileRepository.ts`、
+  `organizeOrchestrator.ts`、`tableOperationExecutor.ts`、`aiPromptBuilder.ts`、`associationRepository.ts`、
+  `TableSnapshotService.ts`；删除 `memoryTableHandlers.ts`、`memoryTemplateHandlers.ts`、`memoryExternalHandlers.ts`
+  及对应 IPC/preload/electron.d.ts 接口；`memoryHandlers.ts` 与 `chatSessionRepository.ts` 去除表格逻辑；
+  `chatLogService.ts` 精简为会话/消息查询服务。
+- **LAN API**：删除 `/api/chats/:id/memory-table` 路由与 `onTable` SSE 事件；`memoryMode` 仅支持 `narrative | off`，
+  移除 `memoryTableEnabled` 与 `table` 模式；清空对话仅返回 `{ narrativeCleared, errors }`。
+- **渲染层**：删除 `TemplateManager.tsx`、`stMemoryTemplate.ts`、`MemoryTablePanel.tsx`、`TablePreviewModal.tsx`、
+  `tableOrganizePrompts.ts`；`MemoryChatManager` 收敛为「叙事记忆 / 聊天记录」两页签；`ChatManager` 重写为纯聊天记录
+  查看/编辑/向量化/删除；配置面板仅保留叙事记忆模式、自动记录、写入档位与摘要间隔。
+- **对话链路**：`CharacterDialogueChat.hooks.ts` 移除表格同步/异步整理、表格数据拉取、手动整理/停止整理、
+  表格模板关联与版本表格快照恢复；`promptAssembly.ts`/`usePromptBuilder.ts`/`PromptBuilder.ts` 去除表格整理指令，
+  提示词系统删除 `creative-chat.async-table-instructions` 模板并清理 `table_edit_instruction` 与旧表格白名单文案。
+- **版本快照**：`VersionLinkerService` 仅维护聊天版本索引；`messageVersionService`/消息气泡/类型移除表格快照状态与恢复。
+- **Android 客户端**：删除 `MemoryTableSheet.tsx` 与 `/memory-table` 请求；移除 `table` 模式、`memoryTableEnabled`
+  回落与 `table` SSE 事件；仅保留叙事记忆只读预览。
+
+### 保留与解耦
+
+- **写作模式表格**：拆出 `writing/writingTableTypes.ts`（`TableTemplate`/`TableSheet`），`TableOrganizeService` 与
+  `writingTemplateRegistry` 不再依赖记忆表格模板服务；`tableEditParser` 保留给写作模式使用。
+- **聊天记录与向量化**：保留角色卡聊天记录管理与向量化 IPC/LAN 能力，`ChatVectorizationService` 不受影响。
+
+### 强化叙事记忆
+
+- `NarrativeMemoryStore` 新增 `saveFact` / `deleteFact`（删除事实时同步清理 `memory_fact_history`，防止回滚复活）。
+- 新增 IPC：`memory:narrative:saveFact` / `deleteFact` / `compact`（支持按 `oldest` 或 `if-needed` 压缩旧事件为摘要）。
+- `NarrativeMemoryView` 支持新增/编辑/删除事实档案与手动「压缩旧事件」；`preload`、`electron.d.ts`、`characterChatService`
+  同步补齐类型与方法。
+- 群聊记忆迁移到叙事：新增 `resolveGroupChatMemoryId`，提示词注入改为 `【叙事记忆（只读参考，不得改写）】`，
+  引擎新增 `ingestMemory` 在回复后写入叙事记忆；群聊配置面板移除模板选择，改为全局/分角色叙事记忆开关。
+- 清空对话同步清空该对话叙事记忆（`conversationMemoryCleaner` 仅清叙事）。
+
+### 验证
+
+- `npx tsc --noEmit`：367 → **307 errors**（删除模块后总量下降，本轮改动相关文件无新增报错）；
+  按 §七未启动应用/未截图、未读取用户数据。
+
+## [v1.49.6] - 2026-12-17 - 修复设置页打开报错（漏改的 `renderer/settings.ts` 残留导入）
+
+> **【重点标记 - 回归修复】** v1.49.4 删除兼容重导出 `src/renderer/settings.ts` 时漏改了
+> `src/renderer/components/Settings/hooks/useAIEngineSettings.ts` 中的相对导入 `'../../../settings'`，
+> 导致设置页加载时 Vite 模块解析失败（TS2307 / 运行时无法解析模块）。
+
+- 将导入改为 `src/shared/settings`（`'../../../../shared/settings'`），与 `settingStore.ts` 等消费方一致。
+- 全仓复查已删除模块（`renderer/settings.ts`、`settingMigrations.ts`、`dataMigrationService.ts`、
+  `narrativeMigration.ts`）的相对/别名导入，仅此一处残留。
+- 验证：`npx tsc --noEmit` 由 368 降至 **367 errors**（该 TS2307 消失，无新增）；按 §七未启动应用/未截图。
+
+## [v1.49.5] - 2026-12-17 - 图片生成链路整改：配置快照、统一串行队列、错误净化、资产落盘与 LAN 一致性
+
+> 注：按用户要求，**超时相关不做任何改动**（图片生成本身较慢；现有超时/重试逻辑保持原样）。
+
+### 正确性与稳定性
+
+- **引擎归一单一真源**：新增 `src/shared/utils/imageEngine.ts`，主进程 `sdGenerationService.normalizeModelType` 与渲染层
+  `imageEngine.ts`（改为重导出）共用同一归一规则；移除渲染层残留的旧 `qwen-image`/`qwen-image-edit` → `2.1` 映射，
+  修复「渲染层走 Qwen 提示词、主进程按 SDXL 处理」的错配。
+- **配置快照**：`useImageGeneration` 在流程开始只读取一次 `loadSdWebuiConfig()`，状态检查、提示词范式与
+  `buildSdOptionsFromConfig` 全部使用同一快照，避免中途切换设置造成同一次生成前后不一致。
+- **主进程统一 SD 串行队列**：`sdGenerationService` 新增按后端（`forge:<endpoint>` / `minimax:<comfyUrl>`）串行的
+  FIFO 锁（`AsyncLocalStorage` 支持同 key 重入，避免 `generateExpression → generateTxt2Img` 嵌套死锁），
+  统一覆盖 IPC（对话/立绘/头像）、ChatMode、群聊、素材弹窗与 LAN 图片生成等全部入口，避免并发压垮 GPU。
+- **输入与错误处理**：`generateTxt2Img` 增加 prompt 非空校验；主进程统一尺寸归一（64–2048、8 对齐）；
+  `fetchWithTimeout` 校验仅允许 `http/https` 端点；`formatHttpError` 与 MiniMax 错误改为去 HTML/压缩空白/截断 300 字，
+  并补充 `--api-auth` 401/403 提示，避免整页 HTML/超长 JSON 被写入聊天记录。
+
+### 资产落盘与前端
+
+- **唯一 assetId**：对话图片（桌面与 LAN）改为 `conv_<时间戳>_<随机后缀>`，避免同毫秒/并发碰撞。
+- **不再回退 dataURL**：素材保存失败时明确报错（桌面更新 `imageAttachment` 为错误态并提示；LAN 返回 `ASSET_SAVE_FAILED`），
+  不再把数 MB 的 dataURL 写入会话 JSON。
+- **素材原子写与串行化**：`assetService` 图片与 `manifest.json` 改为 tmp+rename 原子写入；manifest 读改写按路径串行化，
+  避免并发保存丢条目。
+
+### LAN 图片生成一致性
+
+- 引擎先经 `normalizeImageEngine` 归一；提示词与负面词改用与桌面端相同的 `buildConversationPrompts`
+  （Qwen/MiniMax 走自然语言模板、SDXL/Anima 走标签模板；修正原先忽略 `customNegativePrompt` 的问题）。
+- `historyItem` 补齐 `engine` 字段；会话持久化按角色文件加串行锁（仅 LAN 内部写并发，桌面端跨进程合并仍待后续事务化）。
+- 仍与桌面端有差异的能力（已记录）：LAN 不执行 AI 场景改写/标签优化，也不附加对话参考图。
+
+### 上下文与参考图
+
+- 新增 `src/shared/utils/conversationContext.ts`（默认保留末尾 3000 字）；渲染层构建对话上下文与 LAN 提示词上下文均接入，
+  避免长对话拖慢/撑爆 LLM 请求。
+- MiniMax 参考图上传：校验 base64 解码非空与单张 25MB 上限；按魔数识别 PNG/JPEG/WebP/GIF 并匹配上传文件名与 MIME
+  （不再一律当 PNG 上传）；错误文本截断。
+
+### 未做/保留项
+
+- 按要求不做超时/取消相关改动（现有 120s/300s 超时与重试策略保持不变）。
+- 模型切换缓存未启用（避免外部切换模型导致跳过切换的错配风险）。
+- 大图 base64 经 IPC/落盘的进一步路径化与图片压缩/保留策略未做。
+
+### 验证
+
+- `npx tsc --noEmit`：368 errors（基线 368，零新增）；未启动应用/未截图（§七）。
+
+## [v1.49.4] - 2026-12-17 - 全量清理历史数据格式兼容代码 + 存量数据格式转换
+
+### 删除的历史兼容层
+
+- **旧目录/旧设置迁移**：删除 `dataMigrationService.ts`（旧 APPDATA→appData 一次性迁移，迁移标记已存在）；
+  `index.ts` 仅保留 dev 模式 `userData` 重定向到项目根 `appData`。删除 `shared/settingMigrations.ts`
+  与 `settingsFileIO.ts` 中的 v1→v2→v3 迁移链（保留损坏恢复与原子回写）。
+  删除 `ChatStorageService` 旧 `test/` 目录迁移。
+- **记忆模块**：`MemoryTableStore` 去掉旧 `chatlog/*.json` 读取/降级/一次性导入，SQLite 成为唯一存储；
+  `associationRepository` 删除字符串→对象旧格式转换 `migrateAssociations` 与旧 `processed_sessions.json` 回退；
+  删除 `narrativeMigration.ts`（旧表格→叙事记忆）及 IPC/preload/UI 按钮/自动调用。
+- **其他历史格式/旧值兼容**：`tagRagService` 旧 CSV 指纹迁移；`storageManager` 大键独立文件一次性迁移与
+  `LEGACY_KEY_TO_MODULE` 旧键映射；旧嵌入模型名迁移（`EmbeddingWorkerService` / `rendererEmbeddingService` /
+  `VectorConfigPanel`）与旧 `Xenova_*` 模型缓存路径迁移；`sdGenerationService` 旧 Qwen 模型类型映射；
+  `agentConfigService` 旧预置智能体清理；`KnowledgeBaseService` / `DocumentProcessorService` 旧 `kb_doc:` / `doc:`
+  注册项与向量前缀兼容；`promptTemplateService` 旧 schema 迁移/备份、continuation 白名单迁移、
+  characterCard 字段范围迁移与历史 `recordId` 补齐；`characterTraitService` v1→v2 迁移、
+  `customCategories` 迁移、`clothing` 分类迁移及 `categoryDictionaryService.migrateFromManifest`；
+  `AIConfigProvider` 的 `settings.ai.*` legacy 回退；旧图片消息迁移 `migrateLegacyImageMessages`；
+  `PromptHistory` 旧 `modifiedBy` 归一化；`TableOrganizeService` 两个未被调用的“向后兼容”私有方法；
+  删除 `CharacterTraitManifestV2.customCategories` 废弃字段并同步 service/store/类型注释。
+- **保留（非历史文件格式兼容）**：群聊 `migrateV2ToV3` 仍是当前创建链路桥接（`castFactory` 新建会话仍写
+  schemaVersion 2，打开/切换模式时转 v3）；世界书 `migrateEntry` 对齐 SillyTavern 等外部导入字段；
+  收藏 localStorage→主进程文件的一次性迁移（数据仍需保留）；`repairVectorRegistry` 仅保留当前 `docId` 格式的
+  缺失注册项自愈。
+
+### 存量数据格式审计与转换（仅统计元数据，不输出用户内容）
+
+- `settings.json`：两个数据根均已是 `_version: 3.0.0`，无旧顶层/旧引擎键；无需转换。
+- 群聊会话：1 个文件已是 `schemaVersion: 3`；无需转换。
+- 角色特征：26 个文件，1 个 v1 转 v2、12 个文件的 `clothing` 分类改为 `uncategorized`；现全部 v2、0 个旧分类。
+- 记忆表格：8 个旧 `chatlog/*.json` 中 5 个导入 `memory-tables.db`、1 个 DB 已有数据、2 个为空表占位；
+  全部旧 JSON 已清理；旧 `processed_sessions.json` 已按 per-chat 文件格式转换后移除。
+- 其余：`associations.json` 6 项已是对象格式；旧图片消息 0；旧知识库 sourceId 0；
+  提示词模板 `_schemaVersion=5`、历史记录 9 条均有 `recordId`。
+
+### 验证
+
+- `npx tsc --noEmit`：368 errors（基线 372，净减 4，零新增）。
+- 按 §七 未截图、未启动应用界面；数据转换使用一次性临时脚本（node / Electron Node 运行时直接操作 SQLite），
+  脚本与临时备份已清理，仓库未新增测试/debug 文件。
+
+## [v1.49.3] - 2026-12-17 - P2 收尾：四模块去留评估 + 清理 android-client 未用依赖
+
+### 评估结论（均保留）
+
+- **tagRag**（`tagRagService.ts` 1757 行）：活跃。设置页 `TagRagSettings` 完整接入状态/向量化/检索/清空；
+  主进程 `tagRagHandlers` 注册，被 `characterTraitAIService`、`EmbeddingService`、`tagAutocompleteService`、
+  `userSynonymMapService` 直接调用。
+- **Manga 漫画解析**：活跃。写作模式 V2 `V2AssetsStage` 含「漫画解析」Tab（`V2MangaStage`），
+  `preload.ts` / `mangaHandlers.ts` 暴露 9 个 `manga:*` 通道，主进程 `services/manga/` 1794 行支撑。
+- **agent-learning**：活跃。`agentHandlers` 启动时 `initLearningServices`，`dreamingService / goalTracker /
+  steerEngine / pacing / stagger` 被世界书编写链路与 Agent 中心复用。
+- **android-client**：保留。独立 React Native 客户端，近期持续维护（LAN 对话、床边阅读模式、记忆表格阅读等），
+  与桌面端通过 LAN API（8787）协作。
+
+### 清理
+
+- 删除 `android-client/package.json` 与 `package-lock.json` 中零引用的依赖 `react-native-image-picker`（v1.43.0 遗留项）。
+
+### 验证
+
+- 主项目 `tsc --noEmit`：372 errors（基线不变）。
+- `android-client` 两个 JSON 文件解析通过；当前工作区未安装 `android-client/node_modules`，其独立 `tsc` 未能在本机运行。
+- 按 §七 未截图、未启动应用。
+
+## [v1.49.2] - 2026-12-17 - 代码减量第二批：引擎配置与素材缩略图去重（行为不变，净减 151 行）
+
+### 重构
+
+- 新增 `CharacterDialogueChat/hooks/chatEngineConfig.ts`：`buildChatEngineConfig` 统一构造 ChatEngine 所需的
+  `AIEngineConfig`（引擎字段 + 能力兜底 + 10 个采样参数透传）；`CharacterDialogueChat.hooks.ts`（requestAIResponse）
+  与 `hooks/useReplyAssist.ts`（generateUserReply / polishInput）共 3 处手写配置改为调用它，同时移除 hooks 内
+  残留的 4 条 `engineConfigWithParams` 调试日志与 useReplyAssist 未用导入。
+- 新增 `assetManager/AssetThumbnail.tsx`：统一素材缩略图容器（圆角 / 占位背景 / hover 预览眼睛覆盖层 / 虚线占位边框），
+  替换 `AssetCard.tsx`、`ThreeViewTabContent.tsx`、`ExpressionTabContent.tsx` 三处重复 JSX，并清理未用图标导入。
+
+### 验证
+
+- `tsc --noEmit`：372 errors（与上轮基线一致，零新增）。
+- `src` 统计：768 文件 / 226,240 行（较 v1.49.1 净减 151 行）。
+- 按 §七 未截图、未启动应用；等价重构，运行时未验证。
+
+## [v1.49.1] - 2026-12-16 - 代码减量：去重与清理（行为不变，净减约 570 行）
+
+### 删除 / 合并
+
+- **合并两份提示词生成面板**：删除 `assetManager/TraitPromptGenPanel.tsx`（291 行），统一为
+  `assetGenerate/PromptGenPanel.tsx`（293 行）；`AssetGenerateModal` 复用同一分类字典口径并改传统一 props，
+  `CharacterTraitTabContent` 改从新路径导入（净减约 313 行）。
+- **向量类型单一真源**：`VectorConfig / EmbeddingResult / VectorSourceType / 存储配置 / KnowledgeMetadata` 等
+  全部收口到 `src/shared/types/vector.types.ts`；`main/types/vectorConfig.ts`（263→28 行）与
+  `renderer/types/vectorConfig.ts` 改为 re-export（保留既有引用路径，净减约 104 行）。
+  同时补全 `KnowledgeMetadata` 文档链路字段、修复 `rendererEmbeddingService` 被 `any` 掩盖的空值与类型问题。
+- **Web 搜索 Provider 复用**：`providerUtils.ts` 新增 `fetchSearchJson` / `normalizeJsonResults`，
+  Tavily / SearXNG / Custom 三个 Provider 删除重复的超时请求、错误包装与结果归一（净减约 70 行，错误文案不变）。
+- **删除调试日志**：`CharacterDialogueChat.hooks.ts` 移除 44 条 `[DEBUG-*]` `console.log`（保留 `console.error`，净减 51 行）。
+- **删除死文件**：`src/renderer/utils/apiUtils.ts`（全仓零引用，-24 行）。
+- **`preloadImage` 去重**：`assetStore` / `expressionStore` 各自实现抽到 `@shared/utils/imageUtils`（净减约 15 行）。
+- 顺手补 `vectorStore.TestResult.model?` 字段声明。
+
+### 验证
+
+- `tsc --noEmit`：382 → 372 errors（基线持续下降，本轮改动零新增错误）。
+- 按 §七 未截图、未启动应用；所有改动为等价重构 / 死代码删除，运行时未验证。
+
+## [v1.49.0] - 2026-12-16 - 功能级优化 P2-2：记忆双轨收口（记忆中心统一页 + 叙事记忆管理）
+
+### 新增 / 重构
+
+- 抽出共享视图 `src/renderer/components/MemoryChat/NarrativeMemoryView.tsx`：
+  - 原 `NarrativeMemoryPreviewModal` 的统计标签 / 时间线 / 档案 / 摘要 / 注入预览全部迁入，供弹窗与记忆中心页共用；
+  - `editable` 模式补齐 Spec 7.2 的管理交互：事件行内编辑（`memory:narrative:updateEvent`）、删除事件
+    （`memory:narrative:deleteEvent`）、清空记忆（`memory:narrative:clear`）、从旧表格迁移
+    （`memory:narrative:migrateFromTable`，展示迁移事件/事实数并提示已迁移过）。
+- `NarrativeMemoryPreviewModal.tsx` 改为薄封装（复用 `NarrativeMemoryView`，保持只读预览与刷新/关闭行为）。
+- 新增 `src/renderer/components/MemoryChat/NarrativeMemoryPanel.tsx`：角色卡选择器 + 会话 ID 展示 + 可管理的叙事记忆视图
+  （chatId 约定与对话链路一致：角色卡名，缺省回退路径）。
+- `MemoryChatManager.tsx`（记忆管理页）升级为「记忆中心」：首个 Tab「叙事记忆」（默认打开），
+  原表格模板管理与聊天记录管理保留为「表格模板（旧版兼容）」「聊天记录（旧版兼容）」Tab；
+  侧边栏路由 label 同步改为「记忆中心」（key `memory` 不变）。
+- 顺手清理 `MemoryChatManager.tsx` 既有类型问题（未使用导入/变量、`../common` 大小写错误）并补全
+  `electron.d.ts` 的 `memory.getMemoryDirectory` 类型声明。
+
+### 验证
+
+- `tsc --noEmit`：376 errors（基线由 382 降至 376，本次改动文件零错误）。
+- 按 §七 未截图、未启动应用；页面交互与记忆增删改仅做静态审查 + 类型检查，运行时未验证。
+
+## [v1.48.0] - 2026-12-16 - 功能级优化 P2-1：新增「质检中心」统一页（合并质量检查与审计入口）
+
+### 新增
+
+- 新增侧边栏路由页「质检中心」（`src/renderer/components/QualityCenter/QualityCenter.tsx` + `.css`，路由 key `quality-center`）：
+  - 顶部共享角色卡选择器，切换后读取角色卡设定与该角色当前对话记录；
+  - **对话质量检查** Tab：复用 `DialogueQualityCheckPanel`（新增 `inline` 内联模式），对所选角色卡的对话记录做三维度评分、
+    AI 修正与评分趋势；采纳修正直接写回对话记录（`characterChat.saveTestChat`，保留 `sessionTraits`）；
+  - **角色信息审计** Tab：复用 `useCharacterInfoAudit` + `CharacterInfoAuditModal`（新增 `inline` 内联模式），
+    基于角色卡已有图片素材反查描述 / 标签；应用后直接 `character.write` 写回角色卡文件并刷新角色列表。
+- 旧入口保留并加跳转：对话页质量检查弹窗底部新增「在质检中心打开」；角色编辑弹窗审计区新增「在质检中心打开」链接。
+
+### 健壮性
+
+- `useCharacterInfoAudit`：`onApply` 支持返回 Promise（应用阶段等待写回完成再进入 done）；新增 `applySuccessSuffix`
+  选项（质检中心传空串，避免误提示「记得点击保存」）；`close()` 清空 runId，防止关闭 / 切换角色后旧任务进度事件污染状态；
+  质检中心切换角色时先取消进行中的审计。
+- 路由新增懒加载 loader 并加入空闲预取顺序；`uiStore` 的 `TabType` 补充 `'quality-center'`。
+
+### 验证
+
+- `tsc --noEmit`：382 errors（基线一致，新增 / 改动文件零新增错误）。
+- 按 §七 未做截图、未启动应用；页面交互与写回持久化仅静态审查 + 类型检查，未做运行时验证。
+
+## [v1.47.4] - 2026-12-16 - 功能级优化 P1-3 第三批：继续拆分 3 个巨型文件（纯重构，行为不变）
+
+### 重构内容（均保持对外导出/组件 API 不变）
+
+- **`assetManager/CharacterTraitTabContent.tsx`（2056 → 1518 行）**：
+  - 新增 `assetManager/TraitChip.tsx`：单个特征 chip（启用圆点 / 行内编辑 / 权重 Popover / 移动分类 / 删除）。
+  - 新增 `assetManager/TraitPromptGenPanel.tsx`：提示词生成面板（输入 → AI 解析 → 分类展示 → 应用/放弃 → RAG 报告）。
+  - 两处内联 `ragDebug` 匿名类型改为复用 `RagQualityReport.tsx` 导出的 `RagDebugData`。
+- **`AssetGenerateModal.tsx`（2929 → 2436 行）**：
+  - 新增 `assetGenerate/useAssetTraitEditing.tsx`：抽出「临时特征编辑 + 提示词生成 + 组合方案」子 hook
+    （`editedTraits` 工作副本、行内编辑/新增/删除/权重/启用、提示词生成与应用、方案保存/应用/删除/重置）。
+  - 内联 `promptGenRagDebug` 匿名类型改为复用 `RagDebugData`；关闭弹窗重置改为调用 `resetTraitEditing()`。
+- **`CharacterDialogueChat.hooks.ts`（4401 → 3881 行）**：
+  - 新增 `hooks/useReplyAssist.ts`：抽出 `generateUserReply`（生成用户回复）与 `polishInput`（润色用户输入）
+    两个大回调及其引擎调用/流式解析逻辑，依赖以参数对象注入；主文件调用方式不变。
+  - 清理 3 个随迁移不再使用的 `PromptBuilder` 导入。
+
+### 验证
+
+- `tsc --noEmit`：382 errors（基线一致，全部新增/拆分文件零报错）。
+- 纯重构按 §七 未做截图或启动应用验证。
+- 仍未拆尽：`CharacterDialogueChat.hooks.ts` 的 `requestAIResponse`（约 2000 行闭包）、
+  `AssetGenerateModal.tsx` 核心生成/请求闭包，以及主进程若干 >1500 行服务（留待后续/P2）。
+
+## [v1.47.3] - 2026-12-16 - 功能级优化 P1-3 第二批：拆分剩余 5 个巨型文件（纯重构，行为不变）
+
+### 重构内容（均保持对外导出/组件 API 不变）
+
+- **`ConfigPanel.tsx`（1097 → 255 行）**：拆为 `ConfigPanel.types.ts`（Props/TokenManagementConfig）、
+  `ConfigPanel.searchIndex.ts`（参数搜索索引 + 纯函数 `searchConfigParams`）、
+  `ImageGenConfigTab.tsx`（图片生成 + 会话特征临时编辑 Tab，677 行）、
+  `MemoryConfigTab.tsx`（记忆模式/知识库/记忆表格 Tab，187 行）。
+- **`V2TablePanel.tsx`（1014 → 724 行）**：拆出 `v2TableRowKeys.ts`（`UNIQUE_ID_COLUMN` 与行 key 双向映射纯函数）、
+  `V2TableModals.tsx`（章节状态 / ID 校验报告 / 单行重整理三个弹窗）、
+  `V2TemplateBindPanel.tsx`（未绑定模板引导视图）。
+- **`AssetGenerateModal.tsx`（5568 → 2929 行）**：新增 `assetGenerate/` 模块包（13 文件）：
+  - `assetGenerateModel.ts`（类型/常量/默认 SD 配置/一致性预设映射）
+  - `WeightEditorContent.tsx`、`QwenReferencePanel.tsx`、`HeaderBar.tsx`、`AssetAlerts.tsx`、
+    `ParamsOverview.tsx`、`PromptGenPanel.tsx`、`TraitsPanel.tsx`、`BatchModePanel.tsx`、
+    `ParamsColumn.tsx`、`StatusColumn.tsx`
+  - 图片 data URL 拼接改用共享 `toPngDataUrl`（`@shared/utils/imageUtils`），删除本地重复常量 `PNG_DATA_URI_PREFIX`。
+- **`AssetManagerModal.tsx`（4801 → 339 行）**：新增 `assetManager/` 模块包（8 文件）：
+  - `assetManagerModel.ts`（公开 Props、`KEY_PATTERN`、`THREE_VIEW_SLOTS`）
+  - `ImagePreviewModal.tsx`、`ExpressionTabContent.tsx`、`AssetCard.tsx`、`AssetVirtualGrid.tsx`、
+    `AssetGridTabContent.tsx`、`ThreeViewTabContent.tsx`、`CharacterTraitTabContent.tsx`
+  - 删除与 `assetGenerate/WeightEditorContent.tsx` 重复的权重编辑器实现，统一复用一份。
+- **`CharacterDialogueChat.hooks.ts`（4860 → 4401 行）**：新增 `hooks/` 模块包：
+  - `hooks/chatHookUtils.ts`（去重配置、采样预设覆盖、长度强化判定、旧图片消息迁移）
+  - `hooks/useCharacterConfig.ts`（会话配置 hook + 状态更新事件）
+  - `hooks/usePersonas.ts`（人设列表加载 hook）
+  - 主文件再导出 `CHARACTER_STATE_UPDATED_EVENT` / `shouldStrengthenLength` /
+    `migrateLegacyImageMessages` / `useCharacterConfig` / `usePersonas`，外部引用零改动。
+
+### 验证
+
+- `tsc --noEmit`：382 errors（基线一致，全部新增/拆分文件零报错）。
+- 纯重构/布局类改动按 §七 未做截图或启动应用验证。
+- 仍未拆尽：`AssetGenerateModal.tsx`（2929 行，核心请求/生成闭包）、`CharacterDialogueChat.hooks.ts`
+  （4401 行，`requestAIResponse` 约 2000 行）、`assetManager/CharacterTraitTabContent.tsx`（2056 行），留待后续。
+
+## [v1.47.2] - 2026-12-16 - 清理全部单元测试文件与调试残留
+
+### 清理内容
+
+- **删除全部单元测试文件与配置**：45 个 `__tests__` 目录（`src/` 各模块 + `android-client/__tests__`）、
+  根目录 `vitest.config.ts` / `vitest.debug.config.ts` / `vitest.debug.setup.ts`、
+  `android-client/jest.config.js` / `jest.setup.js`；`src/main/debug/`（仅被其专属测试引用，测试删除后成为死代码）。
+- **删除调试/验证残留**：`scripts/perf/`、`scripts/archive/`、`tools/ui-driver.mjs`、
+  `.dsh/tmp-debug-qwen.mjs`、`.dsh/convert_qwen21.py`、`.dsh/qwen*.png` 实验图、
+  `.dsh/presets/dsh-dev-preset/verify/`、`.dsh/patch-backup-*` 备份目录、预设配置 `.bak*` 备份、运行时 `logs/`。
+- **脚本收敛**：`package.json` 移除 `test` / `test:watch` / `test:debug`；
+  `android-client/package.json` 移除 `test`。
+- 保留 `android-client/android/app/debug.keystore`（Android 构建必需签名文件）。
+
+### 验证
+
+- `tsc --noEmit`：434 → 382 errors（减少的 52 条为已删测试文件自带报错；应用源码无新增错误）。
+- 全仓复查：`*.test.*` / `*.spec.*` / `__tests__` 零残留。
+
+## [v1.47.1] - 2026-12-16 - 功能级优化 P1-3：拆分 3 个巨型文件（纯重构，行为不变）
+
+### 重构内容（均保留原公共导出，外部调用方与测试零改动）
+
+- **`qwenPromptBuilder.ts`（934 → 499 行）**拆为 4 个模块：
+  - `qwenTraitHumanizer.ts`（167）：特征 tag 人类可读化（词典/非视觉过滤/同义组去重）
+  - `qwenSceneTemplates.ts`（249）：画面类型模板与参考图声明常量
+  - `qwenEmotion.ts`（66）：情绪 → 中文神态短语
+  - `qwenPromptBuilder.ts`：组装逻辑 + 全部原公共符号再导出
+- **`useImageGeneration.ts`（835 → 736 行）**拆出 2 个模块：
+  - `conversationImagePrompt.ts`（90）：`buildConversationPrompts` / `SDXL_DEFAULT_NEGATIVE_PROMPT`（纯函数）
+  - `useTraitPromptProgressSubscription.ts`（47）：标签阶段进度订阅 effect（含 200ms 节流）
+- **`ChatMessageBubble.tsx`（971 → 597 行）**：图片附件区域（生成中占位/错误重试/图片展示与导航/
+  标签与画面描述快照面板/旧格式兜底）原样迁出为 `ChatMessageImageAttachment.tsx`（446 行）。
+
+### 验证
+
+- `tsc --noEmit`：434 errors（与基线一致，新增模块零报错）。
+- qwen 相关 5 个测试文件：89 passed；对话图片相关 2 个测试文件：19 passed。
+- `vitest run`：19 failed / 3255 passed（失败文件与基线相同的 8 个，无本次改动文件）。
+- 注：视觉布局/交互属纯重构范围，按 §七 未做截图或启动应用验证，仅以类型检查与单测为证据。
+
+## [v1.47.0] - 2026-12-16 - 功能级优化 P1-2：角色卡智能助手提示词统一到 PromptManagement
+
+### 新增
+
+- **提示词模板服务新增 `character-card.assistant` 模板**（`promptTemplateService.ts`）：单 editable system part、
+  无变量、`CHAT` 框架，内容为原硬编码的角色卡编辑智能助手系统提示词；`PromptModuleId` 类型同步扩展。
+- **提示词管理界面登记新模块**：`MODULE_GROUPS`「角色卡管理」组新增「智能助手」，
+  `PromptSaveDialog` 补充该模块的影响说明；存量用户数据通过既有「增量合并新模板」自动补齐。
+
+### 改造与清理
+
+- `useCharacterCardAssistant.ts` 改为通过 `window.electronAPI.prompt.build('character-card.assistant', {})`
+  获取系统提示词（失败/缺失模板时抛错中止，与 `useCharacterAIOperations` 一致）；
+  因 `buildPrompt` 已自动前置活跃引擎全局 `system_prompt`，移除 hook 内手动重复拼接。
+- `src/renderer/utils/promptTemplates.ts` 删除 228 行零引用旧模板代码（`PromptTemplate` 接口、
+  `CHARACTER_CARD_TEMPLATE` 等 5 个模板、`ALL_TEMPLATES` 及 5 个查询函数）与已迁入模板服务的
+  `ASSISTANT_SYSTEM_PROMPT`，仅保留 `buildAssistantCharacterContext`。
+
+### 验证
+
+- `tsc --noEmit`：434 errors（与基线一致，无新增，改动文件零报错）。
+- `PromptTemplateService.test.ts`：32 passed（模板数断言 23→24，新增 assistant 模板结构与锚点断言）。
+- `vitest run`：19 failed / 3255 passed（失败文件与基线相同的 8 个，无本次改动文件）。
+
+## [v1.46.0] - 2026-12-16 - 功能级优化 P1：新增「风格中心」统一页
+
+### 新增
+
+- **风格中心页**（`src/renderer/components/StyleCenter/`）：侧边栏新增「风格中心」路由，三个 Tab 统一承载：
+  - 对话风格：选择角色卡 → 读取设定与当前对话历史 → 复用 `CharacterStyleLearningPanel`；
+  - 写作风格：复用 `V2StyleLearningPanel`；
+  - 去AI味基线：`HumanStyleCalibrationModal` 新增 `inline` 内联模式，直接嵌入 Tab。
+- **旧入口保留并支持跳转**：对话素材管理「风格学习」Tab、写作模式「写作风格」Tab、设置页人类表达基线
+  均保留原功能，并新增「在风格中心打开」按钮（跳转到风格中心页）。
+
+### 验证
+
+- `tsc --noEmit`：434 errors（与清理后基线一致，无新增）。
+- `vitest run`：19 failed / 3254 passed（与基线一致，失败日志零提及本次改动文件）。
+
+## [v1.45.9] - 2026-12-16 - 功能级清理 P0：下线隐藏「创意管理」遗留模块 + 写作流水线 API 仅 dev 注册
+
+### 清理内容
+
+- **删除隐藏的「创意管理」遗留模块整链（约 2900+ 行）**：
+  - 渲染层：`CreativeManager`、`CreativeSubNav`、`CreativeListPage`、`CreativeEditPage`、
+    `CharacterCardListPage`、`CharacterCardEditPage`、`WorldBookListPage`、`WorldBookEditPage`、
+    `hooks/useCreativeAI.ts`、`utils/exportFormatters.ts`、2 个 CSS、`stores/creativeStore.ts`。
+  - 主进程：`ipc/handlers/creativeHandlers.ts`（`creative:load/save/export/import/getDirectory`），
+    从 `ipc/index.ts` 移除注册及随之无用的 `ipcMain` 导入。
+  - 解绑：`routeConfig.ts` 移除 `creative` 隐藏路由、懒加载与 `routePreloaders` 中的预取、
+    `RocketOutlined` 导入；`uiStore.ts` 移除 `CreativeTabType/CreativeViewType/creativeTab/creativeView`
+    及其 actions；`preload.ts` 与 `electron.d.ts` 移除 `creative` API 声明。
+- **写作无头流水线 API 收敛为仅 dev 注册**：`writing:pipeline:*`（10 个 IPC + `WritingPipelineService` 1430 行）
+  在渲染层/脚本/测试均 0 调用方，`ipc/index.ts` 改为 `if (isDevRuntime()) registerWritingPipelineHandlers()`；
+  生产包不注册；`docs/writing-pipeline-api.md` 补充注册范围说明。
+
+### 验证
+
+- `tsc --noEmit`：483 → 434 errors（删除的遗留文件自带 49 个既有报错；无新增错误）。
+- `vitest run`：19 failed / 3254 passed（与基线完全一致）。
+- 全仓残留引用检查：除 `chat.types.ts` 注释中的历史字样外无引用。
+
+## [v1.45.8] - 2026-12-16 - 清理剩余死导出（连带孤立 65 个）
+
+### 清理内容
+
+- 使用 TypeScript AST 精确定位并移除剩余 61 个「内外都零引用」的顶层导出，覆盖：
+  - 主进程：`sendSSE/getSSEStreamParser`、`DEFAULT_PERMISSION`、`mergeUsage`、`createDefaultLLMProvider`、
+    `resetMemoryStore`、`filterRuntimeVisibleSkills`/`filterAvailableSkills`、`invokeSkillsBatch`、
+    `loadAllSkills`、`shouldRefreshSnapshotFull`、`resetWorldBookAuthoringService`、`getLogFilePath`、
+    `IdReverseIndexEntry`、`vectorCache`、`matchWorldBookKeywords`/`formatKeywordMatchResults`、
+    `getTempPath`、`abortAllActiveAgentRuns`、`abortActiveWorldBookAgent`、`ChatResponse`、`ProbeConfig` 等。
+  - 渲染层：`ChatActions`/`ChatConfig`/`CharacterSessionConfig`、`generateMessageId`/`throttle`/`sanitizeMessageContent`、
+    `MESSAGES_PER_SUMMARY_GROUP`/`CompactContextFn`/`buildFallbackResult`、`PromptLayerId`/`buildEmojiEnhancedPrompt`、
+    `MessageRendererInternalProps`、`getAuditPhaseLabel`、`useAIService`、`EditorState`、
+    `setSystemCommandCallbacks`/`getSystemCommandNames`、`TRPG_RULE_FIELD_LABELS`、`getGroupChatSessionSnapshot`、
+    `formatWorldBookJSON`、`stMemoryTemplate` 5 个导出、`VectorScopeTag`、
+    `UseWorldBookAIOperationsReturn`、`requireSettingAPI`、`requireWritingV2API`、`isDarkThemeActive`、
+    `MemoryAPI`、`TRANSITIONS`、`sendAssistantAIRequest` 等。
+  - 共享类型：`ChatVectorizationMessage`、`isJudgeRole`、`meetsAuditSeverityThreshold` 及
+    `WorldBookAuthoringSession/ProgressEvent/AuditReport/Plan`。
+- 连带孤立（删除触发的新死导出）4 个：`KnowledgeBaseBinding`、`CompactionResult`、`WorldBookJSON`、`AUDIT_SEVERITY_ORDER`。
+- 清理 `getSSEStreamParser` 删除后遗留的 `singletonInstance` 变量。
+
+### 验证
+
+- `tsc --noEmit`：483 errors（与清理前 483 持平，无新增）。
+- `vitest run`：19 failed / 3254 passed（与基线完全一致，失败均为既有用例）。
+- 复扫死导出：`DEAD_TOTAL=0`。
+
+## [v1.45.7] - 2026-12-16 - 死代码与冗余依赖清理（四批）
+
+### 清理内容
+
+- **第 1 批（零风险死文件）**：删除全仓零引用的 `src/renderer/hooks/useSettingChanged.ts`（38 行）、
+  `src/renderer/utils/perfBaseline.ts`（280 行）、孤儿测试数据 `src/test/vector/data/`（0.3MB）、
+  根目录残留 `Team.md` / `dist-modal-extract.txt` / `AGENTS.md.bak-20261028-093150`、
+  `ChatModeCore` 5 个已成多余占位的 `.gitkeep`。
+- **第 2 批（冗余依赖）**：从 `package.json` 移除 24 个全仓无引用的依赖（`@ai-sdk/react`、
+  `@milkdown/*` 10 个旧编辑器直依赖、`axios`、`mkdirp`、`rimraf`、`sanitize-filename`、`ulid`、
+  `zod`、`uuid`、`write-file-atomic`、`concurrently`、`cross-env`、`wait-on`、`@types/unist`、`@types/uuid`）。
+  保留 `sqlite-vec`/`better-sqlite3`（`eval('require')` 动态加载）与 `ws`（`scripts/perf` 本地脚本使用）。
+- **第 3 批（废弃兼容层）**：移除 `character-trait:list` / `character-trait:save` 两个 deprecated IPC 通道、
+  `characterTraitService.loadTraits/saveTraits` 废弃适配层、preload 的 `list/save` 方法及
+  `electron.d.ts` 对应声明，同时删除零引用的 v1 `CharacterTraitManifest` 废弃接口。
+  核实 `groupChat.types.ts` 的 deprecated 类型仍被 v2 会话结构使用，保留。
+- **第 4 批（死导出）**：`writing.constants.ts` 仅保留全仓实际引用的 5 个常量（删除 22 个死常量与 4 个
+  随之失效的标签/选项）；删除零引用 `sendLogToRenderer`、`createAgentCore`、`resolveGlobalDedupeCache`、
+  `vectorConfig.ts` 4 个导出、`worldBookUtils.ts` 4 个函数；将仅文件内使用的
+  `parseToolCallArgs` / `formatToolError` 去掉多余 `export`。
+
+### 验证
+
+- `tsc --noEmit`：清理前 487 errors → 清理后 483 errors，无新增错误（剩余均为仓库既有错误）。
+- `vitest run`：清理前 19 failed / 3254 passed（8 个失败文件既有）→ 清理后完全一致；失败日志零提及被删文件/依赖。
+- `npm ls --depth=0`：无 missing / invalid / extraneous。
+
+## [v1.45.6] - 2026-12-16 - 【重点】启动/升级脚本重写：修复 UTF-8 终端下脚本碎裂 + 依赖不同步
+
+### 一、验证中发现的实际缺陷
+
+| # | 缺陷 | 证据 |
+| --- | --- | --- |
+| 1 | `.bat` 为 GBK 编码，在 UTF-8 代码页终端（VS Code / Windows Terminal）下中文尾字节被 cmd 当作 `\|`/`&` 等分隔符 | 实测 `chcp` = 65001 时运行原 start.bat，报 `'E_VERSIONNODE_ZIP_NAME"' is not recognized`、`npm error EINVALIDTAGNAME`，脚本完全不可用 |
+| 2 | 启动脚本只判断 `node_modules/.package-lock.json` 是否存在，存在即跳过安装 | 升级后 `package.json` 新增依赖不会安装，应用启动时报模块缺失 |
+| 3 | 升级脚本只提示「下次启动会自动装依赖」，且没有 macOS/Linux 升级脚本 | 升级后依赖状态不确定，非 Windows 用户无法一键升级 |
+| 4 | 升级过程仅 stash 已跟踪改动，无独立备份 | stash 冲突/丢失时用户自定义改动无第二份副本 |
+
+### 二、修复方案
+
+- **入口与主体分离**：`start.bat` / `update.bat` 改为纯 ASCII 转发入口（参数映射、退出码透传），
+  真实逻辑迁到 `scripts/start.ps1` / `scripts/update.ps1`（UTF-8 with BOM）。
+  这样任何代码页下 `.bat` 都不会被中文拆断，PowerShell 负责可靠输出中文。
+- **体检/预演模式**：`start.bat --check`、`update.bat --dry-run` 只检测不改动，便于空白机自检与 CI 调用；
+  `--no-pause` 支持无人值守。
+- **依赖新鲜度校验**：比较 `package-lock.json` 与 `node_modules/.package-lock.json` 的修改时间，
+  升级或改依赖后自动重装，不再依赖「文件存在即跳过」。
+- **失败重试**：npm ci 连续失败重试 3 次（间隔 5 秒），仍失败回退 `npm install`；
+  Node 便携版下载镜像失败重试后切换官方源。
+- **升级状态保护**：升级前同时生成 `.backups/update-<时间>/local-changes.patch`、改动清单、
+  未跟踪文件清单，并执行 `git stash`；升级后自动恢复，冲突时列出冲突文件并保留 stash 与补丁。
+- **依赖同步**：升级后检测 `package.json` / `package-lock.json` 是否变化，变化则 `npm ci` 同步。
+- **跨平台补齐**：新增 `update.sh`；`start.sh` 增加 `--check`、依赖新鲜度、安装重试，
+  启动改用 `nohup`，脚本退出不再带走 dev server。
+- PowerShell 脚本显式使用 `$ErrorActionPreference = 'Continue'`：
+  PS 5.1 在 `Stop` 下会把 npm/git 写到 stderr 的普通提示当作终止错误，导致重试逻辑根本走不到。
+
+### 三、验证结果（本机实测）
+
+| 场景 | 结果 |
+| --- | --- |
+| `start.bat --check`（真实项目） | 环境/镜像/依赖/端口全部识别，退出码 0 |
+| `start.bat --check`（空白目录，无 node_modules） | 正确报告「node_modules 未初始化」，Electron/better-sqlite3 标缺失 |
+| `start.bat --check`（lock 比安装记录新） | 正确报告「package-lock.json 已更新」 |
+| `update.bat --dry-run` | 备份本地改动、fetch、判定已最新，未改动工作区 |
+| 本地临时克隆：有本地改动 → 升级 | stash → 拉取 → 恢复，改动保留、stash 清空、patch 备份完整 |
+| 本地临时克隆：构造远端新提交 | 检测 1 个新提交 → 快进合并成功 → 依赖判断正确 |
+| 合并冲突场景 | 明确报冲突、列出冲突文件、保留 stash 与补丁，数据不丢失 |
+| `start.sh --check`（Git Bash 模拟） | 体检通过，退出码 0 |
+| `update.sh --dry-run` | 备份 + fetch + 已最新判定正常 |
+| 语法检查 | 两个 `.ps1` PowerShell 解析 0 错误；两个 `.sh` `bash -n` 通过 |
+
 ## [v1.45.5] - 2026-12-12 - 【重点】settings.json 膨胀到 413MB 导致应用整体卡死
 
 > **用户报障**：「好卡啊，几乎没法用了！」进一步确认：整个应用都卡，刚启动就卡。

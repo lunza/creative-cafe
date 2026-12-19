@@ -203,17 +203,6 @@ export class AgentCore {
   }
 }
 
-// ==================== 工厂函数 ====================
-
-/**
- * 创建 AgentCore 实例。
- *
- * 便捷工厂，封装常见配置。
- */
-export function createAgentCore(config: AgentCoreConfig): AgentCore {
-  return new AgentCore(config);
-}
-
 // ==================== 类型重导出 ====================
 
 export type { AgentLifecycleEvent, LifecycleListener } from './lifecycle';

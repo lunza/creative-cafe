@@ -2,7 +2,7 @@
 
 > **AI 驱动的 SillyTavern 创意工坊** —— 角色卡、世界书、对话、写作、知识库、智能体的一体化桌面工作台。
 
-**当前版本：v1.1.0** ｜ Electron 桌面应用 + 局域网 API + 安卓客户端
+**当前版本：v2.2.0** ｜ Electron 桌面应用 + 局域网 API + 安卓客户端（支持绿色版解压即用）
 
 ---
 
@@ -52,11 +52,9 @@ Creative Café 是一款面向 AI 角色扮演与创意写作场景的**本地�
 - **关系图谱**：可视化条目间关联；内置条目审计
 - **世界书编写智能体**：智能体中心驱动的自动化编写
 
-### 🧠 记忆管理
-- **Excel 模板管理**：多页签模板定义记忆结构，支持模板版本历史
-- **聊天记录管理**：树形展示，分页 / 搜索 / 筛选
-- **AI 自动整理**：将对话内容整理归档进表格
-- **表格关联**：聊天记录与模板灵活绑定；表格数据 SQLite 化
+### 🧠 记忆中心
+- **叙事记忆**：事件时间线 + 事实档案 + 分层摘要，支持预览、手动压缩与事实增删改（记忆表格已下线）
+- **聊天记录管理**：按角色卡查看聊天记录、编辑 JSON、向量化与删除
 
 ### 📚 知识库与向量检索
 - **多格式导入**：PDF、DOCX、TXT 等
@@ -105,26 +103,43 @@ Creative Café 是一款面向 AI 角色扮演与创意写作场景的**本地�
 
 ## 快速开始
 
-### 环境要求
-- **Node.js ≥ 22**（未安装时 `start.bat` 会自动下载便携版 Node v22.14.0）
-- npm（随 Node 附带）
+### 绿色版（解压即用，不依赖本机环境）
 
-### 一键启动（推荐）
+项目所有运行时都放在项目目录内，**不要求本机安装 Node.js / npm / Python**：
 
-双击项目根目录的 **`start.bat`**（Windows）或执行 **`start.sh`**（macOS / Linux）。
+| 目录 | 用途 |
+|---|---|
+| `.runtime/node/` | 便携 Node.js v22.14.0（含 npm/npx），启动脚本始终强制使用它 |
+| `.venv/` | 自包含 Python 3.12 运行时 + `modelscope`（仅 ModelScope 模型下载加速用，缺失时自动走内置 HTTPS 下载） |
+| `node_modules/` | 前端与 Electron 依赖（绿色包内已随附；缺失时才会联网安装） |
+| `scripts/native-prebuilds/` | `better-sqlite3` 预编译原生模块（无需 VS 构建工具） |
 
-脚本会自动完成：环境检测 → 依赖安装（国内镜像 + 官方源回退）→ 原生模块降级接管 → 启动 Vite → 拉起 Electron。**零配置、无需 Visual Studio、无需管理员权限。**
+**使用方式**：解压后双击根目录 **`start.bat`**（Windows）或执行 **`start.sh`**（macOS / Linux）。
+脚本会忽略系统 Node/npm，强制使用 `.runtime/node`，自动完成：环境检测 → 依赖检查 → 原生模块部署 → 启动 Vite → 拉起 Electron。**零配置、无需 Visual Studio、无需管理员权限。**
 
-### 手动启动
+- 首次运行若目录缺少 `.runtime/node`，脚本会自动从国内镜像下载到项目目录；
+- 运行数据全部写在项目根 `appData/` 下：`data/`、`database/`、`models/`、`logs/`。
+
+### Portable 单文件版（绿色 exe）
 
 ```bash
-npm install          # 安装依赖
-npm run dev          # 启动开发环境（Vite + Electron）
+npm run electron:build   # 输出 .runtime/release/CreativeCafe-portable-2.2.0.exe
+```
 
-npm run build        # 构建生产包
+- 便携版通过 `PORTABLE_EXECUTABLE_DIR` 识别自身，数据写在 **exe 同目录** 的 `appData/`（内含 `data/`、`database/`、`models/`、`logs/`），不再写 `%APPDATA%`。
+- 打包时 `.venv` 通过 `extraResources` 一并带入 `resources/.venv`，模型下载仍优先使用内置 `.venv`。
+
+### 手动启动（开发）
+
+```bash
+.runtime\node\npm.cmd install   # 安装依赖（或直接用系统 npm）
+.runtime\node\npm.cmd run dev   # 启动开发环境（Vite + Electron）
+
+npm run build            # 构建生产包
 npm run electron:build   # 打包安装程序（NSIS + portable）
-npm run typecheck    # 类型检查（tsc --noEmit）
-npm test             # 运行测试（vitest）
+npm run typecheck        # 类型检查（tsc --noEmit）
+
+./scripts/update.sh      # 升级源码（macOS/Linux）；Windows 用 scripts\update.bat
 ```
 
 ---
@@ -141,7 +156,7 @@ creative-cafe/
 │   │       ├── character/             角色卡服务
 │   │       ├── lanApiServer/          局域网 API（端口 8787）
 │   │       ├── manga/                 漫画解析
-│   │       ├── memory/                记忆表格（SQLite）
+│   │       ├── memory/                叙事记忆（SQLite）与聊天记录管理
 │   │       ├── vector/                向量检索（sqlite-vec）
 │   │       ├── webSearchProviders/    网络搜索提供商
 │   │       └── writing/               写作模式 2.0
@@ -167,9 +182,8 @@ creative-cafe/
 ├── android-client/                    安卓客户端（React Native）
 ├── docs/                              技术文档
 ├── appData/                           运行时数据（不入库，自动创建）
-├── start.bat / start.sh               一键启动脚本
-├── electron-builder.json              打包配置
-└── package.json                       版本号唯一真源
+├── start.bat / start.sh               一键启动脚本（升级脚本在 scripts/update.bat|update.sh）
+└── package.json                       版本号唯一真源（含 build / eslintConfig / prettier 配置）
 ```
 
 > 目录分区规范详见 [docs/directory-structure.md](./docs/directory-structure.md)。
@@ -222,7 +236,7 @@ Creative Café 导出的角色卡严格遵循 **SillyTavern V3 标准**：
 
 | 文档 | 用途 |
 |------|------|
-| [CODE_WIKI.md](./CODE_WIKI.md) | 架构真源：整体架构、模块职责、IPC、服务、状态管理 |
+| [docs/CODE_WIKI.md](./docs/CODE_WIKI.md) | 架构真源：整体架构、模块职责、IPC、服务、状态管理 |
 | [CHANGELOG.md](./CHANGELOG.md) | 版本发布日志与变更记录 |
 | [docs/directory-structure.md](./docs/directory-structure.md) | 项目目录分区规范 |
 | [docs/FIX_RECORDS.md](./docs/FIX_RECORDS.md) | 缺陷修复记录与根因分析 |

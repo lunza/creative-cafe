@@ -1091,24 +1091,6 @@ function createWorldbookToolServices(): IWorldbookToolServices {
     },
   };
 }
-
-// ==================== 应用退出清理 ===================
-
-/**
- * 取消所有活跃 agent run（应用退出时调用）。
- */
-export function abortAllActiveAgentRuns(): void {
-  for (const [senderId, run] of activeRuns) {
-    try {
-      run.agentCore.cancel();
-      logger.info('Aborted active agent run on shutdown', undefined, { senderId });
-    } catch (err) {
-      logger.error('Failed to abort agent run on shutdown', err instanceof Error ? err.message : String(err));
-    }
-  }
-  activeRuns.clear();
-}
-
 // ==================== Agent 模式管理 IPC ====================
 
 /**

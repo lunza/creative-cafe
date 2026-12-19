@@ -47,7 +47,7 @@ const CharacterDialogueChat: React.FC<CharacterDialogueChatProps> = ({
   characters,
   onCharacterSelect,
 }) => {
-  // 核心对话 hook（消息状态机 / 流式 IPC / 配置持久化 / 记忆表格 / Token 管理）
+  // 核心对话 hook（消息状态机 / 流式 IPC / 配置持久化 / 叙事记忆 / Token 管理）
   const chat = useCharacterDialogueChat(characterInfo);
 
   // 【Phase 2 / M1】图片生成逻辑（God Component 拆分）

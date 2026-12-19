@@ -55,6 +55,8 @@ export interface LanCustomParameters {
   presence_penalty?: number;
   /** DRY 采样乘数（仅 supportsDrySampler 引擎注入；0 = 关闭） */
   dry_multiplier?: number;
+  /** [2026-12-19 v2.7.0] 允许 AI 优化角色特征标签（对齐桌面端图片生成配置） */
+  ai_optimize_traits?: boolean;
 }
 
 /** LAN 会话配置（每角色一份） */
@@ -67,8 +69,6 @@ export interface LanSessionConfig {
   customParameters: LanCustomParameters;
   /** 绑定的知识库文档 ID 列表 */
   boundKnowledgeBaseIds: string[];
-  /** 记忆表格开关（旧字段；memoryMode 缺失时用于回落） */
-  memoryTableEnabled: boolean;
   /** 记忆模式（Spec: improve-mobile-chat-memory-parity；与桌面端角色配置同一真源） */
   memoryMode?: MemoryMode;
   /** 叙事记忆自动记录（每轮让模型输出 <memoryEdit>） */
@@ -112,9 +112,9 @@ const NUM_RANGES: Record<string, { min: number; max: number; integer?: boolean }
 const LANGUAGES = new Set(['zh', 'en', 'ja']);
 const THINK_TAG_MODES = new Set(['strip', 'strip_render', 'fold']);
 // Spec: improve-mobile-chat-memory-parity —— 记忆模式与叙事写入档位
-const MEMORY_MODES = new Set(['narrative', 'table', 'off']);
+const MEMORY_MODES = new Set(['narrative', 'off']);
 const MEMORY_WRITE_LEVELS = new Set(['lite', 'structured']);
-const BOOL_KEYS = new Set(['expression_display', 'image_gen_enabled', 'assist_mode']);
+const BOOL_KEYS = new Set(['expression_display', 'image_gen_enabled', 'assist_mode', 'ai_optimize_traits']);
 // 【Phase 4 / L9】Token 管理顶层数值字段范围（对齐桌面端 TokenManagementPanel InputNumber min/max）
 const TOKEN_MGMT_NUM_RANGES: Record<string, { min: number; max: number; integer?: boolean }> = {
   maxContextTokens: { min: 1000, max: 1000000, integer: true },
@@ -231,7 +231,7 @@ export function validateAndNormalizeSessionConfig(
   }
 
   // 布尔开关
-  for (const key of ['memoryTableEnabled', 'memoryTableAutoOrganize', 'customStopSequencesEnabled', 'tokenManagementEnabled'] as const) {
+  for (const key of ['memoryTableAutoOrganize', 'customStopSequencesEnabled', 'tokenManagementEnabled'] as const) {
     if (key in raw) {
       if (typeof raw[key] !== 'boolean') {
         issues.push({ field: key, reason: '必须是布尔值' });
@@ -244,7 +244,7 @@ export function validateAndNormalizeSessionConfig(
   // 记忆模式 / 叙事写入档位 / 摘要间隔（Spec: improve-mobile-chat-memory-parity）
   if ('memoryMode' in raw) {
     if (typeof raw.memoryMode !== 'string' || !MEMORY_MODES.has(raw.memoryMode)) {
-      issues.push({ field: 'memoryMode', reason: "仅支持 'narrative' | 'table' | 'off'" });
+      issues.push({ field: 'memoryMode', reason: "仅支持 'narrative' | 'off'" });
     } else {
       normalized.memoryMode = raw.memoryMode as MemoryMode;
     }
@@ -319,7 +319,6 @@ function defaultConfig(characterCardId: string): LanSessionConfig {
     selectedPersonaId: null,
     customParameters: {},
     boundKnowledgeBaseIds: [],
-    memoryTableEnabled: false,
     memoryTableAutoOrganize: false,
     memoryWriteLevel: 'lite',
     memoryCompactEveryTurns: 10,
@@ -376,8 +375,7 @@ class SessionConfigStore {
           boundKnowledgeBaseIds: Array.isArray(parsed.boundKnowledgeBaseIds)
             ? parsed.boundKnowledgeBaseIds.filter((x): x is string => typeof x === 'string')
             : [],
-          memoryTableEnabled: parsed.memoryTableEnabled === true,
-          ...(parsed.memoryMode === 'narrative' || parsed.memoryMode === 'table' || parsed.memoryMode === 'off'
+          ...(parsed.memoryMode === 'narrative' || parsed.memoryMode === 'off'
             ? { memoryMode: parsed.memoryMode }
             : {}),
           memoryTableAutoOrganize: parsed.memoryTableAutoOrganize === true,
@@ -406,14 +404,9 @@ class SessionConfigStore {
     try {
       const pc = await readCharacterMemorySettings(characterCardId);
       const memoryMode = pc.memoryMode ?? local.memoryMode;
-      // 没有显式 memoryMode 时沿用旧表格开关（PC 优先，其次 LAN 本地），避免老配置被误关
-      const mergedTableEnabled = memoryMode
-        ? memoryMode === 'table'
-        : (pc.memoryTableEnabled ?? local.memoryTableEnabled);
       return {
         ...local,
         ...(memoryMode ? { memoryMode } : {}),
-        memoryTableEnabled: mergedTableEnabled,
         memoryTableAutoOrganize: pc.memoryTableAutoOrganize ?? local.memoryTableAutoOrganize,
         memoryWriteLevel: pc.memoryWriteLevel ?? local.memoryWriteLevel,
         memoryCompactEveryTurns: pc.memoryCompactEveryTurns ?? local.memoryCompactEveryTurns,

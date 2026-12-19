@@ -14,8 +14,7 @@
  *  - 根目录：`{userData}/data/character-traits/`
  *  - 单卡目录：`{userData}/data/character-traits/{sanitizeCardId(characterCardId)}/`
  *  - 特征文件：`{userData}/data/character-traits/{sanitizeCardId(characterCardId)}/traits.json`
- *  - 文件结构：`{ characterCardId, version: 2, traits: CharacterTraitItem[], customCategories, combinations, activeCombinationId }`（v2）
- *             `{ characterCardId, version: 1, traits: string[] }`（v1，加载时自动迁移为 v2）
+ *  - 文件结构：`{ characterCardId, version: 2, traits: CharacterTraitItem[], combinations, activeCombinationId }`
  *
  * 与 expressionService 的关系：
  *  - 复用 expressionService 的 `sanitizeCardId` 实现模式（SHA-256 哈希前 16 位），保证同一 characterCardId
@@ -26,19 +25,8 @@
  * 错误处理约定：
  *  - 所有方法包裹 try/catch，永不抛异常
  *  - 错误通过返回值 `{ success: false, error?: string }` 传递
- *  - `loadTraits` / `loadTraitData` 文件不存在时返回空（不抛异常、不返回 error）
+ *  - `loadTraitData` 文件不存在时返回空（不抛异常、不返回 error）
  *  - `clearTraits` 文件不存在视为成功（ENOENT 时返回 `{ success: true }`）
- *
- * v1 → v2 迁移（Spec: 数据迁移与向后兼容 Requirement）：
- *  - 加载 traits.json 时若 `version !== 2`，将 `string[]` 映射为 `CharacterTraitItem[]`
- *    （每项 `{ id: genTraitId(), text, categoryId: 'uncategorized', enabled: true }`）
- *  - 迁移后 `customCategories=[]`、`combinations=[]`、`activeCombinationId=null`，保留 `appearanceDescription`
- *  - 迁移仅在内存进行，下次 `saveTraitData` 时以 `version: 2` 落盘
- *
- * 旧 API 兼容（Spec: 旧 IPC 调用兼容 Scenario）：
- *  - `loadTraits(cardId): Promise<string[]>` 废弃适配层：调 `loadTraitData` 后返回 `data.traits.map(t => t.text)`
- *  - `saveTraits(cardId, traits: string[], appearanceDescription?)` 废弃适配层：
- *    合并去重策略——保留现有 item，对传入 string 中不在现有 text 集合的，新增 item 归 uncategorized+enabled
  */
 
 import fs from 'fs/promises';
@@ -49,31 +37,10 @@ import { getUserDataPath } from '../utils/appPath';
 import {
   CharacterTraitItem,
   CharacterTraitManifestV2,
-  TraitCategory,
   TraitCombination,
   UNCATEGORIZED_CATEGORY_ID,
   genTraitId,
 } from '../../shared/types/characterTrait.types';
-// 【重点标记 - 全局分类字典迁移】Spec: fix-asset-trait-and-scene-defects / Task 4
-// - loadTraitData 加载含 customCategories 的旧 v2 manifest 时调用 migrateFromManifest 合并到全局字典
-// - 迁移幂等：migrateFromManifest 内部按 name 去重，全部已存在时不写盘
-import { categoryDictionaryService } from './categoryDictionaryService';
-
-/**
- * 角色特征清单 v1（废弃别名，仅用于类型兼容与迁移判断）。
- *
- * @deprecated 改用 `CharacterTraitManifestV2`。v1 数据加载时由 service 自动迁移为 v2。
- */
-export interface CharacterTraitManifest {
-  /** 角色卡 ID（characterCardId 原始值，即角色卡文件路径字符串） */
-  characterCardId: string;
-  /** 清单版本号（v1 = 1） */
-  version: 1;
-  /** 视觉特征 tag 数组，顺序代表用户优先级（如 `["white fur", "dog girl", "black shirt"]`） */
-  traits: string[];
-  /** 角色外观描述（中文自然语言，AI 生成特征时自动提取，可手动编辑） */
-  appearanceDescription?: string;
-}
 
 class CharacterTraitService {
   private traitDir: string;
@@ -86,7 +53,7 @@ class CharacterTraitService {
 
   /**
    * 确保特征根目录存在（构造时异步调用一次）。
-   * 单卡子目录在 saveTraitData / saveTraits 时按需创建。
+   * 单卡子目录在 saveTraitData 时按需创建。
    */
   private async ensureDirectoryExists(): Promise<void> {
     try {
@@ -135,7 +102,6 @@ class CharacterTraitService {
       version: 2,
       appearanceDescription: '',
       traits: [],
-      customCategories: [],
       combinations: [],
       activeCombinationId: null,
     };
@@ -183,14 +149,12 @@ class CharacterTraitService {
   }
 
   /**
-   * 读取角色卡的 v2 特征清单（含迁移与防御性兜底）。
+   * 读取角色卡的 v2 特征清单（含防御性兜底）。
    *
    * 行为：
-   *  - 文件不存在：返回空白 v2 manifest（traits:[], customCategories:[], combinations:[], activeCombinationId=null, appearanceDescription:''）
+   *  - 文件不存在：返回空白 v2 manifest（traits:[], combinations:[], activeCombinationId=null, appearanceDescription:''）
    *  - 解析失败：返回空白 v2 manifest，记录 error 日志
-   *  - `version !== 2`（含 v1 与缺失 version）：执行 v1→v2 迁移
-   *    （string[] 映射为 CharacterTraitItem[]，归 uncategorized + enabled=true）
-   *  - `version === 2`：直接返回，字段缺失/类型不符逐项兜底补全
+   *  - 字段缺失/类型不符逐项兜底补全
    *
    * @param characterCardId 角色卡 ID（原始路径字符串）
    * @returns 完整 v2 manifest（永不为 null，永不抛异常）
@@ -210,87 +174,24 @@ class CharacterTraitService {
       }
 
       const content = await fs.readFile(traitPath, 'utf8');
-      // 注意：不使用 `Partial<CharacterTraitManifestV2 & CharacterTraitManifest>`，
-      // 因为 v1.version=1 与 v2.version=2 是不相交字面量类型，交集会塌缩为 never。
-      // 这里采用 permissive 形状，运行时逐字段校验类型并兜底。
+      // 采用 permissive 形状，运行时逐字段校验类型并兜底。
       const parsed = JSON.parse(content) as {
         version?: unknown;
         traits?: unknown;
-        customCategories?: unknown;
         combinations?: unknown;
         activeCombinationId?: unknown;
         appearanceDescription?: unknown;
         characterCardId?: unknown;
       };
 
-      const version =
-        typeof parsed.version === 'number' ? parsed.version : 1;
       const appearanceDescription =
         typeof parsed.appearanceDescription === 'string' ? parsed.appearanceDescription : '';
 
-      // v1（version !== 2）：执行迁移
-      if (version !== 2) {
-        // v1 traits 为 string[]，过滤后逐项转 CharacterTraitItem（归 uncategorized + enabled）
-        const v1Traits = Array.isArray(parsed.traits)
-          ? parsed.traits.filter((t: unknown): t is string => typeof t === 'string' && !!t)
-          : [];
-        const traits: CharacterTraitItem[] = v1Traits.map(text => ({
-          id: genTraitId(),
-          text,
-          categoryId: UNCATEGORIZED_CATEGORY_ID,
-          enabled: true,
-        }));
-        console.log(
-          '[CharacterTraitService] loadTraitData: migrating v1 -> v2, traits=',
-          traits.length,
-          'path=',
-          traitPath
-        );
-        return {
-          characterCardId,
-          version: 2,
-          ...(appearanceDescription ? { appearanceDescription } : { appearanceDescription: '' }),
-          traits,
-          customCategories: [],
-          combinations: [],
-          activeCombinationId: null,
-        };
-      }
-
-      // v2：直接返回，字段缺失/类型不符逐项兜底
+      // 字段缺失/类型不符逐项兜底
       const rawTraits = Array.isArray(parsed.traits) ? parsed.traits : [];
       const traits: CharacterTraitItem[] = rawTraits
         .map((item: unknown) => this.normalizeTraitItem(item))
         .filter((item): item is CharacterTraitItem => item !== null);
-
-      const rawCustomCategories = Array.isArray(parsed.customCategories)
-        ? parsed.customCategories
-        : [];
-      const customCategories = rawCustomCategories.filter(
-        (c: unknown): c is TraitCategory =>
-          !!c && typeof c === 'object' &&
-          typeof (c as { id?: unknown }).id === 'string' &&
-          typeof (c as { name?: unknown }).name === 'string'
-      );
-
-      // 【重点标记 - 既有数据迁移】Spec: fix-asset-trait-and-scene-defects / Task 4 / Scenario: 既有数据迁移
-      // - 首次加载含 customCategories 的旧 v2 manifest 时，合并到全局字典 trait-categories.json
-      // - migrateFromManifest 按 name 大小写不敏感去重，仅追加字典中不存在的分类；全部已存在时不写盘（幂等）
-      // - 迁移后 manifest.customCategories 字段不再作为读取源（渲染进程改读 globalCategories），
-      //   但仍原样返回以保留向后兼容（旧文件读取不破坏；下次 saveTraitData 时由 store 写入 []）
-      // - 迁移失败不阻塞特征加载（catch 兜底，仅记录 warn 日志）
-      if (customCategories.length > 0) {
-        try {
-          categoryDictionaryService.migrateFromManifest(customCategories);
-        } catch (migrateError) {
-          console.warn(
-            '[CharacterTraitService] loadTraitData: migrateFromManifest failed (non-blocking, customCategories=',
-            customCategories.length,
-            ')',
-            migrateError
-          );
-        }
-      }
 
       const rawCombinations = Array.isArray(parsed.combinations) ? parsed.combinations : [];
       const combinations = rawCombinations.filter(
@@ -305,34 +206,11 @@ class CharacterTraitService {
           ? parsed.activeCombinationId
           : null;
 
-      // 【重点标记 - 衣物分类拆分迁移】原 `clothing` 系统分类已拆分为 top/bottom/accessories/underwear。
-      // 旧数据中 `categoryId='clothing'` 的特征已成为悬空引用（不在 SYSTEM_TRAIT_CATEGORIES 中，
-      // UI 会兜底显示在未分类，但 trait.categoryId 字段仍为 'clothing'，导致裸体过滤等逻辑不一致）。
-      // 此处一次性重写为 uncategorized，由用户手动重新归类到 top/bottom/accessories/underwear。
-      // 迁移幂等：重写后下次保存不再有 'clothing' id，再次加载 migratedCount=0。
-      const CLOTHING_LEGACY_CATEGORY_ID = 'clothing';
-      let migratedCount = 0;
-      const migratedTraits = traits.map((t) => {
-        if (t.categoryId === CLOTHING_LEGACY_CATEGORY_ID) {
-          migratedCount++;
-          return { ...t, categoryId: UNCATEGORIZED_CATEGORY_ID };
-        }
-        return t;
-      });
-      if (migratedCount > 0) {
-        console.log(
-          '[CharacterTraitService] loadTraitData: migrated',
-          migratedCount,
-          'legacy clothing traits -> uncategorized (clothing category split into top/bottom/accessories/underwear)'
-        );
-      }
-
       return {
         characterCardId,
         version: 2,
         ...(appearanceDescription ? { appearanceDescription } : { appearanceDescription: '' }),
-        traits: migratedTraits,
-        customCategories,
+        traits,
         combinations,
         activeCombinationId,
       };
@@ -358,20 +236,11 @@ class CharacterTraitService {
         return { success: false, error: 'characterCardId 不能为空' };
       }
 
-      // 防御性规整：traits / customCategories / combinations / activeCombinationId 兜底
+      // 防御性规整：traits / combinations / activeCombinationId 兜底
       const safeTraits: CharacterTraitItem[] = Array.isArray(data?.traits)
         ? data.traits
             .map(item => this.normalizeTraitItem(item))
             .filter((item): item is CharacterTraitItem => item !== null)
-        : [];
-
-      const safeCustomCategories = Array.isArray(data?.customCategories)
-        ? data.customCategories.filter(
-            (c): c is TraitCategory =>
-              !!c && typeof c === 'object' &&
-              typeof (c as { id?: unknown }).id === 'string' &&
-              typeof (c as { name?: unknown }).name === 'string'
-          )
         : [];
 
       const safeCombinations = Array.isArray(data?.combinations)
@@ -395,7 +264,6 @@ class CharacterTraitService {
         version: 2,
         ...(safeDescription ? { appearanceDescription: safeDescription } : { appearanceDescription: '' }),
         traits: safeTraits,
-        customCategories: safeCustomCategories,
         combinations: safeCombinations,
         activeCombinationId: safeActiveCombinationId,
       };
@@ -413,8 +281,6 @@ class CharacterTraitService {
         traitPath,
         'traits=',
         safeTraits.length,
-        'customCategories=',
-        safeCustomCategories.length,
         'combinations=',
         safeCombinations.length,
         'activeCombinationId=',
@@ -430,27 +296,6 @@ class CharacterTraitService {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
       };
-    }
-  }
-
-  /**
-   * 读取角色卡的特征清单（扁平 string[] 语义）。
-   *
-   * - 文件不存在：返回空数组 `[]`（不抛异常、不写日志告警）
-   * - 文件损坏/解析失败：返回空数组 `[]`，记录 error 日志
-   * - v1 数据：内部自动迁移为 v2 后返回 `traits.map(t => t.text)`
-   *
-   * @deprecated 改用 `loadTraitData` 获取完整 v2 数据。本方法仅保留兼容未迁移调用方。
-   * @param characterCardId 角色卡 ID（原始路径字符串）
-   * @returns 特征 tag 字符串数组，顺序代表用户优先级
-   */
-  async loadTraits(characterCardId: string): Promise<string[]> {
-    try {
-      const data = await this.loadTraitData(characterCardId);
-      return data.traits.map(t => t.text);
-    } catch (error) {
-      console.error('[CharacterTraitService] loadTraits failed:', error);
-      return [];
     }
   }
 
@@ -476,79 +321,6 @@ class CharacterTraitService {
     } catch (error) {
       console.error('[CharacterTraitService] loadAppearanceDescription failed:', error);
       return '';
-    }
-  }
-
-  /**
-   * 保存角色卡的特征清单（扁平 string[] 语义，废弃适配层）。
-   *
-   * 合并去重策略（Spec: 旧 IPC 调用兼容 Scenario）：
-   *  - 保留现有 v2 item（含已分类项 / enabled 状态 / id），不删除
-   *  - 对传入 string 中不在现有 text 集合的，新增 item 归 `uncategorized` + `enabled=true`
-   *  - `appearanceDescription` 显式传入时更新（含空串清空），undefined 时保留现有
-   *
-   * @deprecated 改用 `saveTraitData` 直接保存 v2 数据。本方法仅保留兼容未迁移调用方。
-   * @param characterCardId 角色卡 ID（原始路径字符串）
-   * @param traits 特征 tag 字符串数组
-   * @param appearanceDescription 角色外观描述（可选，显式传入时更新）
-   * @returns `{ success: true }` 或 `{ success: false, error?: string }`
-   */
-  async saveTraits(
-    characterCardId: string,
-    traits: string[],
-    appearanceDescription?: string
-  ): Promise<{ success: boolean; error?: string }> {
-    try {
-      if (!characterCardId) {
-        return { success: false, error: 'characterCardId 不能为空' };
-      }
-
-      // 入参校验/规整：仅保留非空字符串元素
-      const safeTraits = Array.isArray(traits)
-        ? traits.filter((t): t is string => typeof t === 'string' && !!t)
-        : [];
-
-      // 加载现有 v2 数据（v1 自动迁移）
-      const existing = await this.loadTraitData(characterCardId);
-      const existingTexts = new Set(existing.traits.map(t => t.text));
-
-      // 合并去重：现有 item 保留，新 string 追加为 uncategorized + enabled=true
-      const mergedTraits: CharacterTraitItem[] = [...existing.traits];
-      for (const text of safeTraits) {
-        if (!existingTexts.has(text)) {
-          mergedTraits.push({
-            id: genTraitId(),
-            text,
-            categoryId: UNCATEGORIZED_CATEGORY_ID,
-            enabled: true,
-          });
-          existingTexts.add(text); // 防止入参 string 自身重复
-        }
-      }
-
-      // 外观描述：显式传入时更新，undefined 保留现有
-      const nextDescription =
-        typeof appearanceDescription === 'string'
-          ? appearanceDescription.trim()
-          : existing.appearanceDescription ?? '';
-
-      const manifest: CharacterTraitManifestV2 = {
-        characterCardId,
-        version: 2,
-        ...(nextDescription ? { appearanceDescription: nextDescription } : { appearanceDescription: '' }),
-        traits: mergedTraits,
-        customCategories: existing.customCategories,
-        combinations: existing.combinations,
-        activeCombinationId: existing.activeCombinationId,
-      };
-
-      return await this.saveTraitData(characterCardId, manifest);
-    } catch (error) {
-      console.error('[CharacterTraitService] saveTraits failed:', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
     }
   }
 

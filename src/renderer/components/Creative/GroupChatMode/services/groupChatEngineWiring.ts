@@ -5,7 +5,10 @@ import type {
   GroupChatSession,
   GroupChatTrpgPhase,
 } from '../../../../../shared/types/groupChat.types';
-import { groupChatGlobalMemoryId, groupChatStateId } from '../../../../../shared/types/groupChat.types';
+import {
+  groupChatStateId,
+  resolveGroupChatMemoryId,
+} from '../../../../../shared/types/groupChat.types';
 import type { StateUpdate } from '../../../../../shared/characterState/types';
 import type { AIEngineConfig } from '../../../Common/ChatEngine/ChatEngine.types';
 import { getDefaultEngineCapabilities } from '../../../Common/ChatEngine/ChatEngine.types';
@@ -78,44 +81,18 @@ function buildRoleEngineConfig(role: GroupChatRole, session: GroupChatSession): 
   return config;
 }
 
-function renderTableText(table: Record<string, unknown> | null | undefined): string {
-  if (!table) return '';
-  const blocks: string[] = [];
-  for (const [sheet, rows] of Object.entries(table)) {
-    if (!Array.isArray(rows) || rows.length === 0) continue;
-    const lines = rows
-      .slice(-20)
-      .map((row) => {
-        if (row && typeof row === 'object') {
-          const values = Object.values(row as Record<string, unknown>).filter(
-            (value) => value !== null && value !== undefined && String(value).trim() !== ''
-          );
-          return values.map((value) => String(value)).join(' | ');
-        }
-        return String(row);
-      })
-      .filter(Boolean);
-    if (lines.length === 0) continue;
-    blocks.push(`【${sheet}】\n${lines.join('\n')}`);
-  }
-  return blocks.join('\n\n');
-}
-
 async function collectMemory(role: GroupChatRole, session: GroupChatSession): Promise<GroupPromptMemoryInput | undefined> {
   const memory: GroupPromptMemoryInput = {};
-  const memoryChatId =
-    role.memory?.enabled && role.memory.templateId
-      ? groupChatStateId(session.id, role.id)
-      : session.config.memory?.enabled && session.config.memory.templateId
-        ? groupChatGlobalMemoryId(session.id)
-        : null;
+  const memoryChatId = resolveGroupChatMemoryId(role, session);
 
   if (memoryChatId) {
     try {
-      const table = await window.electronAPI.memory.readTableFile(memoryChatId);
-      memory.tableText = renderTableText(table);
+      const ctx = await window.electronAPI.memory.narrative.getContext(memoryChatId);
+      if (ctx.success && ctx.text?.trim()) {
+        memory.narrativeText = ctx.text.trim();
+      }
     } catch (error) {
-      console.warn('[group-chat] 读取记忆表格失败:', error);
+      console.warn('[group-chat] 读取群聊叙事记忆失败:', error);
     }
   }
 
@@ -148,7 +125,7 @@ async function collectMemory(role: GroupChatRole, session: GroupChatSession): Pr
     }
   }
 
-  return memory.tableText || memory.knowledgeItems?.length ? memory : undefined;
+  return memory.narrativeText || memory.knowledgeItems?.length ? memory : undefined;
 }
 
 async function buildStateBehavior(role: GroupChatRole, session: GroupChatSession): Promise<string> {
@@ -281,6 +258,11 @@ function createBaseDeps(): GroupChatEngineDeps {
           : undefined,
       });
       return result.success && result.speakerId ? result.speakerId : null;
+    },
+    ingestMemory: async (chatId, turn, text, level) => {
+      await window.electronAPI.memory.narrative.ingest(chatId, turn, text, level ?? 'lite', {
+        compactEveryTurns: 10,
+      });
     },
     generateImage: generateImageForMessage,
     persist: schedulePersist,

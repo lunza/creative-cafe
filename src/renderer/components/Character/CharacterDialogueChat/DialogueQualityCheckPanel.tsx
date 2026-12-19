@@ -15,6 +15,7 @@ import { Button, Spin, Tag, Empty, message, Collapse, Input, Popconfirm, Progres
 import { AppModal as Modal } from '../../Common/AppModal';
 import { CheckCircleOutlined, HistoryOutlined, ClearOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { qualityCheck } from '../../../services/characterChatService';
+import { useUIStore } from '../../../stores/uiStore';
 import {
   DialogueQualityReport,
   DialogueQualityIssue,
@@ -35,6 +36,8 @@ interface DialogueQualityCheckPanelProps {
   messages: ChatMessage[];
   /** 采纳修正：替换指定消息的内容（内部走 editMessage，会同步持久化） */
   onApplyFix: (messageId: string, newContent: string) => void;
+  /** [2026-12-16] 内联模式：不渲染 Modal 外壳，直接把内容随父容器渲染（供「质检中心」页嵌入） */
+  inline?: boolean;
 }
 
 const SEVERITY_COLOR: Record<string, string> = { high: 'red', medium: 'orange', low: 'blue' };
@@ -78,7 +81,9 @@ const DialogueQualityCheckPanel: React.FC<DialogueQualityCheckPanelProps> = ({
   characterInfo,
   messages,
   onApplyFix,
+  inline = false,
 }) => {
+  const isOpen = inline || open;
   const [checking, setChecking] = useState(false);
   const [report, setReport] = useState<DialogueQualityReport | null>(null);
   const [history, setHistory] = useState<DialogueQualityHistoryEntry[]>([]);
@@ -105,13 +110,13 @@ const DialogueQualityCheckPanel: React.FC<DialogueQualityCheckPanelProps> = ({
 
   // 打开时重置瞬态并加载历史
   useEffect(() => {
-    if (open) {
+    if (isOpen) {
       setReport(null);
       setFixingIssueId(null);
       setFixPreview(null);
       loadHistory();
     }
-  }, [open, loadHistory]);
+  }, [isOpen, loadHistory]);
 
   const handleCheck = async () => {
     const refs = toMessageRefs(messages);
@@ -242,20 +247,8 @@ const DialogueQualityCheckPanel: React.FC<DialogueQualityCheckPanelProps> = ({
     );
   };
 
-  return (
-    <Modal
-      title={
-        <span>
-          <CheckCircleOutlined style={{ marginRight: 8 }} />
-          对话质量检查 · {characterInfo.characterCardName}
-        </span>
-      }
-      open={open}
-      onCancel={onClose}
-      footer={null}
-      width={860}
-      destroyOnClose
-    >
+  const content = (
+    <>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
         <Button type="primary" icon={<ThunderboltOutlined />} loading={checking} onClick={handleCheck}>
           开始质量检查
@@ -356,6 +349,42 @@ const DialogueQualityCheckPanel: React.FC<DialogueQualityCheckPanelProps> = ({
           </div>
         </>
       )}
+    </>
+  );
+
+  if (inline) {
+    return <div>{content}</div>;
+  }
+
+  return (
+    <Modal
+      title={
+        <span>
+          <CheckCircleOutlined style={{ marginRight: 8 }} />
+          本次对话质量检查 · {characterInfo.characterCardName}
+        </span>
+      }
+      open={open}
+      onCancel={onClose}
+      footer={
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <Button
+            type="link"
+            style={{ paddingLeft: 0 }}
+            onClick={() => {
+              onClose();
+              useUIStore.getState().setActiveTab('quality-center');
+            }}
+          >
+            在质检中心打开
+          </Button>
+          <Button onClick={onClose}>关闭</Button>
+        </div>
+      }
+      width={860}
+      destroyOnClose
+    >
+      {content}
     </Modal>
   );
 };

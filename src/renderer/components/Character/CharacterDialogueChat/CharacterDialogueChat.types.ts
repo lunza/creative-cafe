@@ -205,7 +205,6 @@ export interface ChatMessageVersionInfo {
   versionSequenceNumber: number;
   allVersions: ChatVersionSummary[];
   versionLinkId?: string;
-  tableSnapshotExists?: boolean;
   consistencyStatus?: 'matched' | 'mismatched' | 'partial';
 }
 
@@ -216,7 +215,6 @@ export interface ChatVersionSummary {
   timestamp: number;
   messageCount: number;
   versionLinkId?: string;
-  tableSnapshotExists?: boolean;
 }
 
 // 聊天状态接口
@@ -244,26 +242,7 @@ export interface CharacterInfo {
   tags?: string[];
   character_version?: string;
   creator?: string;
-}
-
-// 聊天操作接口
-export interface ChatActions {
-  sendMessage: (content: string) => Promise<void>;
-  continueConversation: () => Promise<void>;
-  retryMessage: (messageId: string) => Promise<void>;
-  clearChat: () => Promise<void>;
-  cancelRequest: () => void;
-}
-
-// 聊天配置接口
-export interface ChatConfig {
-  maxTokens?: number;
-  temperature?: number;
-  streaming?: boolean;
-  timeout?: number;
-}
-
-// ==================== 新增类型：人设与AI参数配置 ====================
+}// ==================== 新增类型：人设与AI参数配置 ====================
 
 // 用户人设接口
 /**
@@ -463,85 +442,6 @@ export interface AIParameterConfig {
    * - 被删除的标签及原因记录到 ImageHistoryItem.removedTags 供审计
    */
   ai_optimize_traits?: boolean;
-}
-
-// 知识库绑定信息
-export interface KnowledgeBaseBinding {
-  documentId: string;
-  documentName: string;
-  enabled: boolean;
-  priority: number;
-}
-
-// 角色会话配置（存储每个角色的自定义参数）
-export interface CharacterSessionConfig {
-  characterCardId: string;
-  selectedPersonaId?: string;
-  customParameters?: AIParameterConfig;
-  boundKnowledgeBaseIds?: string[];
-  knowledgeBaseBindings?: KnowledgeBaseBinding[];
-  memoryTableEnabled?: boolean;
-  memoryTableAutoOrganize?: boolean;
-  memoryTableOrganizeMode?: 'sync' | 'async';
-  memoryTableTemplateId?: string;
-  memoryTableTemplateName?: string;
-  /**
-   * 记忆模式（Spec: refactor-memory-table-to-narrative-timeline）
-   * - narrative：叙事记忆（事件时间线 + 事实档案 + 分层摘要），默认推荐
-   * - table：旧记忆表格（保留兼容）
-   * - off：关闭记忆
-   * 未设置时按旧字段回落：memoryTableEnabled ? 'table' : 'off'
-   */
-  memoryMode?: 'narrative' | 'table' | 'off';
-  /** 叙事记忆写入档位：lite（仅事件，弱模型）/ structured（事件 + 事实档案） */
-  memoryWriteLevel?: 'lite' | 'structured';
-  /** 叙事记忆摘要间隔：每隔多少轮把更早的事件压成摘要（默认 10） */
-  memoryCompactEveryTurns?: number;
-  tokenManagementEnabled?: boolean;
-  maxContextTokens?: number;
-  reservedForResponse?: number;
-  minMessagesToKeep?: number;
-  maxMessagesToKeep?: number;
-  /**
-   * 自定义停止序列开关（Spec: optimize-chat-ai-intelligence / Task 3.4）。
-   * 开启后 customStopSequences 数组与默认用户名变体停止序列合并注入请求体 stop 字段。
-   */
-  customStopSequencesEnabled?: boolean;
-  /**
-   * 自定义停止序列数组（每行一个停止串，持久化到 character-session-<cardId> localStorage）。
-   */
-  customStopSequences?: string[];
-  /**
-   * AI 回复人称属性（Spec: add-person-attribute-to-ai-reply）。
-   * 控制"AI回复"按钮生成用户回复时的叙事视角：
-   * - 'first'：第一人称（"我"），默认值
-   * - 'second'：第二人称（"你"），互动小说风格
-   * - 'third'：第三人称（"他/她"），小说叙事风格
-   * 持久化到 character-session-<cardId> localStorage。
-   * 默认 undefined 等同于 'first'（向后兼容）。
-   */
-  userReplyPerson?: 'first' | 'second' | 'third';
-  lastUpdated: number;
-}
-
-// 记忆表格配置
-export interface MemoryTableConfig {
-  enabled: boolean;
-  autoOrganize: boolean;
-  organizeMode: 'sync' | 'async'; // 新增：整理模式
-}
-
-// 记忆表格数据结构
-export interface MemoryTableSheet {
-  sheetName: string;
-  headers: string[];
-  rows: Record<string, any>[];
-}
-
-// 记忆表格数据（完整结构）
-export interface MemoryTableData {
-  chatId: string;
-  sheets: MemoryTableSheet[];
 }
 
 // 完整AI参数（合并后的最终参数）

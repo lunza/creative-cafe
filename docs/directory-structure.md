@@ -2,18 +2,18 @@
 
 > 本文件定义 creative-cafe 的目录分区、各目录用途与存放规范。
 > 配套 `.gitignore` 使用：凡「跟踪策略 = 忽略」的目录，克隆后不存在，由运行时自动创建。
-> 原则：**根目录不再堆放分区归属明确的文件**——任何新文件必须先判断它属于哪一区。
+> 原则：**根目录不堆放分区归属明确的文件**——任何新文件必须先判断它属于哪一区。
 
-## 总览（六区）
+## 总览
 
 ```
 creative-cafe/
-├── 代码区        src/  scripts/  android-client/
-├── 文档区        docs/  README.md  CHANGELOG.md  CODE_WIKI.md  AGENTS.md
-├── 数据区        appData/  database/  models/  data/  knowledge_base/
-├── 日志区        logs/
-├── 临时区        tmp/
-└── 测试数据区    scripts/test-output/
+├── 代码区        src/  scripts/（含 native-prebuilds/）  android-client/
+├── 文档区        docs/（含 docs/CODE_WIKI.md、历史参考资料在 docs/legacy/）  README.md  CHANGELOG.md  AGENTS.md
+├── 运行时        .runtime/node/（便携 Node）  .runtime/release/（打包产物）  .venv/（便携 Python）
+├── 数据区        appData/  ← 唯一数据根：data/ database/ models/ logs/
+├── 构建/依赖     dist/  build/（图标）  node_modules/  .venv/
+└── 临时区        tmp/   scripts/test-output/
 ```
 
 ## 1. 代码区（跟踪）
@@ -23,13 +23,13 @@ creative-cafe/
 | `src/main/` | Electron 主进程：服务、IPC handler、preload、工具 |
 | `src/renderer/` | 渲染层：React 组件、hooks、页面 |
 | `src/shared/` | 主/渲染共享类型与工具 |
-| `scripts/` | 构建辅助与开发脚本（图标生成、提示词优化、冒烟测试等） |
+| `scripts/` | 构建辅助与开发脚本（启动/升级脚本、图标生成、提示词优化、冒烟测试等） |
+| `scripts/native-prebuilds/` | `better-sqlite3` 预编译原生模块（启动脚本自动部署，原 `package/` 已迁入） |
+| `scripts/update.bat` / `scripts/update.sh` | 一键升级脚本入口（原根目录 `update.*` 已迁入） |
 | `android-client/` | Android 聊天客户端（React Native，独立 package.json） |
-| `package.json` / `package-lock.json` | 依赖声明与锁定（**lock 必须入库**，保证克隆后 `npm ci` 可复现安装） |
-| `tsconfig.json` / `vite.config.ts` / `vitest.config.ts` / `vitest.debug.*` | 编译、构建、测试配置 |
-| `electron-builder.json` | 打包配置 |
-| `.eslintrc.js` / `.prettierrc.js` | 代码风格配置 |
-| `start.bat` / `start.sh` | 一键启动脚本 |
+| `package.json` / `package-lock.json` | 依赖声明与锁定（**lock 必须入库**）；`package.json` 同时是版本真源，含 `build`（electron-builder，输出 `.runtime/release`）、`eslintConfig`、`prettier` 配置 |
+| `tsconfig.json` / `vite.config.ts` | 编译、构建配置（约定必须在根目录） |
+| `start.bat` / `start.sh` | 一键启动入口（分别在 `scripts/start.ps1` 与自身实现） |
 
 **规范**：源码只进 `src/`；一次性调试脚本不落在根目录（见临时区）。
 
@@ -41,39 +41,65 @@ creative-cafe/
 | `docs/debug/` | 调试与缺陷分析报告 |
 | `docs/ai-scenarios/` | AI 场景清单与测评题库 |
 | `docs/werewolf-game/` | 狼人杀游戏设计文档系列 |
-| `README.md` | 项目入口说明 |
-| `CHANGELOG.md` | 版本变更日志 |
-| `CODE_WIKI.md` | 代码 wiki |
-| `AGENTS.md` | AI 代理工作区规则 |
+| `docs/legacy/` | 历史参考资料（`knowledge_base/`、`sillytavern-source/`，均忽略不入库） |
+| `docs/CODE_WIKI.md` | 代码 wiki（原根目录 `CODE_WIKI.md` 已迁入） |
+| `README.md` | 项目入口说明（根目录约定） |
+| `CHANGELOG.md` | 版本变更日志（根目录约定） |
+| `AGENTS.md` | AI 代理工作区规则（根目录约定） |
+| `index.html` | Vite 渲染进程入口（根目录约定） |
+| `.gitignore` | Git 忽略规则（必须根目录） |
 
 **规范**：新文档按主题归入 `docs/` 子目录，不散落根目录。
 
-## 3. 数据区（忽略，运行时创建）
+## 3. 数据区（忽略，运行时创建）——统一收口到 appData/
 
-| 目录 | 用途 | 创建方 |
+开发环境为项目根 `appData/`，便携版为 exe 同目录 `appData/`，安装版为 `%APPDATA%\creative-cafe\`；
+三者的相对子目录结构一致：
+
+| 子目录 | 用途 | 创建方 |
 |---|---|---|
-| `appData/` | dev 模式用户数据根（设置、角色、世界书、记忆、Agent 等，由 `%APPDATA%` 迁移而来） | `dataMigrationService` + 各数据服务 |
-| `database/` | 活跃向量库（sqlite-vec，`database/vectors/...`） | `SqliteVecBackend` |
-| `models/` | 本地嵌入/重排模型缓存（embedding-reranker 等） | `EmbeddingWorkerService` / `ModelDownloadService` |
-| `data/` | 项目根数据（Dashboard tips.json 等，`fileService.getDataDir()`） | `fileService` |
-| `knowledge_base/` | 知识库文档 | `KnowledgeBaseService` |
+| `appData/data/` | 业务用户数据（设置、角色、世界书、记忆、Agent、Dashboard tips.json 等） | 各数据服务 + `fileService` |
+| `appData/database/` | 活跃向量库（sqlite-vec，`database/vectors/...`） | `SqliteVecBackend` |
+| `appData/models/` | 本地嵌入模型缓存（按设置由 `ModelDownloadService` 自动下载，如 `onnx-community/Qwen3-Embedding-0.6B-ONNX`） | `EmbeddingWorkerService` / `ModelDownloadService` |
+| `appData/logs/` | 运行日志，按模块分子目录（`logs/<module>/`）与启动日志 `dev-start.log` | `logPathService` / 启动脚本 |
+| `appData/attachments/` | 附件数据 | 存储服务 |
+| `appData/backups/` | 升级本地备份 | update 脚本 |
 
-**规范**：代码路径一律经 `appPath.ts`（`getDataRoot` / `getDatabaseDir` / `getProjectRoot`）推导，禁止硬编码。数据区目录可整体删除重建（会丢用户数据，勿在生产环境删）。
+**`appData/` 三类内容边界**（同一目录混放，清理时须区分）：
 
-## 4. 日志区（忽略）
+| 类别 | 内容 | 清理策略 |
+|---|---|---|
+| 业务数据 | `data/`、`database/vectors/`、`agent/memory.db*`、`character-favorites.json`、`vector_registry.json`、`logs/` 当日日志 | **保留**，删除即丢用户数据 |
+| 应用缓存 | `thumbnails/*`（可重建）、`models/`（可重新下载）、`database/vectors/tag_library/`（配置 CSV 后可重扫）、孤儿向量目录、旧日期日志 | 白名单内可清 |
+| Chromium 运行时 | `Local Storage/`、`Session Storage/`、`Network/`、`Preferences`、`Local State`、`SharedStorage*`、`WebStorage/`、`blob_storage/` 与可重建的 `Cache/`、`Code Cache/`、`GPUCache/`、`Dawn*Cache/` | **`Local Storage` 等必须保留**；仅可清缓存类 |
+
+**可清缓存白名单**（应用关闭后）：`appData/Cache/`、`appData/Code Cache/`、`appData/GPUCache/`、`appData/DawnGraphiteCache/`、`appData/DawnWebGPUCache/`、`appData/DevToolsActivePort`、`appData/thumbnails/*`、`appData/logs/*/*_<旧日期>.log`、`appData/models/*`（按需重下）、`appData/database/vectors/tag_library/*`（须同时删 `database/tag_rag_meta.json`）。
+
+**存储规范**：
+- **知识库向量唯一存储位置**：`appData/database/vectors/<sourceType>/<sourceId>/<dim>/vectors.db`；`data/knowledge-base.json` 只存文本与 `metadata.vectorized` 标记，不再内嵌 `vector` 数组（瞬态预计算输入用完即删）。
+- **群聊目录**：统一为 `data/groupChats/`（与 `GroupChatStorageService` 一致），不存在 `group-chats/`、`groupchats/` 变体。
+- **记忆目录**：活跃数据只看 `data/memories/`（`chats/`、`state/`、`chatlog/`、`narrative-memory.db`、`state-versions.db`）；`data/memory/`（单数）与 `memory-tables.db` 属已下线记忆表格遗留，不再使用。
+- `Local Storage/` 承载渲染层收藏、UI 偏好、阅读排印等用户配置，**禁止当作缓存删除**。
+- `agent/memory.db*` 是活跃 Agent 记忆/用量/定时任务/审计库，不是缓存。
+
+**规范**：代码路径一律经 `appPath.ts`（`getDataRoot` / `getDatabaseDir` / `getModelsDir`）与 `getUserDataPath()` 推导，禁止硬编码。数据区目录可整体删除重建（会丢用户数据，勿在生产环境删）。
+
+## 4. 日志（已并入数据区）
 
 | 目录 | 用途 |
 |---|---|
-| `logs/` | 运行日志，按模块分子目录（`logs/<module>/`） |
+| `appData/logs/` | 运行日志，按模块分子目录（`appData/logs/<module>/`）；启动脚本日志 `appData/logs/dev-start.log` |
 
 **规范**：日志只经 `logPathService.getLogDir()` / `getModuleLogDir()` 写入，禁止在根目录或其他位置落 `.log` 文件。
 
-## 5. 临时区（忽略）
+## 5. 临时区与运行时（忽略）
 
 | 目录 | 用途 |
 |---|---|
 | `tmp/` | **所有**运行时临时产物唯一存放地：调试截图、UI 树 dump、tsc/eslint 错误快照、一次性脚本、中间 JSON |
-| `.runtime/` | 便携运行时：start 脚本在系统缺少 Node.js（或版本过低）时自动下载解压到此处（`.runtime/node/`），前置 PATH 使用，零全局安装、零管理员权限 |
+| `.runtime/node/` | 便携 Node.js（启动脚本始终使用，不依赖系统 Node） |
+| `.runtime/release/` | `electron-builder` 打包输出（portable exe / NSIS / win-unpacked） |
+| `.venv/` | 项目根自包含 Python 3.12 + modelscope（绿色包随包分发，不入库） |
 
 **规范**：
 - 任何临时文件（`.tmp-*`、`*.png` 调试截图、`*-errors*.txt`、一次性 `tmp-*.js`）只准写 `tmp/`，禁止落项目根
@@ -92,5 +118,5 @@ creative-cafe/
 
 | 跟踪 | 忽略 |
 |---|---|
-| 代码区全部、文档区全部 | 数据区（appData/database/models/data/knowledge_base）、日志区（logs/）、临时区（tmp/）、测试数据区（scripts/test-output/） |
-| | 依赖（node_modules）、构建产物（dist/build/release）、IDE 工作区（.trae/.dbg/.learnings/.vscode）、环境敏感（.env*/*.local/*.keystore）、OS 文件（Thumbs.db/.DS_Store） |
+| 代码区全部、文档区全部（docs/legacy README 等忽略项除外） | 数据区（appData/）、临时/运行时区（tmp/、.runtime/、.venv/）、测试数据区（scripts/test-output/）、docs/legacy/knowledge_base、docs/legacy/sillytavern-source |
+| | 依赖（node_modules）、构建产物（dist/build）、IDE 工作区（.trae/.dbg/.learnings/.vscode）、环境敏感（.env*/*.local/*.keystore）、OS 文件（Thumbs.db/.DS_Store） |

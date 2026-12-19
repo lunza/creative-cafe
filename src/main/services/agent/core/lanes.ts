@@ -79,7 +79,7 @@ export interface LaneOptions {
  *
  * 解析失败时返回 { _rawArguments }，让工具自行处理原始字符串。
  */
-export function parseToolCallArgs(toolCall: ToolCall): Record<string, unknown> {
+function parseToolCallArgs(toolCall: ToolCall): Record<string, unknown> {
   try {
     return JSON.parse(toolCall.function.arguments || '{}');
   } catch {

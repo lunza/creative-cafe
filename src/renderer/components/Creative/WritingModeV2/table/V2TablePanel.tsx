@@ -1,11 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Checkbox, Input, Popconfirm, Progress, Select, Space, Table, Tabs, Tag, Tooltip, theme, message } from 'antd';
+import { Button, Checkbox, Input, Popconfirm, Progress, Space, Tabs, Tag, Tooltip, theme, message } from 'antd';
 // [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
 import { AppModal as Modal } from '../../../Common/AppModal';
 import {
   TableOutlined,
   PlayCircleOutlined,
-  LinkOutlined,
   RollbackOutlined,
   CheckOutlined,
   ClearOutlined,
@@ -13,7 +12,6 @@ import {
   AppstoreOutlined,
   UnorderedListOutlined,
   TableOutlined as SheetOutlined,
-  ThunderboltOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import type {
@@ -24,95 +22,20 @@ import type {
   V2VersionSnapshotResult,
   V2ChapterOrganizeStatus,
   V2IdConsistencyReport,
-  V2IdSheetStats,
-  V2IdDuplicateGroup,
 } from '../../../../../shared/types/writing-v2.types';
 import { getWritingV2API } from '../../../../services/writingV2Service';
 import { WRITING_DEFAULT_TABLE_TEMPLATE_ID } from '../../../../../shared/constants/writingTableTemplates';
 import { buildTableCsv } from '../../../../../shared/utils/v2TableUtils';
 import V2TableView from './V2TableView';
 import V2TemplateManager from './V2TemplateManager';
+import V2TemplateBindPanel from './V2TemplateBindPanel';
+import { ChapterStatusModal, IdReportModal, ReorganizeRowModal } from './V2TableModals';
+import { UNIQUE_ID_COLUMN, remapRowToHeaderKeys, remapRowToIndexKeys } from './v2TableRowKeys';
 
 interface V2TablePanelProps {
   project: WritingProject;
   /** 当前选中章节索引（整理时作为上下文） */
   chapterIndex: number;
-}
-
-const CHAPTER_STATUS_COLORS: Record<string, string> = {
-  completed: 'green',
-  organized: 'green',
-  organizing: 'blue',
-  processing: 'blue',
-  failed: 'red',
-  error: 'red',
-  pending: 'default',
-};
-
-/**
- * 数据层行 key → UI 列名 key 映射。
- *
- * 主进程存储约定（与对话/记忆模块表格一致，TableEditCommandExecutor 落盘格式）：
- *   key "0" = 流水号（系统内部，UI 不展示）
- *   key "1" = 唯一id（实体去重键，UI 以虚拟首列「唯一id」完整展示，可编辑）
- *   key k(k≥2) = 模板表头第 k-1 列（headers[k-2]）
- * （AI prompt 字段索引 1 基 [1:流水号, 2:唯一id, 3+:模板字段]，解析器统一减 1 后落盘）
- *
- * V2TableView 用 header 字符串作为列 dataIndex（row["姓名"]）。
- * 此函数把数字 key 映射为 header 名；"1" 映射为虚拟列 UNIQUE_ID_COLUMN（保存时经
- * remapRowToIndexKeys 映射回 "1"）；"0"(流水号) 不映射（UI 不展示）；
- * 已是 header 名的 key 原样保留（幂等）。
- * ⚠️ 唯一id 展示列与存储键 "1" 的双向映射必须同步（本函数 + remapRowToIndexKeys + CSV 导出），
- * 任一侧漏改都会导致保存丢 ID。
- */
-const UNIQUE_ID_COLUMN = '唯一id';
-
-function remapRowToHeaderKeys(
-  row: Record<string, unknown> | null | undefined,
-  headers: string[]
-): Record<string, unknown> {
-  if (!row) return {};
-  const mapped: Record<string, unknown> = {};
-  for (const key of Object.keys(row)) {
-    if (/^\d+$/.test(key)) {
-      const idx = parseInt(key, 10);
-      if (idx >= 2) {
-        mapped[headers[idx - 2] ?? key] = row[key];
-      } else if (idx === 1) {
-        // "1"(唯一id)：虚拟首列展示（可编辑，保存回 "1"）
-        mapped[UNIQUE_ID_COLUMN] = row[key];
-      }
-      // "0"(流水号)：系统键，不映射（UI 不展示）
-    } else {
-      mapped[key] = row[key];
-    }
-  }
-  return mapped;
-}
-
-/**
- * remapRowToHeaderKeys 的逆操作：UI 列名 key → 数据层存储 key。
- * 保存前调用，确保落盘格式与主进程数据层一致（dedup/AI prompt 依赖存储键约定）。
- * 数字 key（含系统键 "0"/"1"）原样保留；「唯一id」列名映射回存储键 "1"；
- * 其余非数字 key（表头名）按 header 索引转回存储键（第 c 列 → String(c + 2)）。
- */
-function remapRowToIndexKeys(
-  row: Record<string, unknown> | null | undefined,
-  headers: string[]
-): Record<string, unknown> {
-  if (!row) return {};
-  const mapped: Record<string, unknown> = {};
-  for (const key of Object.keys(row)) {
-    if (/^\d+$/.test(key)) {
-      mapped[key] = row[key];
-    } else if (key === UNIQUE_ID_COLUMN) {
-      mapped['1'] = row[key];
-    } else {
-      const idx = headers.indexOf(key);
-      mapped[idx >= 0 ? String(idx + 2) : key] = row[key];
-    }
-  }
-  return mapped;
 }
 
 /**
@@ -548,65 +471,14 @@ const V2TablePanel: React.FC<V2TablePanelProps> = ({ project, chapterIndex }) =>
   // ---------- 未绑定模板 ----------
   if (!config || !config.associatedTemplateId) {
     return (
-      <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, overflow: 'auto', height: '100%' }}>
-        <div style={{ fontSize: 12, color: token.colorTextSecondary }}>
-          表格整理用于把章节内容中的设定（角色/物品/事件等）自动沉淀为结构化表格，并在后续生成与剧情检查中作为上下文注入。
-        </div>
-        <div style={{ fontSize: 13, fontWeight: 600 }}>绑定表格模板</div>
-        <Select
-          placeholder="选择模板"
-          value={selectedTemplateId}
-          onChange={setSelectedTemplateId}
-          style={{ width: '100%' }}
-          options={templates.map((t) => ({
-            label: (
-              <span>
-                {t.id === WRITING_DEFAULT_TABLE_TEMPLATE_ID && '⭐ '}
-                {t.name}
-                <span style={{ color: token.colorTextTertiary, fontSize: 11 }}>（{t.sheets.length} 个表）</span>
-                {t.id === WRITING_DEFAULT_TABLE_TEMPLATE_ID && (
-                  <span style={{ color: token.colorTextTertiary, fontSize: 11 }}> 默认</span>
-                )}
-                {t.custom && (
-                  <Tag color="blue" style={{ marginLeft: 6, fontSize: 10 }}>
-                    自定义
-                  </Tag>
-                )}
-              </span>
-            ),
-            value: t.id,
-          }))}
-        />
-        {selectedTemplateId &&
-          (() => {
-            const tpl = templates.find((t) => t.id === selectedTemplateId);
-            return tpl ? (
-              <div style={{ fontSize: 12, color: token.colorTextSecondary }}>
-                {tpl.sheets.map((s) => s.name).join(' / ')}
-              </div>
-            ) : null;
-          })()}
-        <Space>
-          <Button
-            type="primary"
-            icon={<LinkOutlined />}
-            loading={binding}
-            disabled={templates.length === 0}
-            onClick={handleBindTemplate}
-          >
-            绑定并初始化表格
-          </Button>
-          <Button icon={<AppstoreOutlined />} onClick={() => setManagerOpen(true)}>
-            模板管理
-          </Button>
-        </Space>
-        <V2TemplateManager
-          open={managerOpen}
-          templates={templates}
-          onClose={() => setManagerOpen(false)}
-          onChanged={loadTemplates}
-        />
-      </div>
+      <V2TemplateBindPanel
+        templates={templates}
+        selectedTemplateId={selectedTemplateId}
+        onSelectTemplate={setSelectedTemplateId}
+        binding={binding}
+        onBind={handleBindTemplate}
+        onTemplatesChanged={loadTemplates}
+      />
     );
   }
 
@@ -813,192 +685,30 @@ const V2TablePanel: React.FC<V2TablePanelProps> = ({ project, chapterIndex }) =>
       </div>
 
       {/* 章节整理状态 */}
-      <Modal
-        title="章节整理状态"
+      <ChapterStatusModal
         open={statusModalOpen}
-        onCancel={() => setStatusModalOpen(false)}
-        footer={null}
-        width={480}
-      >
-        {chapterStatus.length === 0 ? (
-          <div style={{ padding: 16, textAlign: 'center', color: token.colorTextTertiary, fontSize: 12 }}>
-            暂无整理记录
-          </div>
-        ) : (
-          chapterStatus.map((s) => (
-            <div
-              key={s.chapterIndex}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '6px 0',
-                borderBottom: `1px solid ${token.colorFillQuaternary}`,
-                fontSize: 12,
-              }}
-            >
-              <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                第 {s.chapterIndex + 1} 章 {s.title}
-              </span>
-              <Tag color={CHAPTER_STATUS_COLORS[s.status] ?? 'default'} style={{ marginInlineEnd: 0 }}>
-                {s.status}
-              </Tag>
-            </div>
-          ))
-        )}
-      </Modal>
+        onClose={() => setStatusModalOpen(false)}
+        status={chapterStatus}
+      />
 
       {/* ID 一致性校验报告（完整明细） */}
-      <Modal
-        title="ID 一致性校验报告"
+      <IdReportModal
         open={reportModalOpen}
-        onCancel={() => setReportModalOpen(false)}
-        footer={null}
-        width={720}
-      >
-        {idReport && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <Tag color={idReport.ok ? 'green' : 'orange'} style={{ marginInlineEnd: 0 }}>
-                {idReport.ok ? '校验通过' : '发现问题'}
-              </Tag>
-              <span style={{ fontSize: 12 }}>{idReport.summary}</span>
-              {idReport.dedupRemoved > 0 && (
-                <Tag color="red">全局去重移除 {idReport.dedupRemoved} 行</Tag>
-              )}
-            </div>
-
-            {/* 逐表统计 */}
-            <Table
-              size="small"
-              rowKey="sheetName"
-              pagination={false}
-              dataSource={idReport.sheets}
-              columns={[
-                { title: '表名', dataIndex: 'sheetName', width: 90 },
-                { title: '行数', dataIndex: 'totalRows', width: 56 },
-                {
-                  title: '缺 ID 行',
-                  dataIndex: 'missingIdRows',
-                  render: (rows: number[], r: V2IdSheetStats) =>
-                    rows.length === 0 ? (
-                      '—'
-                    ) : (
-                      <span>
-                        {rows.length} 行（行 {rows.join(',')}）
-                        {r.missingPreExisting > 0 && (
-                          <Tag color="default" style={{ marginLeft: 4 }}>
-                            存量 {r.missingPreExisting}
-                          </Tag>
-                        )}
-                      </span>
-                    ),
-                },
-                {
-                  title: '重复 ID',
-                  dataIndex: 'duplicateIds',
-                  render: (groups: V2IdDuplicateGroup[]) =>
-                    groups.length === 0 ? (
-                      '—'
-                    ) : (
-                      groups.map((g) => (
-                        <div key={g.id}>
-                          {g.id}（行 {g.rows.join(',')}）
-                          {g.preExisting && (
-                            <Tag color="default" style={{ marginLeft: 4 }}>
-                              存量
-                            </Tag>
-                          )}
-                        </div>
-                      ))
-                    ),
-                },
-              ]}
-            />
-
-            {/* 悬空引用 */}
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>
-                悬空引用（{idReport.danglingRefs.length}）
-              </div>
-              {idReport.danglingRefs.length === 0 ? (
-                <div style={{ fontSize: 12, color: token.colorTextTertiary }}>
-                  无——所有引用型字段均指向真实存在的唯一 ID
-                </div>
-              ) : (
-                idReport.danglingRefs.map((d, i) => (
-                  <div key={i} style={{ fontSize: 12, padding: '2px 0' }}>
-                    {d.sheetName} 行{d.row}：{d.column}={d.value} 悬空
-                    {d.preExisting && (
-                      <Tag color="default" style={{ marginLeft: 4 }}>
-                        存量
-                      </Tag>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* 自动修正 */}
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>
-                自动修正（{idReport.fixes.length}）
-              </div>
-              {idReport.fixes.length === 0 ? (
-                <div style={{ fontSize: 12, color: token.colorTextTertiary }}>无</div>
-              ) : (
-                idReport.fixes.map((f, i) => (
-                  <div key={i} style={{ fontSize: 12, padding: '2px 0' }}>
-                    [{f.action}] {f.original} → {f.detail}
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* 需人工核查 */}
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}>
-                需人工核查（{idReport.manualReview.length}）
-              </div>
-              {idReport.manualReview.length === 0 ? (
-                <div style={{ fontSize: 12, color: token.colorTextTertiary }}>无</div>
-              ) : (
-                idReport.manualReview.map((m, i) => (
-                  <div key={i} style={{ fontSize: 12, padding: '2px 0', color: token.colorWarning }}>
-                    {m}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        )}
-      </Modal>
+        onClose={() => setReportModalOpen(false)}
+        report={idReport}
+      />
 
       {/* 单行 AI 重整理 */}
-      <Modal
-        title={
-          <Space>
-            <ThunderboltOutlined />
-            重新整理该行（{activeSheet} 第 {(reorgModal?.rowIndex ?? 0) + 1} 行）
-          </Space>
-        }
+      <ReorganizeRowModal
         open={!!reorgModal}
+        sheetName={activeSheet}
+        rowIndex={reorgModal?.rowIndex ?? 0}
+        requirement={reorgRequirement}
+        onChangeRequirement={setReorgRequirement}
         onCancel={() => setReorgModal(null)}
         onOk={confirmReorganizeRow}
-        okText="开始整理"
-        okButtonProps={{ loading: reorganizingRow !== null }}
-        width={520}
-      >
-        <div style={{ fontSize: 12, color: token.colorTextSecondary, marginBottom: 8 }}>
-          AI 将按以下要求重新提取/改写这一行的各列内容：
-        </div>
-        <Input.TextArea
-          rows={3}
-          value={reorgRequirement}
-          onChange={(e) => setReorgRequirement(e.target.value)}
-          placeholder="如：这一行的关系描述不准确，请根据第 3 章内容修正"
-        />
-      </Modal>
+        loading={reorganizingRow !== null}
+      />
 
       {/* 模板管理 */}
       <V2TemplateManager

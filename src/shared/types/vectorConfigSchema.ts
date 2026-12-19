@@ -16,8 +16,7 @@
  *   （settings.json 中可能存在尚未在 `VectorConfig` 中声明的 legacy 字段，
  *   如 `remoteApiKeyTransmission` 等，这些字段同样合法）
  * - 【M-15/S-9】vectorStoreMode/autoRetrieveContext/contextTopK/contextMinScore
- *   四个孤儿子键已从白名单移除（全仓无消费），存量磁盘值由
- *   settingMigrations v3 迁移钩子剥离
+ *   四个孤儿子键已从白名单移除（全仓无消费）
  */
 
 /**

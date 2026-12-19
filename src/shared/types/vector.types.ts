@@ -1,14 +1,14 @@
 /**
  * 向量相关统一类型定义（单一真源）
  *
- * 本文件合并了原 `src/shared/types/vector.ts` 与 `src/main/types/vectorConfig.ts`
- * 中重复定义的向量数据类型，取字段并集作为统一契约。后续消费方迁移后，
- * 旧定义将被移除；当前为兼容期，旧定义暂不删除。
+ * [2026-12-16] 已完成收口：原 `src/shared/types/vector.ts` 与 `src/main/types/vectorConfig.ts`
+ * 中重复定义的向量数据类型已统一到本文件；`main/types/vectorConfig.ts` 仅保留配置参数
+ * （VectorConfig / EmbeddingResult 等）并 re-export 本文件类型，不再重复声明。
  *
  * 设计原则：
- * - 仅包含"向量数据"相关类型（VectorItem / SearchResult / 上下文 / 检索选项）
- * - 不包含 `VectorConfig`（配置参数）、`EmbeddingResult`（嵌入结果）等
- *   非"向量数据"概念，这些仍由 `src/main/types/vectorConfig.ts` 维护
+ * - 包含向量数据、源类型枚举、知识条目等共享类型
+ * - `VectorConfig`（配置参数）、`EmbeddingResult`（嵌入结果）仍由
+ *   `src/main/types/vectorConfig.ts` 维护
  * - 字段语义对齐 `vector_registry.json` 与 `vectors.db` 的存储结构
  */
 
@@ -17,6 +17,38 @@ export type EmbeddingMode = 'remote' | 'local' | 'disabled';
 
 /** 向量存储后端模式（当前仅 sqlite-vec） */
 export type VectorStoreMode = 'sqlite-vec';
+
+/** 向量源类型枚举 — 严格对应 vector_registry.json 的 sourceType 字段 */
+export enum VectorSourceType {
+  /** 世界书向量化 */
+  WORLDBOOK = 'worldbook',
+  /** 知识库-文档上传（PDF/Word/Excel/TXT/MD） */
+  KNOWLEDGE = 'knowledge',
+  /** 知识库-手动新增知识条目（存储于 default 目录） */
+  MANUAL_KNOWLEDGE = 'manual_knowledge',
+  /** 角色卡聊天记录（预留接口） */
+  CHARACTER_CHAT = 'character_chat',
+  /** RAG 标签库（Danbooru/e621 标签向量化，用于 AI 生成特征时语义检索参考） */
+  TAG_LIBRARY = 'tag_library',
+}
+
+/** 获取源类型的默认存储路径配置 */
+export interface SourceTypeStorageConfig {
+  /** 存储目录名（相对于 vectors/ 目录） */
+  storageDir: string;
+  /** 是否为每个条目创建独立子目录 */
+  perEntrySubdir: boolean;
+  /** 默认文件名前缀 */
+  filePrefix: string;
+}
+
+export const VectorSourceTypeStorageConfig: Record<VectorSourceType, SourceTypeStorageConfig> = {
+  [VectorSourceType.WORLDBOOK]: { storageDir: 'worldbook', perEntrySubdir: true, filePrefix: 'wb' },
+  [VectorSourceType.KNOWLEDGE]: { storageDir: 'knowledge', perEntrySubdir: true, filePrefix: 'kb' },
+  [VectorSourceType.MANUAL_KNOWLEDGE]: { storageDir: 'default', perEntrySubdir: true, filePrefix: 'manual' },
+  [VectorSourceType.CHARACTER_CHAT]: { storageDir: 'character_chat', perEntrySubdir: true, filePrefix: 'chat' },
+  [VectorSourceType.TAG_LIBRARY]: { storageDir: 'tag_library', perEntrySubdir: true, filePrefix: 'tag' },
+};
 
 /**
  * 向量项 - vectors.db 中的单条向量记录
@@ -115,7 +147,7 @@ export interface ContextItem {
  * @property tags                   标签
  * @property relatedCharacterIds    关联角色卡 ID 列表
  * @property relatedWorldBookPaths  关联世界书路径列表
- * @property vector                 可选的预计算向量
+ * @property vector                 仅作预计算输入的瞬态字段，不落盘（向量唯一存储在 vectors.db）
  * @property metadata               嵌入元数据
  */
 export interface KnowledgeItem {
@@ -148,6 +180,30 @@ export interface KnowledgeMetadata {
   embeddingMode: EmbeddingMode;
   embeddingModel: string;
   tokenCount: number;
+  /** 向量是否已写入 vectors.db（替代按 item.vector 是否存在判断；避免向量重复落盘） */
+  vectorized?: boolean;
+  /** 文档上传链路：知识条目 ↔ 向量存储 sourceId ↔ 注册表 sourceId 的唯一锚点 */
+  documentId?: string;
+  fileName?: string;
+  worldBookEntryUid?: string;
+  worldBookEntryName?: string;
+  worldBookEntryKey?: string[];
+  worldBookEntryKeySecondary?: string[];
+  worldBookEntryComment?: string;
+  worldBookEntryContent?: string;
+  worldBookDescription?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  uploadedAt?: number;
+  processedAt?: number;
+  processingTime?: number;
+  /** 条目归属的向量源类型（知识库文档 / 手动知识 / 世界书等） */
+  sourceType?: VectorSourceType;
+  entryOrder?: number;
+  entryPosition?: number;
+  entryProbability?: number;
+  entryGroup?: string;
+  isWorldBookEntry?: boolean;
 }
 
 /**
@@ -201,4 +257,71 @@ export interface SearchOptions {
  */
 export interface DeleteOptions {
   sourceType?: string;
+}
+
+/**
+ * 向量配置接口 - 仅包含配置参数，不包含向量数据。
+ * 配置大小应保持在 10KB 以下；向量数组存储在独立的 vectors.db 文件中。
+ */
+export interface VectorConfig {
+  embeddingMode: EmbeddingMode;
+  remoteModel: string;
+  remoteApiUrl: string;
+  remoteApiKey: string;
+  /** 远程 Embedding API Key 传递方式：'header'（默认）走 Authorization 头，'body' 走请求体 api_key */
+  remoteApiKeyTransmission?: 'header' | 'body';
+  localModel: string;
+  cacheEnabled: boolean;
+  cacheL1Size: number;
+  cacheL1TTL: number;
+  cacheL2TTL: number;
+  defaultTopK: number;
+  minSimilarityScore: number;
+  contextWindowTokens: number;
+  autoVectorizeWorldBook: boolean;
+  autoVectorizeKnowledge: boolean;
+  dimension?: number;
+  /**
+   * Embedding 模型单次输入的最大 token 预算（超长文本在 generateEmbedding 内截断）。
+   * 默认 480；完整内容仍存于向量元数据供注入，截断仅影响用于检索的 embedding 文本。
+   */
+  embeddingMaxInputTokens?: number;
+}
+
+export interface EmbeddingResult {
+  success: boolean;
+  vector?: number[];
+  error?: string;
+  dimension?: number;
+  model?: string;
+  mode?: string;
+}
+
+export interface BatchEmbeddingResult {
+  success: boolean;
+  vectors?: number[][];
+  error?: string;
+  /** 缓存命中条数（embedWithCache 管线统计；调用方可选读） */
+  cacheHits?: number;
+}
+
+export interface ConnectionTestResult {
+  success: boolean;
+  mode: string;
+  dimension: number;
+  error?: string;
+  details?: string;
+  model?: string;
+}
+
+export interface ModeInfo {
+  success: boolean;
+  mode: string;
+  dimension: number;
+}
+
+export interface ModeSetResult {
+  success: boolean;
+  mode?: string;
+  error?: string;
 }

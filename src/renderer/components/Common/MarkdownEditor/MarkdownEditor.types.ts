@@ -138,11 +138,3 @@ export interface MarkdownEditorContextType {
   setEditorContent: (content: string) => void;
   getEditorElement: () => HTMLElement | null;
 }
-
-/**
- * 编辑器初始化状态
- */
-export interface EditorState {
-  isInitialized: boolean;
-  error: Error | null;
-}

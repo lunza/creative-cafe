@@ -1,0 +1,10 @@
+.style-center-container {
+  padding: 16px 24px;
+  height: 100%;
+  overflow: auto;
+}
+
+.style-center-card {
+  max-width: 1180px;
+  margin: 0 auto;
+}

@@ -5,7 +5,7 @@
  *
  * 用途：
  *  - 持久化管理所有自定义分类（跨角色卡共享、重启后保留）
- *  - 取代 `CharacterTraitManifestV2.customCategories` 字段作为分类的唯一读取源
+ *  - 自定义分类的唯一读取源（跨角色卡共享）
  *  - 系统分类（`SYSTEM_TRAIT_CATEGORIES`）仍由代码常量提供，不写入此文件
  *
  * 存储路径设计：
@@ -32,12 +32,6 @@
  *  - 文件不存在 → 返回空白字典 `{ version: 1, categories: [], updatedAt: Date.now() }`
  *  - 文件损坏/JSON 解析失败 → 返回空白字典，记录 error 日志（不覆盖磁盘文件）
  *  - 写入失败 → 记录 error 日志，方法静默返回（下次 load 仍能返回上次成功写入的状态）
- *
- * 与 `CharacterTraitManifestV2.customCategories` 的迁移关系：
- *  - 首次加载时，由上层（`characterTraitService` / `characterTraitStore`）调用
- *    `migrateFromManifest(manifest.customCategories)` 将各角色卡的旧分类合并到全局字典
- *  - 合并按 `name` 大小写不敏感去重，仅追加字典中不存在的分类
- *  - 迁移后角色卡 manifest 的 `customCategories` 字段不再作为读取源（保留字段以兼容旧文件）
  */
 
 import * as fs from 'fs';
@@ -358,76 +352,6 @@ class CategoryDictionaryService {
     }
     const dictionary = this.loadDictionary();
     return this.findByName(dictionary.categories, name.trim()) !== null;
-  }
-
-  /**
-   * 将角色卡 manifest 的 `customCategories` 合并到全局字典（数据迁移）。
-   *
-   * Spec: fix-asset-trait-and-scene-defects / 既有数据迁移 Scenario
-   *
-   * 行为：
-   *  - 入参为空数组或非数组：直接 return（无操作）
-   *  - 按 `name` 大小写不敏感去重，仅追加字典中不存在的分类
-   *  - 追加分类的 id 重新用 `genTraitId()` 生成（不复用 manifest 中的旧 id，
-   *    因为旧 id 可能与全局字典中已有分类的 id 冲突）
-   *  - 追加分类的 order 从 `100 + 当前分类数` 起递增
-   *  - 入参中的系统分类（`isSystem=true`）被过滤掉（全局字典不存储系统分类）
-   *  - 若实际追加了分类，则 saveDictionary 落盘；若无追加（全部已存在），不写盘
-   *
-   * @param customCategories 角色卡 manifest 的 customCategories 字段
-   */
-  migrateFromManifest(customCategories: TraitCategory[]): void {
-    if (!Array.isArray(customCategories) || customCategories.length === 0) {
-      return;
-    }
-
-    const dictionary = this.loadDictionary();
-    let addedCount = 0;
-
-    for (const raw of customCategories) {
-      const normalized = this.normalizeCategory(raw);
-      if (!normalized) {
-        // 字段不完整，跳过
-        continue;
-      }
-      // 全局字典不存储系统分类（系统分类由常量提供）
-      if (raw.isSystem === true) {
-        continue;
-      }
-
-      // 大小写不敏感查重
-      if (this.findByName(dictionary.categories, normalized.name)) {
-        continue;
-      }
-
-      // 追加新分类：重新生成 id 与 order，避免与全局字典既有项冲突
-      dictionary.categories.push({
-        id: genTraitId(),
-        name: normalized.name,
-        icon: normalized.icon,
-        isSystem: false,
-        order: CUSTOM_CATEGORY_ORDER_BASE + dictionary.categories.length,
-      });
-      addedCount += 1;
-    }
-
-    if (addedCount > 0) {
-      dictionary.updatedAt = Date.now();
-      this.saveDictionary(dictionary);
-      console.log(
-        '[CategoryDictionaryService] migrateFromManifest: added',
-        addedCount,
-        'categories (source count=',
-        customCategories.length,
-        ')'
-      );
-    } else {
-      console.log(
-        '[CategoryDictionaryService] migrateFromManifest: no new categories to add (source count=',
-        customCategories.length,
-        ')'
-      );
-    }
   }
 
   /**

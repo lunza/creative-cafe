@@ -17,15 +17,6 @@ import type { TrpgConfigV3 } from '../../../../../shared/types/chatMode.types';
 
 /** 会与 `scenarioRules` 重复的全局设定字段。 */
 export type TrpgRuleField = 'scene' | 'globalGoal' | 'globalRules' | 'boundaries';
-
-/** 字段在提示词里的中文标签（与 `scenarioRules` 内小节标题保持一致）。 */
-export const TRPG_RULE_FIELD_LABELS: Record<TrpgRuleField, string> = {
-  scene: '场景',
-  globalGoal: '全局目标',
-  globalRules: '全局规则',
-  boundaries: '剧情边界',
-};
-
 /** 字段在提示词里的展示前缀（含「最高优先级」等既有措辞）。 */
 export const TRPG_RULE_FIELD_PREFIXES: Record<TrpgRuleField, string> = {
   scene: '场景',

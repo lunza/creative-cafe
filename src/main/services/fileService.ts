@@ -2,13 +2,14 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import { createLogger } from './logger';
+import { getUserDataPath } from '../utils/appPath';
 
 const logger = createLogger('file-service');
 
 class FileService {
+  /** 统一收口到数据区 data：开发/便携为 appData/data，安装版为 userData/data */
   private getDataDir(): string {
-    const projectRoot = process.cwd();
-    return path.join(projectRoot, 'data');
+    return path.join(getUserDataPath(), 'data');
   }
 
   async exists(filePath: string): Promise<boolean> {

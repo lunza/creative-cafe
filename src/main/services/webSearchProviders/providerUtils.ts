@@ -54,6 +54,66 @@ export async function fetchWithTimeout(
 }
 
 /**
+ * 发起搜索请求并解析 JSON（Tavily / SearXNG / Custom 共用）。
+ * 统一错误文案：`{label} search failed (network error)` / `HTTP ...` / `invalid JSON response`。
+ */
+export async function fetchSearchJson<T>(
+  label: string,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(
+      url,
+      {
+        ...init,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': DEFAULT_USER_AGENT,
+          ...(init.headers ?? {}),
+        },
+      },
+      timeoutMs
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`${label} search failed (network error): ${reason}`);
+  }
+
+  if (!response.ok) {
+    const errBody = await safeReadErrorBody(response);
+    throw new Error(
+      `${label} search failed: HTTP ${response.status} ${response.statusText}` +
+        (errBody ? ` — ${errBody}` : '')
+    );
+  }
+
+  try {
+    return (await response.json()) as T;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`${label} search failed: invalid JSON response (${reason})`);
+  }
+}
+
+/** 将 `{ results: [{ title, url, snippet? | content? }] }` 响应归一为 SearchResult[]（过滤无 url 项） */
+export function normalizeJsonResults(
+  raw: Array<{ title?: string; url?: string; snippet?: string; content?: string }> | undefined,
+  source: string
+): SearchResult[] {
+  return (raw ?? [])
+    .map((r) => ({
+      title: (r.title ?? '').trim(),
+      snippet: (r.snippet ?? r.content ?? '').trim(),
+      url: (r.url ?? '').trim(),
+      source,
+    }))
+    .filter((r) => r.url.length > 0);
+}
+
+/**
  * 从 URL 提取 hostname（小写）。解析失败返回空串。
  */
 export function extractHostname(url: string): string {

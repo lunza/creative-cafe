@@ -45,7 +45,7 @@ import {
 import { useAppStore } from '../store';
 import { themeOf, type Palette } from '../theme';
 import type { CharacterSummary } from '../types';
-import { loadRecentChats, removeRecentChat, type RecentChat } from '../recentChatsStore';
+import { loadRecentChats, type RecentChat } from '../recentChatsStore';
 import { clearReadingProgress } from '../readingStore';
 
 export function CharacterListScreen() {
@@ -76,24 +76,23 @@ export function CharacterListScreen() {
       else setLoading(true);
       setError(null);
       try {
-        // 并行拉取角色列表、收藏与最近会话（收藏/最近失败不阻断列表）
-        const [list, favs, recent] = await Promise.all([
+        // 先并行拉取角色列表与收藏（收藏失败不阻断列表）；最近会话需要角色列表与 LAN 摘要接口
+        const [list, favs] = await Promise.all([
           fetchCharacters(baseUrl),
           fetchFavorites(baseUrl).catch(() => [] as FavoriteItem[]),
-          loadRecentChats().catch(() => [] as RecentChat[]),
         ]);
         setCharacters(list);
         setFavorites(favs);
-        // 角色已删除的记录自动清理（同时清理其阅读进度）
-        const idSet = new Set(list.map(c => c.id));
-        const valid = recent.filter(r => idSet.has(r.id));
-        setRecents(valid);
-        recent
-          .filter(r => !idSet.has(r.id))
-          .forEach(r => {
-            removeRecentChat(r.id).catch(() => {});
-            clearReadingProgress(r.id).catch(() => {});
-          });
+        // [2026-12-18] B-02：最近会话不落本地业务数据；仅存角色 id 顺序，
+        // 名称/头像取自列表，摘要从电脑端实时拉取；已删除角色的记录与阅读进度一并清理
+        const { items, removedIds } = await loadRecentChats(baseUrl, list).catch(() => ({
+          items: [] as RecentChat[],
+          removedIds: [] as string[],
+        }));
+        setRecents(items);
+        removedIds.forEach(id => {
+          clearReadingProgress(id).catch(() => {});
+        });
       } catch (err) {
         const e = err instanceof ApiError ? err : null;
         setError(e ? e.message : `加载失败：${String(err)}`);
@@ -338,7 +337,9 @@ export function CharacterListScreen() {
                             <Text style={styles.recentName} numberOfLines={1}>
                               {r.name}
                             </Text>
-                            <Text style={styles.recentTime}>{formatRelative(r.updatedAt)}</Text>
+                            {r.updatedAt ? (
+                              <Text style={styles.recentTime}>{formatRelative(r.updatedAt)}</Text>
+                            ) : null}
                           </View>
                           <Text style={styles.recentSummary} numberOfLines={2}>
                             {r.summary}

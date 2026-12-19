@@ -1,13 +1,11 @@
 /**
  * settings.json 文件 I/O 辅助（Spec: settings-feature-optimization-report / H-2 + H-4 + H-12）
  *
- * 解决三个深层顽疾：
+ * 解决两个深层顽疾：
  * 1. 非原子写：writeFileSync 直接覆盖，崩溃中途产生半截 JSON（DC-3/ST-3）
  *    → tmp 文件 + rename 原子替换
  * 2. 损坏零恢复：坏文件静默留存，IPC 返回内存默认值，磁盘永不修复（ST-3/DC-2）
  *    → 读取失败时备份坏文件为 .corrupt-<时间戳> 并原子重写空对象
- * 3. 无迁移：parse 后即用，结构演进靠隐式兜底（DC-2）
- *    → 读取成功后先过 migrateSettings 迁移链（shared/settingMigrations.ts）
  *
  * 纯 fs 模块，不导入 electron，可在 vitest node 环境单测。
  *
@@ -19,7 +17,6 @@
 
 import fs from 'fs';
 import fsp from 'fs/promises';
-import { migrateSettings } from '../../shared/settingMigrations';
 
 export type SettingsLogLevel = 'error' | 'warn' | 'info' | 'debug';
 export type SettingsLogFn = (message: string, type?: SettingsLogLevel, context?: any) => void;
@@ -80,26 +77,24 @@ export function recoverCorruptSettingsFile(filePath: string, log: SettingsLogFn)
 }
 
 export interface SettingsReadResult {
-  /** 迁移后的设置对象；文件不存在时为 null */
+  /** 设置对象；文件不存在时为 null */
   data: any;
   /** 是否触发了损坏恢复 */
   corrupted: boolean;
-  /** 迁移变更清单（审计用） */
-  migrated: string[];
-  /** 读取/迁移结果与磁盘内容不一致（损坏恢复或迁移发生），调用方应原子回写 */
+  /** 读取结果与磁盘内容不一致（损坏恢复发生），调用方应原子回写 */
   needsWriteBack: boolean;
 }
 
 /**
- * settings.json 统一读取入口：读取 → 损坏恢复 → schema 迁移。
+ * settings.json 统一读取入口：读取 → 损坏恢复。
  * 三个原读取路径（storageService.getSettings / getSettingsAsync / storageManager.readFromSettingsFile）
- * 全部收敛到本函数，保证损坏恢复与迁移行为一致。
+ * 全部收敛到本函数，保证损坏恢复行为一致。
  */
 export function readSettingsFile(settingsPath: string, log: SettingsLogFn): SettingsReadResult {
   const file = readJsonFile(settingsPath);
 
   if (file.status === 'missing') {
-    return { data: null, corrupted: false, migrated: [], needsWriteBack: false };
+    return { data: null, corrupted: false, needsWriteBack: false };
   }
 
   if (file.status === 'corrupt') {
@@ -107,17 +102,10 @@ export function readSettingsFile(settingsPath: string, log: SettingsLogFn): Sett
       errorLocation: 'settingsFileIO.ts:readSettingsFile'
     });
     const recovered = recoverCorruptSettingsFile(settingsPath, log);
-    return { data: recovered, corrupted: true, migrated: [], needsWriteBack: recovered !== null };
+    return { data: recovered, corrupted: true, needsWriteBack: recovered !== null };
   }
 
-  const { setting, changes, needsWriteBack } = migrateSettings(file.data);
-  if (changes.length > 0) {
-    log(`settings.json schema 迁移完成（v1→当前）: ${changes.join('; ')}`, 'info', {
-      errorLocation: 'settingsFileIO.ts:readSettingsFile',
-      changes
-    });
-  }
-  return { data: setting, corrupted: false, migrated: changes, needsWriteBack };
+  return { data: file.data, corrupted: false, needsWriteBack: false };
 }
 
 // ========== 异步变体（L-4/ST-7：启动期同步 I/O 异步化） ==========
@@ -158,12 +146,12 @@ export async function recoverCorruptSettingsFileAsync(filePath: string, log: Set
   }
 }
 
-/** 异步版 settings.json 统一读取入口：读取 → 损坏恢复 → schema 迁移（L-4/ST-7）。 */
+/** 异步版 settings.json 统一读取入口：读取 → 损坏恢复（L-4/ST-7）。 */
 export async function readSettingsFileAsync(settingsPath: string, log: SettingsLogFn): Promise<SettingsReadResult> {
   const file = await readJsonFileAsync(settingsPath);
 
   if (file.status === 'missing') {
-    return { data: null, corrupted: false, migrated: [], needsWriteBack: false };
+    return { data: null, corrupted: false, needsWriteBack: false };
   }
 
   if (file.status === 'corrupt') {
@@ -171,15 +159,8 @@ export async function readSettingsFileAsync(settingsPath: string, log: SettingsL
       errorLocation: 'settingsFileIO.ts:readSettingsFileAsync'
     });
     const recovered = await recoverCorruptSettingsFileAsync(settingsPath, log);
-    return { data: recovered, corrupted: true, migrated: [], needsWriteBack: recovered !== null };
+    return { data: recovered, corrupted: true, needsWriteBack: recovered !== null };
   }
 
-  const { setting, changes, needsWriteBack } = migrateSettings(file.data);
-  if (changes.length > 0) {
-    log(`settings.json schema 迁移完成（v1→当前）: ${changes.join('; ')}`, 'info', {
-      errorLocation: 'settingsFileIO.ts:readSettingsFileAsync',
-      changes
-    });
-  }
-  return { data: setting, corrupted: false, migrated: changes, needsWriteBack };
+  return { data: file.data, corrupted: false, needsWriteBack: false };
 }

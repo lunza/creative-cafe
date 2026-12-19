@@ -135,70 +135,6 @@ export function standardizeWorldBookContent(content: any): any {
   return standardized;
 }
 
-export function formatWorldBookToDocument(content: any, worldBookName: string): string {
-  let document = `# 世界书：${worldBookName}\n\n`;
-  
-  const entriesObj = content?.entries;
-  if (entriesObj && typeof entriesObj === 'object') {
-    const entryKeys = Object.keys(entriesObj).sort((a, b) => parseInt(a) - parseInt(b));
-    
-    for (const key of entryKeys) {
-      const entry = entriesObj[key];
-      if (!entry) continue;
-      
-      const entryName = entry.comment || entry.name || `条目 ${key}`;
-      document += `## ${entryName}\n\n`;
-      
-      if (entry.key && Array.isArray(entry.key) && entry.key.length > 0) {
-        document += `关键词：${entry.key.join(', ')}\n\n`;
-      }
-      
-      if (entry.keysecondary && Array.isArray(entry.keysecondary) && entry.keysecondary.length > 0) {
-        document += `次要关键词：${entry.keysecondary.join(', ')}\n\n`;
-      }
-      
-      const entryContent = entry.content || '';
-      if (entryContent) {
-        document += `${entryContent}\n\n`;
-      } else {
-        document += `（无内容）\n\n`;
-      }
-      
-      document += `---\n\n`;
-    }
-  }
-  
-  return document;
-}
-
-export function formatEntryForEdit(entry: any): any {
-  return {
-    comment: entry.comment || '',
-    key: Array.isArray(entry.key) ? entry.key : (entry.key ? [String(entry.key)] : []),
-    keysecondary: Array.isArray(entry.keysecondary) ? entry.keysecondary : (entry.keysecondary ? [String(entry.keysecondary)] : []),
-    content: entry.content || '',
-    order: entry.order !== undefined ? entry.order : 0,
-    probability: entry.probability !== undefined ? entry.probability : 100,
-    depth: entry.depth !== undefined ? entry.depth : 0,
-    position: entry.position || 'after_char',
-    group: entry.group || '',
-    disable: entry.disable || false,
-    constant: entry.constant || false,
-    selective: entry.selective || false,
-    useRegex: entry.useRegex !== undefined ? entry.useRegex : (entry.use_regex || false),
-    vectorized: entry.vectorized || false,
-    caseSensitive: entry.caseSensitive !== undefined ? entry.caseSensitive : (entry.case_sensitive || false),
-    automationId: entry.automationId || '',
-    scanDepth: entry.scanDepth || 0,
-    displayIndex: entry.displayIndex || 0,
-    matchWholeWords: entry.matchWholeWords || false,
-    useGroupScoring: entry.useGroupScoring || false,
-    excludeRecursion: entry.excludeRecursion || false,
-    preventRecursion: entry.preventRecursion || false,
-    delayUntilRecursion: entry.delayUntilRecursion ?? 0
-  };
-}
-
 /**
  * 创建世界书的默认条目 - 完整版（40+ 字段），符合 SillyTavern 规范。
  *
@@ -323,49 +259,6 @@ export function parseAIJsonResponse(response: string): any {
     console.error('JSON解析失败:', error);
     return null;
   }
-}
-
-export function sortEntriesByTitle(entries: any): any {
-  const entriesArray = Object.entries(entries).map(([key, entry]: [string, any]) => ({
-    key,
-    entry
-  }));
-  
-  entriesArray.sort((a, b) => {
-    const commentA = a.entry.comment || '';
-    const commentB = b.entry.comment || '';
-    return commentA.localeCompare(commentB);
-  });
-  
-  const newEntries: any = {};
-  entriesArray.forEach((item, index) => {
-    newEntries[index] = {
-      ...item.entry,
-      uid: index
-    };
-  });
-  
-  return newEntries;
-}
-
-export function sortEntriesByOrder(entries: any): any {
-  const entriesArray = Object.entries(entries).map(([key, entry]: [string, any]) => ({
-    key,
-    entry
-  }));
-  
-  entriesArray.sort((a, b) => (a.entry.order || 0) - (b.entry.order || 0));
-  
-  const newEntries: any = {};
-  entriesArray.forEach((item, index) => {
-    newEntries[index] = {
-      ...item.entry,
-      uid: index,
-      order: index
-    };
-  });
-  
-  return newEntries;
 }
 
 export function moveEntry(entries: any, index: number, direction: number): any {

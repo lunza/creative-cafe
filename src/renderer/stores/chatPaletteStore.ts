@@ -122,9 +122,3 @@ export function buildChatPaletteToken(
   const meta = getChatPalette(id);
   return { colorPrimary: isDark ? meta.antdPrimaryDark : meta.antdPrimaryLight };
 }
-
-/** 判断当前是否暗色主题（与 ThemeProvider 在 body 上写入的 class 保持一致） */
-export function isDarkThemeActive(): boolean {
-  return typeof document !== 'undefined'
-    && document.body.classList.contains('dark');
-}

@@ -1,4 +1,3 @@
-import { ipcMain } from 'electron';
 import { settingHandlers } from './handlers/settingHandlers';
 import { worldBookHandlers } from './handlers/worldBookHandlers';
 import { characterHandlers } from './handlers/characterHandlers';
@@ -9,7 +8,6 @@ import { pluginHandlers } from './handlers/pluginHandlers';
 import { documentHandlers } from './handlers/documentHandlers';
 import { updateHandlers } from './handlers/updateHandlers';
 import { registerMemoryHandlers } from './handlers/memoryHandlers';
-import { registerCreativeHandlers } from './handlers/creativeHandlers';
 import { registerCharacterChatHandlers } from './handlers/characterChatHandlers';
 // 随机点数鉴定 IPC（Spec: implement-random-check-system / Task 2）
 // 暴露 check:roll 通道，主进程使用 crypto.randomInt(1, 101) 产生公平 1-100 点数
@@ -22,6 +20,7 @@ import { registerCharacterStyleHandlers } from './handlers/characterStyleHandler
 import { registerWritingHandlers } from './handlers/writingHandlers';
 import { registerWritingV2Handlers } from './handlers/writingV2Handlers';
 import { registerWritingPipelineHandlers } from './handlers/writingPipelineHandlers';
+import { isDevRuntime } from '../utils/appPath';
 import { registerMangaHandlers } from './handlers/mangaHandlers';
 // 群聊模式 IPC（Spec: add-group-chat-mode / Task 1.3）
 // 暴露 groupChat:listSessions / loadSession / saveSession / deleteSession
@@ -86,7 +85,6 @@ export function setupIpcHandlers() {
   // Task 25.2: 从 main/index.ts 迁入的 registerXxxHandlers 调用，
   // 使 main/index.ts 仅依赖 setupIpcHandlers 单一入口
   registerMemoryHandlers();
-  registerCreativeHandlers();
   registerCharacterChatHandlers();
   // 随机点数鉴定 IPC（Spec: implement-random-check-system / Task 2）
   // 无状态投掷：规则与修正随入参传入，主进程只返回随机数与命中结果
@@ -102,7 +100,11 @@ export function setupIpcHandlers() {
   registerWritingHandlers();
   // 写作模式 2.0 专用通道（parseOutline / exportWithChapters）
   registerWritingV2Handlers();
-  registerWritingPipelineHandlers();
+  // 无头写作流水线 API（writing:pipeline:*）：渲染层 0 调用方，仅供 dev 自动化/E2E 使用，
+  // 生产包不注册，避免携带未使用的 10 个通道与流水线编排入口
+  if (isDevRuntime()) {
+    registerWritingPipelineHandlers();
+  }
   // 漫画解析 IPC（Spec: integrate-comic-parsing-mode）
   // 暴露 manga:scanFolder / analyzePage / buildContextTable / generateOutline / exportAnalysis 共 5 个通道
   registerMangaHandlers();
@@ -114,7 +116,7 @@ export function setupIpcHandlers() {
   // 表情管理系统 IPC（Spec: add-character-expression-system / Task 1）
   registerExpressionHandlers();
   // 角色特征管理 IPC（Spec: add-asset-and-trait-management / Task 2）
-  // 暴露 character-trait:list / save / clear 三个通道，参数与返回值对齐 characterTraitService
+  // 暴露 character-trait:loadDescription / clear / loadData / saveData 通道，参数与返回值对齐 characterTraitService
   registerCharacterTraitHandlers();
   // 素材管理 IPC（Spec: add-asset-and-trait-management / Task 7）
   // 暴露 asset:list / save / delete / getImagePath 四个通道，参数含 assetType

@@ -4,6 +4,8 @@ import type {
   GroupChatRole,
   GroupChatSession,
 } from '../../../../../shared/types/groupChat.types';
+import { resolveGroupChatMemoryId } from '../../../../../shared/types/groupChat.types';
+import { buildMemoryWriteInstruction } from '../../../../../shared/utils/narrativeMemoryProtocol';
 import type { ChatMessage } from '../../../Character/CharacterDialogueChat/CharacterDialogueChat.types';
 import type {
   GroupChatEngineCallbacks,
@@ -347,7 +349,9 @@ export class GroupChatEngine {
     // 即使已切回自由模式，历史中的私密/定向消息也不能进入他人提示词：
     // 统一先裁剪为「该角色可见」的切片（全公开消息时与裁剪前完全等价）。
     const visibleSession = buildRoleVisibleSession(sessionBefore, role.id);
-    const systemPrompt =
+    const memoryChatId = resolveGroupChatMemoryId(role, sessionBefore);
+    const memoryTurn = sessionBefore.messages.filter((m) => m.status === 'sent').length + 1;
+    let systemPrompt =
       prepared.systemPrompt ||
       buildGroupSystemPrompt({
         role,
@@ -356,6 +360,9 @@ export class GroupChatEngine {
         stateBehavior: prepared.stateBehavior,
         memory: prepared.memory,
       });
+    if (memoryChatId) {
+      systemPrompt += '\n\n' + buildMemoryWriteInstruction('lite');
+    }
 
     const history = buildGroupHistoryMessages(visibleSession);
     const runner = this.runnerFactory();
@@ -389,8 +396,34 @@ export class GroupChatEngine {
       const { text, doneNodeIds } = extractOutlineProgress(result.content || streamed);
       // 剥离状态标签：标签内容只用于状态落库，不进入 UI / 历史上下文
       const stateParsed = parseStateUpdateTag(text);
-      const finalContent = stateParsed.cleanedContent.trim() || '（本轮没有生成内容）';
+      // 剥离叙事记忆写入标签：载荷仅用于落库，不进入 UI / 历史上下文
+      const memoryMatch = stateParsed.cleanedContent.match(/<memoryEdit[^>]*>([\s\S]*?)<\/memoryEdit>/i);
+      const contentWithoutMemory = stateParsed.cleanedContent
+        .replace(/<memoryEdit[^>]*>[\s\S]*?<\/memoryEdit>/gi, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/\s+$/g, '')
+        .trim();
+      const finalContent = contentWithoutMemory || '（本轮没有生成内容）';
       const finalReasoning = result.reasoning || streamedReasoning || undefined;
+
+      if (memoryChatId) {
+        let payload = memoryMatch?.[1];
+        if (!payload) {
+          // 兜底：模型未按协议输出时用正文前 80 字记一条低优先级事件（重要性 0，优先被摘要）
+          const plain = contentWithoutMemory
+            .replace(/\s+/g, ' ')
+            .replace(/^[*"'“「]+|[*"'”」]+$/g, '')
+            .trim();
+          if (plain.length >= 10) {
+            payload = JSON.stringify({ events: [{ summary: `本轮：${plain.slice(0, 80)}`, importance: 0 }] });
+          }
+        }
+        if (payload && this.deps.ingestMemory) {
+          void Promise.resolve(this.deps.ingestMemory(memoryChatId, memoryTurn, payload, 'lite')).catch((err) => {
+            console.warn('[group-chat] 写入群聊叙事记忆失败:', err);
+          });
+        }
+      }
 
       this.finalizeMessage(message.id, {
         content: finalContent,

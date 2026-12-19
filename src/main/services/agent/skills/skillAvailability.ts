@@ -168,26 +168,7 @@ export function filterPromptVisibleSkills(entries: readonly SkillEntry[]): Skill
  */
 export function filterUserInvocableSkills(entries: readonly SkillEntry[]): SkillEntry[] {
   return entries.filter(isSkillUserInvocable);
-}
-
-/**
- * 过滤出运行时可用的技能条目（用于 invoke 调用）。
- */
-export function filterRuntimeVisibleSkills(entries: readonly SkillEntry[]): SkillEntry[] {
-  return entries.filter(isSkillRuntimeVisible);
-}
-
-/**
- * 按可用性上下文过滤技能（综合 requires + skillFilter + skillOverrides）。
- */
-export function filterAvailableSkills(
-  entries: readonly SkillEntry[],
-  ctx: SkillAvailabilityContext = {}
-): SkillEntry[] {
-  return entries.filter(entry => evaluateSkillAvailability(entry, ctx));
-}
-
-/**
+}/**
  * 比较两个 skillFilter 是否一致（用于快照缓存判断）。
  *
  * 参考 openclaw matchesSkillFilter。

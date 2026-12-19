@@ -169,33 +169,6 @@ export async function loadWorkspaceSkills(userDataPath: string): Promise<SkillEn
   }
   return entries;
 }
-
-// ==================== 全量加载 ====================
-
-/**
- * 加载全部技能（内置 + 工作区）。
- *
- * 加载顺序：先内置，后工作区。同名技能工作区覆盖内置（工作区优先）。
- *
- * @param userDataPath 用户数据目录（可选，不传则仅加载内置）
- * @returns 合并后的 SkillEntry 列表（去重，工作区优先）
- */
-export async function loadAllSkills(userDataPath?: string): Promise<SkillEntry[]> {
-  const builtin = await loadBuiltinSkills();
-  const workspace = userDataPath ? await loadWorkspaceSkills(userDataPath) : [];
-
-  // 工作区覆盖同名内置技能
-  const byName = new Map<string, SkillEntry>();
-  for (const entry of builtin) {
-    byName.set(entry.skill.name, entry);
-  }
-  for (const entry of workspace) {
-    byName.set(entry.skill.name, entry);
-  }
-
-  return Array.from(byName.values());
-}
-
 // ==================== 同步变体（启动期） ====================
 
 /**

@@ -2,7 +2,7 @@
  * 对话页（Spec: add-android-chat-client / R5 + fix-android-chat-feature-parity / Task 7-9）
  *
  * 历史加载、SSE 流式逐字更新、情绪立绘切换（失败回退头像）、清空上下文、失败重试；
- * V2 新增：配置弹层（已移除）、图片气泡（生成/重生成/历史切换/全屏）、记忆表格查看、table 事件提示；
+ * V2 新增：配置弹层（已移除）、图片气泡（生成/重生成/历史切换/全屏）；
  * [2026-12-08] 配置弹层已移除（Spec: redesign-mobile-minimal-chat-client）：
  *         手机端不再写入任何配置，只读取 PC 端配置驱动渲染（思考三态 / 图片开关 / 人设名 / 记忆模式）；
  *         "⋯" 菜单收敛为纯阅读操作（阅读外观 / 记忆预览 / 清空上下文 / 断开连接），断开需二次确认。
@@ -33,6 +33,8 @@ import {
   Animated,
   ScrollView,
   StatusBar,
+  Share,
+  Alert,
   type NativeSyntheticEvent,
   type NativeScrollEvent,
 } from 'react-native';
@@ -54,30 +56,41 @@ import {
   assetUrl,
   checkHealth,
   clearChat,
+  compressContext,
+  editMessage,
+  exportChat,
   fetchChatHistory,
   fetchExpressions,
   fetchPersonas,
+  fetchTokenUsage,
   generateImage,
+  generateUserReply,
   getSessionConfig,
+  initFirstRound,
+  polishInput,
   rollbackChat,
+  type TokenUsageView,
 } from '../api/client';
-import { sendMessageStream, type StreamHandle } from '../api/sse';
+import { continueMessageStream, selfDriveStream, sendMessageStream, type StreamHandle } from '../api/sse';
 import { useAppStore } from '../store';
 import { themeOf, type Palette } from '../theme';
-import type { ChatMessage, ExpressionEntry, ImageAttachment } from '../types';
+import type { ChatMessage, ExpressionEntry, ImageAttachment, PersonaSummary, SessionConfig } from '../types';
 import { emotionLabel } from '../types';
-import { MemoryTableSheet } from '../components/MemoryTableSheet';
 import { NarrativeMemorySheet } from '../components/NarrativeMemorySheet';
 import { ImageBubble } from '../components/ImageBubble';
 import { AvatarViewer } from '../components/AvatarViewer';
 import { RichMessageText } from '../components/RichMessageText';
 import { ReadingSettingsSheet } from '../components/ReadingSettingsSheet';
+import { StateSheet } from '../components/StateSheet';
+import { ConfigSheet } from '../components/ConfigSheet';
+import { VersionHistorySheet } from '../components/VersionHistorySheet';
+import { QualityCheckSheet } from '../components/QualityCheckSheet';
 import { ActionSheet, MessageActionSheet, type ActionSheetItem } from '../components/MessageActionSheet';
 import { useReadingStore, loadReadingProgress, saveReadingProgress } from '../readingStore';
 import { readingPaletteOf, type ReadingPalette } from '../readingTheme';
 import { lineHeightOf } from '../readingSettings';
-import { touchRecentChat, summarizeMessage } from '../recentChatsStore';
-import { splitThink } from '../utils/think';
+import { touchRecentChat } from '../recentChatsStore';
+import { splitThink, stripResidualProtocolTags } from '../utils/think';
 
 const LONG_PRESS_TIP_KEY = '@creative_cafe/longpress_tip_v1';
 
@@ -160,11 +173,9 @@ export function ChatScreen() {
   // Spec: redesign-mobile-minimal-chat-client —— 断开连接二次确认
   const [disconnectDialogVisible, setDisconnectDialogVisible] = useState(false);
 
-  // V2：表格查看 / 提示条（[2026-12-08] 配置弹层已移除，配置只在 PC 端修改）
-  const [tableSheetVisible, setTableSheetVisible] = useState(false);
   // Spec: improve-mobile-chat-memory-parity —— 叙事记忆只读预览 + 记忆模式（来自 PC 配置）
   const [narrativeSheetVisible, setNarrativeSheetVisible] = useState(false);
-  const [memoryMode, setMemoryMode] = useState<'narrative' | 'table' | 'off'>('off');
+  const [memoryMode, setMemoryMode] = useState<'narrative' | 'off'>('off');
   const [readingSheetVisible, setReadingSheetVisible] = useState(false);
   const [menuVisible, setMenuVisible] = useState(false);
   const [snack, setSnack] = useState<string | null>(null);
@@ -181,6 +192,43 @@ export function ChatScreen() {
   const [personaName, setPersonaName] = useState<string>('User');
   const [personaAvatar, setPersonaAvatar] = useState<string | null>(null);
   const [avatarViewerUrl, setAvatarViewerUrl] = useState<string | null>(null);
+
+  // [2026-12-19 v2.5.0] 首轮初始化（对齐桌面端）：空对话 / 清空后强制选择开局人设
+  const [firstRoundVisible, setFirstRoundVisible] = useState(false);
+  const [firstRoundLoading, setFirstRoundLoading] = useState(false);
+  const [firstRoundBusy, setFirstRoundBusy] = useState(false);
+  const [firstRoundPersonas, setFirstRoundPersonas] = useState<PersonaSummary[]>([]);
+  const [firstRoundSelectedId, setFirstRoundSelectedId] = useState<string | null>(null);
+  const [firstRoundError, setFirstRoundError] = useState<string | null>(null);
+
+  // [2026-12-19 v2.6.0] PC 对话模式对齐：角色状态面板 / AI 辅助（代写·润色）/ 导出 / 斜杠命令帮助
+  const [stateSheetVisible, setStateSheetVisible] = useState(false);
+  const [assistMode, setAssistMode] = useState<'reply' | 'polish' | null>(null);
+  const [assistPerson, setAssistPerson] = useState<'first' | 'second' | 'third'>('first');
+  const [assistBusy, setAssistBusy] = useState(false);
+  const [assistError, setAssistError] = useState<string | null>(null);
+  const [exportVisible, setExportVisible] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [helpVisible, setHelpVisible] = useState(false);
+
+  // [2026-12-19 v2.7.0] 对话模式全量对齐桌面端：Token 条 / 压缩 / 续写 / 自驱 / 编辑 / 版本 / 质检 / 配置面板
+  const [tokenUsage, setTokenUsage] = useState<TokenUsageView | null>(null);
+  const [compressing, setCompressing] = useState(false);
+  const [configSheetVisible, setConfigSheetVisible] = useState(false);
+  const [versionSheetVisible, setVersionSheetVisible] = useState(false);
+  const [qualitySheetVisible, setQualitySheetVisible] = useState(false);
+  const [editTarget, setEditTarget] = useState<ChatMessage | null>(null);
+  const [editText, setEditText] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [selfDriveVisible, setSelfDriveVisible] = useState(false);
+  const [selfDriveHours, setSelfDriveHours] = useState('6');
+  const [selfDriveSegments, setSelfDriveSegments] = useState(1);
+  const [selfDriveFromTime, setSelfDriveFromTime] = useState('');
+  const [selfDriveBusy, setSelfDriveBusy] = useState(false);
+  const selfDriveAbortRef = useRef(false);
+  const selfDriveTurnRef = useRef<{ placeholderId: string } | null>(null);
+  const selfDriveResolveRef = useRef<(() => void) | null>(null);
+  const continueRef = useRef<{ messageId: string; originalContent: string } | null>(null);
 
   // L2：edge-to-edge 下手动键盘避让（RN 0.87 默认开启 edge-to-edge，adjustResize 失效）
   const [kbHeight, setKbHeight] = useState(0);
@@ -327,7 +375,74 @@ export function ChatScreen() {
     return () => persistProgress();
   }, [persistProgress]);
 
-  const loadHistory = useCallback(async () => {
+  /** [2026-12-19 v2.5.0] 打开「选择开局人设」强制弹层并加载人设清单 */
+  const openFirstRound = useCallback(async () => {
+    setFirstRoundVisible(true);
+    setFirstRoundLoading(true);
+    setFirstRoundError(null);
+    setFirstRoundSelectedId(null);
+    try {
+      const list = await fetchPersonas(baseUrl);
+      setFirstRoundPersonas(list);
+    } catch (err) {
+      setFirstRoundPersonas([]);
+      setFirstRoundError(err instanceof ApiError ? err.message : '人设清单加载失败，请重试');
+    } finally {
+      setFirstRoundLoading(false);
+    }
+  }, [baseUrl]);
+
+  /** [2026-12-19 v2.7.0] Token 使用量刷新（Token 使用条 / 压缩判定） */
+  const refreshTokenUsage = useCallback(async () => {
+    try {
+      setTokenUsage(await fetchTokenUsage(baseUrl, character.id));
+    } catch {
+      /* Token 统计失败不阻塞对话 */
+    }
+  }, [baseUrl, character.id]);
+
+  /** [2026-12-19 v2.7.0] 读取/刷新 PC 端会话配置（图片开关 / 思考模式 / 记忆模式 / persona） */
+  const refreshSessionConfig = useCallback(async () => {
+    try {
+      const c = await getSessionConfig(baseUrl, character.id);
+      setImageGenEnabled(c.customParameters?.image_gen_enabled === true);
+      setMemoryMode(c.memoryMode === 'narrative' ? 'narrative' : 'off');
+      const mode = c.customParameters?.think_tag_mode;
+      if (mode === 'strip_render' || mode === 'fold' || mode === 'strip') {
+        setThinkTagMode(mode);
+      }
+      if (c.selectedPersonaId) {
+        try {
+          const personas = await fetchPersonas(baseUrl);
+          const hit = personas.find(p => p.id === c.selectedPersonaId);
+          if (hit) {
+            setPersonaName(hit.name || 'User');
+            setPersonaAvatar(hit.avatarUrl ? assetUrl(baseUrl, hit.avatarUrl) : null);
+          }
+        } catch {
+          /* persona 加载失败不阻塞对话 */
+        }
+      } else {
+        setPersonaName('User');
+        setPersonaAvatar(null);
+      }
+    } catch {
+      setImageGenEnabled(false);
+    }
+  }, [baseUrl, character.id]);
+
+  const handleConfigSaved = useCallback((saved: SessionConfig) => {
+    setImageGenEnabled(saved.customParameters?.image_gen_enabled === true);
+    setMemoryMode(saved.memoryMode === 'narrative' ? 'narrative' : 'off');
+    const mode = saved.customParameters?.think_tag_mode;
+    if (mode === 'strip_render' || mode === 'fold' || mode === 'strip') {
+      setThinkTagMode(mode);
+    }
+    refreshSessionConfig();
+    refreshTokenUsage();
+  }, [refreshSessionConfig, refreshTokenUsage]);
+
+  const loadHistory = useCallback(async (openFirstRoundIfEmpty = true) => {
     setLoading(true);
     setLoadError(null);
     scrollRetryRef.current = 0;
@@ -342,6 +457,11 @@ export function ChatScreen() {
       setEmotion(lastEmotion?.emotion || 'default');
       setExpressionFailed(false);
       setMessages(msgs);
+      refreshTokenUsage();
+      // 空对话（首次进入或刚清空）→ 与桌面端一致：先选开局人设再初始化状态/开场白
+      if (openFirstRoundIfEmpty && msgs.length === 0) {
+        openFirstRound();
+      }
 
       // [2026-10-22] 阅读进度优先：上次不在底部附近且该消息仍在历史中则恢复，
       // 否则定位底部（atBottom 由退出/滚动结束时写入，旧记录无该字段时按"非底部"处理）
@@ -369,38 +489,15 @@ export function ChatScreen() {
     } finally {
       setLoading(false);
     }
-  }, [baseUrl, character.id, scrollToBottom]);
+  }, [baseUrl, character.id, scrollToBottom, openFirstRound, refreshTokenUsage]);
 
   useEffect(() => {
     loadHistory();
-    // 读取 PC 端配置（图片生成入口可见性 + 思考内容处理模式 + persona）
-    getSessionConfig(baseUrl, character.id)
-      .then(async c => {
-        setImageGenEnabled(c.customParameters?.image_gen_enabled === true);
-        setMemoryMode(c.memoryMode ?? (c.memoryTableEnabled ? 'table' : 'off'));
-        const mode = c.customParameters?.think_tag_mode;
-        if (mode === 'strip_render' || mode === 'fold' || mode === 'strip') {
-          setThinkTagMode(mode);
-        }
-        // V5：解析当前 persona（用户名 + 头像）
-        if (c.selectedPersonaId) {
-          try {
-            const personas = await fetchPersonas(baseUrl);
-            const hit = personas.find(p => p.id === c.selectedPersonaId);
-            if (hit) {
-              setPersonaName(hit.name || 'User');
-              setPersonaAvatar(hit.avatarUrl ? assetUrl(baseUrl, hit.avatarUrl) : null);
-            }
-          } catch {
-            /* persona 加载失败不阻塞对话 */
-          }
-        }
-      })
-      .catch(() => setImageGenEnabled(false));
+    refreshSessionConfig();
     return () => {
       streamRef.current?.cancel();
     };
-  }, [loadHistory, baseUrl, character.id]);
+  }, [loadHistory, refreshSessionConfig, baseUrl, character.id]);
 
   // [2026-10-22] 首次使用提示：长按消息可打开操作表（仅一次）
   useEffect(() => {
@@ -429,12 +526,8 @@ export function ChatScreen() {
     if (!last || last.role !== 'assistant' || !last.content.trim()) return;
     if (last.id === lastRecentIdRef.current) return;
     lastRecentIdRef.current = last.id;
-    touchRecentChat({
-      id: character.id,
-      name: character.name || character.fileName,
-      avatarUrl: character.avatarUrl,
-      summary: summarizeMessage(last.content),
-    }).catch(() => {});
+    // [2026-12-18] B-02：本地只记录最近会话的角色 id，名称/头像/摘要由列表页从电脑端实时拉取
+    touchRecentChat(character.id).catch(() => {});
   }, [messages, streaming, character]);
 
   // 当前立绘 URL：优先情绪立绘，失败或无立绘时回退角色头像
@@ -542,9 +635,6 @@ export function ChatScreen() {
           setExpressionFailed(false);
           setEmotion(emo);
         },
-        onTable: result => {
-          setSnack(`记忆表格已更新（执行 ${result.executed} 条指令）`);
-        },
         onOptions: options => {
           // 辅助模式推荐选项（done 之前到达；渲染在气泡下方）
           patchAssistant({ suggestedOptions: options });
@@ -565,8 +655,10 @@ export function ChatScreen() {
             emotion: result.emotion || undefined,
             streaming: false,
             failed: false,
-            // 完成后清理流式思考字段（fold 模式改为从 content 中提取统一渲染）
-            reasoning: undefined,
+            // [2026-12-19] 保留思考：独立 reasoning_content 通道（DeepSeek 等）的思考不在 content 里，
+            // 服务端经 done.reasoning 附带；若清成 undefined，fold 模式下完成态折叠块会消失、历史也看不到。
+            // content 内联  thinking 的情况仍由 renderItem 的 splitThink 兜底。
+            reasoning: result.reasoning || undefined,
           });
           setStreaming(false);
           if (result.emotion) {
@@ -577,6 +669,7 @@ export function ChatScreen() {
           streamRef.current = null;
           // [2026-12-08] 流式成功完成即视为连接正常（清除断线条）
           setConnectionState('connected');
+          refreshTokenUsage();
         },
         onError: err => {
           if (stopRequestedRef.current) return;
@@ -591,7 +684,7 @@ export function ChatScreen() {
         },
       });
     },
-    [baseUrl, character.id, streaming, scrollToBottom, setConnectionState]
+    [baseUrl, character.id, streaming, scrollToBottom, setConnectionState, refreshTokenUsage]
   );
 
   /**
@@ -600,6 +693,34 @@ export function ChatScreen() {
    * 客户端立即移除本轮两条气泡、回填原文，并在 700ms 后拉历史对账（竞态时以服务端为准）。
    */
   const handleStop = useCallback(() => {
+    // [2026-12-19 v2.7.0] 续写 / 自驱的停止逻辑与普通发送不同，先分支处理
+    const cont = continueRef.current;
+    if (cont) {
+      streamRef.current?.cancel();
+      streamRef.current = null;
+      stopRequestedRef.current = true;
+      continueRef.current = null;
+      setMessages(prev => prev.map(m => m.id === cont.messageId ? { ...m, content: cont.originalContent, streaming: false } : m));
+      setStreaming(false);
+      setSnack('已停止继续生成');
+      return;
+    }
+    if (selfDriveTurnRef.current) {
+      selfDriveAbortRef.current = true;
+      streamRef.current?.cancel();
+      streamRef.current = null;
+      stopRequestedRef.current = true;
+      const ph = selfDriveTurnRef.current.placeholderId;
+      setMessages(prev => prev.filter(m => m.id !== ph));
+      selfDriveTurnRef.current = null;
+      setStreaming(false);
+      setSelfDriveBusy(false);
+      // 解除串行循环的等待（EventSource cancel 不会触发 onDone/onError）
+      selfDriveResolveRef.current?.();
+      selfDriveResolveRef.current = null;
+      setSnack('已停止角色自驱');
+      return;
+    }
     const turn = activeTurnRef.current;
     streamRef.current?.cancel();
     streamRef.current = null;
@@ -644,11 +765,289 @@ export function ChatScreen() {
     setTimeout(() => doSend(content), 50);
   }, [messages, doSend]);
 
+  /** [2026-12-19 v2.7.0] 继续生成：对指定/最后一条 AI 回复追加续写（不新增用户消息，流式追加到原气泡） */
+  const handleContinue = useCallback((messageId?: string) => {
+    if (streaming) return;
+    const list = messagesRef.current;
+    const target = messageId
+      ? list.find(m => m.id === messageId)
+      : [...list].reverse().find(m => m.role === 'assistant');
+    if (!target || target.role !== 'assistant') {
+      setSnack('没有可续写的角色回复');
+      return;
+    }
+    if (target.failed) {
+      setSnack('该消息发送失败，请先重新生成');
+      return;
+    }
+    const targetId = target.id;
+    const originalContent = target.content;
+    continueRef.current = { messageId: targetId, originalContent };
+    stopRequestedRef.current = false;
+    setMessages(prev => prev.map(m => (m.id === targetId ? { ...m, streaming: true } : m)));
+    setStreaming(true);
+    scrollToBottom(true);
+    const patch = (p: Partial<ChatMessage>) => {
+      setMessages(prev => prev.map(m => (m.id === targetId ? { ...m, ...p } : m)));
+    };
+    streamRef.current = continueMessageStream(baseUrl, character.id, { messageId: targetId }, {
+      onChunk: delta => {
+        setMessages(prev => prev.map(m => (m.id === targetId ? { ...m, content: m.content + delta } : m)));
+        scrollToBottom();
+      },
+      onReasoning: delta => {
+        setMessages(prev => prev.map(m => (m.id === targetId ? { ...m, reasoning: (m.reasoning || '') + delta } : m)));
+        scrollToBottom();
+      },
+      onEmotion: emo => {
+        setExpressionFailed(false);
+        setEmotion(emo);
+      },
+      onOptions: options => patch({ suggestedOptions: options }),
+      onDone: result => {
+        if (stopRequestedRef.current) return;
+        continueRef.current = null;
+        patch({
+          content: result.content || target.content,
+          timestamp: result.timestamp || target.timestamp,
+          emotion: result.emotion || target.emotion,
+          streaming: false,
+          failed: false,
+          ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+        });
+        setStreaming(false);
+        if (result.emotion) {
+          setExpressionFailed(false);
+          setEmotion(result.emotion);
+        }
+        streamRef.current = null;
+        setConnectionState('connected');
+        refreshTokenUsage();
+      },
+      onError: err => {
+        if (stopRequestedRef.current) return;
+        continueRef.current = null;
+        patch({ content: originalContent, streaming: false });
+        setStreaming(false);
+        streamRef.current = null;
+        if (err.code === 'NETWORK') setConnectionState('failed');
+        setSnack(`继续生成失败：${err.message}`);
+      },
+    });
+  }, [baseUrl, character.id, streaming, scrollToBottom, setConnectionState, refreshTokenUsage]);
+
+  /** [2026-12-19 v2.7.0] 角色自驱：按设定小时数与段数串行生成时间轴推进内容（每段一条 AI 消息） */
+  const handleSelfDrive = useCallback(async () => {
+    if (streaming || selfDriveBusy) return;
+    const hours = Number(selfDriveHours);
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 72) {
+      setSnack('请输入有效的小时数（0 < 小时 ≤ 72）');
+      return;
+    }
+    const total = Math.max(1, Math.min(4, Math.floor(Number(selfDriveSegments) || 1)));
+    const segHours = Math.round((hours / total) * 100) / 100;
+    const fromStoryTime = selfDriveFromTime.trim() || undefined;
+    setSelfDriveVisible(false);
+    selfDriveAbortRef.current = false;
+    stopRequestedRef.current = false;
+    setSelfDriveBusy(true);
+    setStreaming(true);
+    scrollToBottom(true);
+    try {
+      for (let i = 1; i <= total; i += 1) {
+        if (selfDriveAbortRef.current) break;
+        const localAssistantId = localId('selfdrive');
+        const now = Date.now();
+        setMessages(prev => [
+          ...prev,
+          {
+            id: localAssistantId,
+            role: 'assistant',
+            content: '',
+            timestamp: now,
+            streaming: true,
+            selfDrive: {
+              hours: segHours,
+              ...(fromStoryTime ? { fromStoryTime } : {}),
+              ...(total > 1 ? { segmentIndex: i, segmentTotal: total } : {}),
+            },
+          },
+        ]);
+        selfDriveTurnRef.current = { placeholderId: localAssistantId };
+        scrollToBottom(true);
+        try {
+          await new Promise<void>((resolve, reject) => {
+            selfDriveResolveRef.current = resolve;
+            streamRef.current = selfDriveStream(baseUrl, character.id, {
+              hours: segHours,
+              ...(total > 1 ? { segmentIndex: i, segmentTotal: total } : {}),
+              ...(fromStoryTime ? { fromStoryTime } : {}),
+            }, {
+              onChunk: delta => {
+                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, content: m.content + delta } : m)));
+                scrollToBottom();
+              },
+              onReasoning: delta => {
+                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, reasoning: (m.reasoning || '') + delta } : m)));
+                scrollToBottom();
+              },
+              onEmotion: emo => {
+                setExpressionFailed(false);
+                setEmotion(emo);
+              },
+              onOptions: options => {
+                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, suggestedOptions: options } : m)));
+              },
+              onDone: result => {
+                selfDriveResolveRef.current = null;
+                if (selfDriveAbortRef.current) { resolve(); return; }
+                setMessages(prev => prev.map(m => (m.id === localAssistantId ? {
+                  ...m,
+                  id: result.messageId || localAssistantId,
+                  content: result.content,
+                  timestamp: result.timestamp || now,
+                  emotion: result.emotion || undefined,
+                  streaming: false,
+                  reasoning: result.reasoning || undefined,
+                } : m)));
+                if (result.emotion) {
+                  setExpressionFailed(false);
+                  setEmotion(result.emotion);
+                }
+                streamRef.current = null;
+                resolve();
+              },
+              onError: err => {
+                streamRef.current = null;
+                selfDriveResolveRef.current = null;
+                setMessages(prev => prev.map(m => (m.id === localAssistantId ? {
+                  ...m,
+                  streaming: false,
+                  failed: true,
+                  // [2026-12-19 v2.7.1] 模型只吐协议标签时不保留标签碎片（服务端已拦截不落库）
+                  ...(err.code === 'EMPTY_PROSE'
+                    ? { content: '（自驱生成失败：模型只输出了协议标签，没有生成正文，请重试）' }
+                    : {}),
+                } : m)));
+                reject(new Error(err.message));
+              },
+            });
+          });
+          setConnectionState('connected');
+          scrollToBottom();
+        } catch (segErr) {
+          if (!selfDriveAbortRef.current) {
+            setSnack(`角色自驱失败：${segErr instanceof Error ? segErr.message : String(segErr)}`);
+          }
+          break;
+        } finally {
+          selfDriveTurnRef.current = null;
+          selfDriveResolveRef.current = null;
+        }
+      }
+    } finally {
+      selfDriveTurnRef.current = null;
+      selfDriveResolveRef.current = null;
+      streamRef.current = null;
+      setSelfDriveBusy(false);
+      setStreaming(false);
+      refreshTokenUsage();
+    }
+  }, [baseUrl, character.id, streaming, selfDriveBusy, selfDriveHours, selfDriveSegments, selfDriveFromTime, scrollToBottom, setConnectionState, refreshTokenUsage]);
+
+  /** 消息编辑（对齐桌面端 editMessage） */
+  const openEditMessage = useCallback((msg: ChatMessage) => {
+    setEditTarget(msg);
+    setEditText(msg.content);
+  }, []);
+
+  const confirmEditMessage = useCallback(async () => {
+    if (!editTarget || editBusy) return;
+    if (!editText.trim()) {
+      setSnack('消息内容不能为空');
+      return;
+    }
+    setEditBusy(true);
+    try {
+      const res = await editMessage(baseUrl, character.id, editTarget.id, editText);
+      const updated = res.message;
+      setMessages(prev => prev.map(m => (m.id === editTarget.id ? {
+        ...m,
+        content: updated?.content ?? editText,
+        timestamp: updated?.timestamp ?? m.timestamp,
+      } : m)));
+      setEditTarget(null);
+      setSnack('消息已更新');
+      refreshTokenUsage();
+    } catch (err) {
+      setSnack(err instanceof ApiError ? err.message : `编辑失败：${String(err)}`);
+    } finally {
+      setEditBusy(false);
+    }
+  }, [editTarget, editBusy, editText, baseUrl, character.id, refreshTokenUsage]);
+
+  /** 上下文压缩（对齐桌面端 compressContext） */
+  const handleCompress = useCallback(async () => {
+    if (streaming || compressing) return;
+    setCompressing(true);
+    try {
+      const res = await compressContext(baseUrl, character.id);
+      if (res.noop) {
+        setSnack(res.message || '当前对话历史在合理范围内，无需压缩');
+        refreshTokenUsage();
+        return;
+      }
+      if (res.success) {
+        setSnack(res.message || '上下文已压缩');
+        await loadHistory(false);
+        await refreshTokenUsage();
+      }
+    } catch (err) {
+      setSnack(err instanceof ApiError ? err.message : `压缩失败：${String(err)}`);
+    } finally {
+      setCompressing(false);
+    }
+  }, [streaming, compressing, baseUrl, character.id, loadHistory, refreshTokenUsage]);
+
+  const handleVersionRestored = useCallback(async () => {
+    await loadHistory(false);
+    await refreshTokenUsage();
+    setConnectionState('connected');
+  }, [loadHistory, refreshTokenUsage, setConnectionState]);
+
+  const handleMessageUpdated = useCallback((messageId: string, content: string) => {
+    setMessages(prev => prev.map(m => (m.id === messageId ? { ...m, content } : m)));
+    refreshTokenUsage();
+  }, [refreshTokenUsage]);
+
+  /** [2026-12-19 v2.6.0] 输入入口：斜杠命令对齐 PC（/clear /retry /roll /help + v2.7.0 /continue /ai-reply） */
+  const handleSendOrCommand = useCallback((raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('/')) {
+      if (streaming) {
+        setSnack('正在回复中，请稍后再执行命令');
+        return;
+      }
+      const cmd = trimmed.split(/\s+/)[0].toLowerCase();
+      if (cmd === '/clear') { setClearDialogVisible(true); return; }
+      if (cmd === '/retry') { retryLast(); return; }
+      if (cmd === '/continue') { setInput(''); handleContinue(); return; }
+      if (cmd === '/ai-reply' || cmd === '/ai') { setInput(''); setAssistError(null); setAssistMode('reply'); return; }
+      if (cmd === '/roll') { setSnack(`掷点结果：${Math.floor(Math.random() * 100) + 1} / 100`); return; }
+      if (cmd === '/help') { setHelpVisible(true); return; }
+      setSnack(`未知命令：${cmd}（输入 /help 查看可用命令）`);
+      return;
+    }
+    doSend(trimmed);
+  }, [streaming, retryLast, doSend, handleContinue]);
+
   const doClear = useCallback(async () => {
     setClearing(true);
     try {
       await clearChat(baseUrl, character.id);
       setClearDialogVisible(false);
+      // 清空后服务端已重置角色状态；loadHistory 收到空消息会弹出「选择开局人设」（与桌面端一致）
       await loadHistory();
     } catch (err) {
       const e = err instanceof ApiError ? err : null;
@@ -659,6 +1058,75 @@ export function ChatScreen() {
       setClearing(false);
     }
   }, [baseUrl, character.id, loadHistory]);
+
+  /**
+   * [2026-12-19 v2.5.0] 确认首轮人设并执行服务端首轮初始化（对齐桌面端 handleFirstRoundPersonaSelected）：
+   * 人设匹配/初始值 → 写入角色状态 → 开场白落库；完成后刷新历史与 persona 显示。
+   */
+  const confirmFirstRound = useCallback(async (personaId: string | null) => {
+    if (firstRoundBusy) return;
+    setFirstRoundBusy(true);
+    setFirstRoundError(null);
+    try {
+      const res = await initFirstRound(baseUrl, character.id, personaId);
+      const hit = personaId ? firstRoundPersonas.find(p => p.id === personaId) : null;
+      if (hit) {
+        setPersonaName(hit.name || 'User');
+        setPersonaAvatar(hit.avatarUrl ? assetUrl(baseUrl, hit.avatarUrl) : null);
+      }
+      setFirstRoundVisible(false);
+      setFirstRoundSelectedId(null);
+      // 不自动重开弹层：若开场白生成失败，仍允许用户直接开始输入
+      await loadHistory(false);
+      if (res.warnings && res.warnings.length > 0) setSnack(res.warnings.join('；'));
+      else if (res.firstMessage) setSnack('已完成首轮初始化：人设、角色状态与开场白已就绪');
+    } catch (err) {
+      setFirstRoundError(err instanceof ApiError ? err.message : `首轮初始化失败：${String(err)}`);
+    } finally {
+      setFirstRoundBusy(false);
+    }
+  }, [baseUrl, character.id, firstRoundBusy, firstRoundPersonas, loadHistory]);
+
+  /** [2026-12-19 v2.6.0] AI 代写 / 润色确认（对齐桌面端 AI回复 / 润色输入；代写不自动发送，只填入输入框） */
+  const confirmAssist = useCallback(async () => {
+    if (!assistMode || assistBusy) return;
+    setAssistBusy(true);
+    setAssistError(null);
+    try {
+      if (assistMode === 'reply') {
+        const res = await generateUserReply(baseUrl, character.id, {
+          instruction: input.trim() || undefined,
+          person: assistPerson,
+        });
+        setInput(res.content);
+        setSnack('AI 已代写回复并填入输入框，可编辑后发送');
+      } else {
+        const res = await polishInput(baseUrl, character.id, { text: input, person: assistPerson });
+        setInput(res.content);
+        setSnack('已润色输入框内容');
+      }
+      setAssistMode(null);
+    } catch (err) {
+      setAssistError(err instanceof ApiError ? err.message : `AI 辅助失败：${String(err)}`);
+    } finally {
+      setAssistBusy(false);
+    }
+  }, [assistMode, assistBusy, assistPerson, baseUrl, character.id, input]);
+
+  /** [2026-12-19 v2.6.0] 导出对话（对齐桌面端导出对话）：调用 LAN 导出接口后走系统分享 */
+  const doExport = useCallback(async (format: 'md' | 'json') => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const res = await exportChat(baseUrl, character.id, format);
+      setExportVisible(false);
+      await Share.share({ title: res.filename, message: res.content });
+    } catch (err) {
+      setSnack(err instanceof ApiError ? err.message : `导出失败：${String(err)}`);
+    } finally {
+      setExportBusy(false);
+    }
+  }, [baseUrl, character.id, exportBusy]);
 
   /**
    * 断开连接（Spec: redesign-mobile-minimal-chat-client）：
@@ -820,7 +1288,7 @@ export function ChatScreen() {
         hint: '字号 / 行距 / 主题 / 调暗',
         onPress: () => setReadingSheetVisible(true),
       },
-      // Spec: improve-mobile-chat-memory-parity —— 按 PC 记忆模式显示对应预览入口
+      // Spec: improve-mobile-chat-memory-parity —— 开启叙事记忆时显示预览入口
       ...(memoryMode === 'narrative'
         ? [{
             key: 'narrative',
@@ -829,14 +1297,80 @@ export function ChatScreen() {
             hint: '事件 / 摘要 / 事实',
             onPress: () => setNarrativeSheetVisible(true),
           } as ActionSheetItem]
-        : memoryMode === 'table'
-          ? [{
-              key: 'table',
-              label: '记忆表格',
-              icon: 'table-of-contents',
-              onPress: () => setTableSheetVisible(true),
-            } as ActionSheetItem]
-          : []),
+        : []),
+      // [2026-12-19 v2.7.0] 对话模式全量对齐桌面端：配置 / 续写 / 自驱 / 压缩 / 质量检查 / 版本历史
+      {
+        key: 'config',
+        label: '对话配置',
+        icon: 'tune-variant',
+        hint: 'AI 参数 / 记忆与知识库 / Token / 图片生成 / 风格学习 / 素材',
+        disabled: streaming,
+        onPress: () => setConfigSheetVisible(true),
+      },
+      {
+        key: 'continue',
+        label: '继续生成',
+        icon: 'arrow-right-bold-box-outline',
+        hint: '让角色接着最后一条回复继续写',
+        disabled: streaming,
+        onPress: () => handleContinue(),
+      },
+      {
+        key: 'self-drive',
+        label: '角色自驱',
+        icon: 'robot-excited-outline',
+        hint: '按小时推进剧情，角色自主行动',
+        disabled: streaming,
+        onPress: () => setSelfDriveVisible(true),
+      },
+      {
+        key: 'compress',
+        label: '上下文压缩',
+        icon: 'archive-arrow-down-outline',
+        hint: tokenUsage
+          ? `已用 ${tokenUsage.used} / ${tokenUsage.total} tokens（${tokenUsage.percent}%）`
+          : '较早消息生成摘要，保留最近 10 轮',
+        disabled: streaming || compressing,
+        onPress: () => handleCompress(),
+      },
+      {
+        key: 'quality',
+        label: '检查本次对话',
+        icon: 'clipboard-check-outline',
+        hint: '人设一致性 / 连贯性 / 情感表达 + AI 修正',
+        disabled: streaming,
+        onPress: () => setQualitySheetVisible(true),
+      },
+      {
+        key: 'versions',
+        label: '消息版本历史',
+        icon: 'history',
+        hint: '快照 / 恢复 / 删除',
+        disabled: streaming,
+        onPress: () => setVersionSheetVisible(true),
+      },
+      // [2026-12-19 v2.6.0] 对话模式对齐桌面端：角色状态 / 导出 / 斜杠命令帮助
+      {
+        key: 'state',
+        label: '角色状态',
+        icon: 'gauge',
+        hint: '数值 / 阶段 / 调整与重置',
+        onPress: () => setStateSheetVisible(true),
+      },
+      {
+        key: 'export',
+        label: '导出对话',
+        icon: 'export-variant',
+        hint: 'Markdown / JSON',
+        onPress: () => setExportVisible(true),
+      },
+      {
+        key: 'help',
+        label: '斜杠命令帮助',
+        icon: 'console',
+        hint: '/clear /retry /continue /ai-reply /roll /help',
+        onPress: () => setHelpVisible(true),
+      },
       {
         key: 'clear',
         label: '清空上下文',
@@ -854,7 +1388,7 @@ export function ChatScreen() {
         onPress: () => setDisconnectDialogVisible(true),
       },
     ],
-    [streaming, memoryMode],
+    [streaming, memoryMode, tokenUsage, compressing, handleContinue, handleCompress],
   );
 
   const renderItem = ({ item, index }: { item: ChatMessage; index: number }) => {
@@ -862,11 +1396,15 @@ export function ChatScreen() {
     const canGenerateImage =
       !isUser && imageGenEnabled && !item.streaming && !item.failed && !item.imageAttachment;
     // V3：思考内容三态渲染
+    // [2026-12-19] 两条思考来源都要认：① content 内联  thinking（模型把思考写进正文）；
+    // ② 独立 reasoning_content 通道（服务端经 done.reasoning / 历史消息 reasoning 字段下发，DeepSeek 等走这里）。
     const { reasoning: thinkFromContent, body: bodyWithoutThink } = splitThink(item.content);
+    const mergedThink = item.reasoning || thinkFromContent;
     const showFoldedThink =
-      !isUser && thinkTagMode === 'fold' && (thinkFromContent.length > 0 || (item.streaming && !!item.reasoning));
-    const visibleThink = item.streaming ? item.reasoning || thinkFromContent : thinkFromContent;
-    const displayBody = bodyWithoutThink;
+      !isUser && thinkTagMode === 'fold' && mergedThink.length > 0;
+    const visibleThink = mergedThink;
+    // [2026-12-19 v2.6.0] 清洗历史残留协议标签（状态/选项/表情/记忆），避免正文露出 <<<STATE_UPDATE>>> 等
+    const displayBody = stripResidualProtocolTags(bodyWithoutThink);
     // V5：AI 序号（对齐 PC：之前 assistant 消息数 + 1）
     const aiSeq =
       !isUser ? messages.slice(0, index).filter(m => m.role === 'assistant').length + 1 : 0;
@@ -909,6 +1447,16 @@ export function ChatScreen() {
                   <RNText style={styles.seqText}>#{aiSeq}</RNText>
                 </View>
               )}
+              {!isUser && item.selfDrive && (
+                <View style={styles.selfDriveBadge}>
+                  <RNText style={styles.selfDriveText}>
+                    自驱 {item.selfDrive.hours}h
+                    {item.selfDrive.segmentIndex && item.selfDrive.segmentTotal
+                      ? ` ${item.selfDrive.segmentIndex}/${item.selfDrive.segmentTotal}`
+                      : ''}
+                  </RNText>
+                </View>
+              )}
             </View>
             <Pressable
               style={[styles.bubble, isUser ? styles.bubbleUser : styles.bubbleAI]}
@@ -947,7 +1495,7 @@ export function ChatScreen() {
                   color={readingPalette.text}
                 />
               )}
-              {item.streaming && item.content === '' && !item.reasoning && (
+              {item.streaming && displayBody === '' && !item.reasoning && (
                 <ActivityIndicator
                   animating
                   size="small"
@@ -1072,7 +1620,7 @@ export function ChatScreen() {
       ) : loadError ? (
         <View style={styles.center}>
           <Text style={styles.errorText}>{loadError}</Text>
-          <Button mode="contained-tonal" onPress={loadHistory}>
+          <Button mode="contained-tonal" onPress={() => loadHistory()}>
             重新加载
           </Button>
         </View>
@@ -1260,7 +1808,7 @@ export function ChatScreen() {
       <View
         onLayout={e => setDockHeight(e.nativeEvent.layout.height)}
         style={[
-          styles.dock,
+          styles.dockOuter,
           {
             backgroundColor: readingPalette.background,
             borderTopColor: readingPalette.divider,
@@ -1268,41 +1816,125 @@ export function ChatScreen() {
           },
         ]}
       >
-        <TextInput
-          value={input}
-          onChangeText={setInput}
-          placeholder={streaming ? '对方正在回复…可继续输入' : '输入消息…'}
-          mode="outlined"
-          multiline
-          textColor={readingPalette.text}
-          placeholderTextColor={readingPalette.textSecondary}
-          outlineColor={readingPalette.divider}
-          activeOutlineColor={readingPalette.dialogue}
-          style={[styles.input, { backgroundColor: readingPalette.surface }]}
-          contentStyle={styles.inputContent}
-        />
-        <Pressable
-          accessibilityLabel={streaming ? '停止生成' : '发送'}
-          style={[
-            styles.sendBtn,
-            {
-              backgroundColor: streaming
-                ? palette.error
-                : canSend
-                  ? palette.primary
-                  : palette.outline,
-            },
-          ]}
-          disabled={!streaming && !canSend}
-          onPress={streaming ? handleStop : () => doSend(input)}
-          android_ripple={{ color: 'rgba(255,255,255,0.2)', borderless: true }}
-        >
-          <Icon
-            source={streaming ? 'stop' : 'arrow-up'}
-            size={22}
-            color={streaming || canSend ? palette.onPrimary : palette.onSurfaceVariant}
+        {/* [2026-12-19 v2.7.0] Token 使用量条（对齐桌面端 TokenUsageBar）：使用量 / 进度 / 一键压缩 */}
+        {tokenUsage && (
+          <View style={styles.tokenBar}>
+            <View style={[styles.tokenBarTrack, { backgroundColor: readingPalette.divider }]}>
+              <View
+                style={[
+                  styles.tokenBarFill,
+                  {
+                    width: `${Math.max(0, Math.min(100, tokenUsage.percent))}%`,
+                    backgroundColor: tokenUsage.needsCompact
+                      ? palette.error
+                      : tokenUsage.percent > 50
+                        ? '#d97706'
+                        : readingPalette.dialogue,
+                  },
+                ]}
+              />
+            </View>
+            <RNText style={[styles.tokenText, { color: readingPalette.textSecondary }]} numberOfLines={1}>
+              {tokenUsage.used} / {tokenUsage.total} tokens · {tokenUsage.percent}%
+            </RNText>
+            <Pressable
+              style={[styles.tokenBtn, { borderColor: readingPalette.divider }]}
+              disabled={streaming || compressing}
+              onPress={handleCompress}
+              accessibilityLabel="压缩上下文"
+            >
+              {compressing ? (
+                <ActivityIndicator size={10} color={readingPalette.dialogue} />
+              ) : (
+                <RNText style={[styles.tokenBtnText, { color: readingPalette.dialogue }]}>压缩</RNText>
+              )}
+            </Pressable>
+          </View>
+        )}
+        {/* [2026-12-19 v2.6.0] 对话模式对齐桌面端：AI 代写用户回复 / 润色输入 */}
+        <View style={styles.dockTools}>
+          <Pressable
+            style={[styles.toolChip, { borderColor: readingPalette.divider }]}
+            disabled={streaming}
+            onPress={() => { setAssistError(null); setAssistMode('reply'); }}
+            accessibilityLabel="AI 代写回复"
+          >
+            <RNText style={[styles.toolChipText, { color: streaming ? readingPalette.textSecondary : readingPalette.dialogue }]}>
+              AI 代写
+            </RNText>
+          </Pressable>
+          <Pressable
+            style={[styles.toolChip, { borderColor: readingPalette.divider }]}
+            disabled={streaming}
+            onPress={() => {
+              if (!input.trim()) { setSnack('请先输入需要润色的内容'); return; }
+              setAssistError(null);
+              setAssistMode('polish');
+            }}
+            accessibilityLabel="润色输入"
+          >
+            <RNText style={[styles.toolChipText, { color: streaming ? readingPalette.textSecondary : readingPalette.dialogue }]}>
+              润色
+            </RNText>
+          </Pressable>
+          <Pressable
+            style={[styles.toolChip, { borderColor: readingPalette.divider }]}
+            disabled={streaming}
+            onPress={() => setSelfDriveVisible(true)}
+            accessibilityLabel="角色自驱"
+          >
+            <RNText style={[styles.toolChipText, { color: streaming ? readingPalette.textSecondary : readingPalette.dialogue }]}>
+              自驱
+            </RNText>
+          </Pressable>
+          <Pressable
+            style={[styles.toolChip, { borderColor: readingPalette.divider }]}
+            disabled={streaming}
+            onPress={() => setHelpVisible(true)}
+            accessibilityLabel="斜杠命令帮助"
+          >
+            <RNText style={[styles.toolChipText, { color: readingPalette.textSecondary }]}>
+              / 命令
+            </RNText>
+          </Pressable>
+        </View>
+        <View style={styles.dock}>
+          <TextInput
+            value={input}
+            onChangeText={setInput}
+            placeholder={streaming ? '对方正在回复…可继续输入' : '输入消息…（/help 查看命令）'}
+            mode="outlined"
+            multiline
+            textColor={readingPalette.text}
+            placeholderTextColor={readingPalette.textSecondary}
+            outlineColor={readingPalette.divider}
+            activeOutlineColor={readingPalette.dialogue}
+            style={[styles.input, { backgroundColor: readingPalette.surface }]}
+            contentStyle={styles.inputContent}
           />
-        </Pressable>
+          <Pressable
+            accessibilityLabel={streaming ? '停止生成' : '发送'}
+            style={[
+              styles.sendBtn,
+              {
+                backgroundColor: streaming
+                  ? palette.error
+                  : canSend
+                    ? palette.primary
+                    : palette.outline,
+              },
+            ]}
+            disabled={!streaming && !canSend}
+            onPress={streaming ? handleStop : () => handleSendOrCommand(input)}
+            android_ripple={{ color: 'rgba(255,255,255,0.2)', borderless: true }}
+          >
+            <Icon
+              source={streaming ? 'stop' : 'arrow-up'}
+              size={22}
+              color={streaming || canSend ? palette.onPrimary : palette.onSurfaceVariant}
+            />
+          </Pressable>
+        </View>
       </View>
 
       {/* [2026-10-22] 调暗覆盖层：不拦截任何手势 */}
@@ -1317,13 +1949,82 @@ export function ChatScreen() {
         <Dialog visible={clearDialogVisible} onDismiss={() => setClearDialogVisible(false)}>
           <Dialog.Title>清空上下文</Dialog.Title>
           <Dialog.Content>
-            <Text variant="bodyMedium">将删除该角色在本机的对话记录并开始新对话（与桌面端共享同一存储），确定吗？</Text>
+            <Text variant="bodyMedium">将清空该角色在电脑端的对话记录与叙事记忆，并将角色状态重置为角色卡默认值（与桌面端一致）。清空后需重新选择开局人设，确定吗？</Text>
           </Dialog.Content>
           <Dialog.Actions>
             <Button onPress={() => setClearDialogVisible(false)}>取消</Button>
             <Button onPress={doClear} loading={clearing} textColor={palette.error}>
               清空
             </Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.5.0] 首轮初始化：与桌面端一致，空对话/清空后必须选择开局人设 */}
+        <Dialog visible={firstRoundVisible} dismissable={false} onDismiss={() => {}}>
+          <Dialog.Title>选择开局人设</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodySmall" style={{ color: palette.onSurfaceVariant, marginBottom: 8 }}>
+              与电脑端一致：选择人设后将初始化角色状态并载入开场白。
+            </Text>
+            {firstRoundLoading ? (
+              <View style={{ paddingVertical: 20, alignItems: 'center' }}>
+                <ActivityIndicator animating />
+              </View>
+            ) : firstRoundPersonas.length === 0 ? (
+              <View style={{ gap: 8 }}>
+                <Text style={{ color: palette.error }}>{firstRoundError || '暂无可用人设'}</Text>
+                <Button mode="outlined" onPress={openFirstRound}>重试加载</Button>
+                <Button
+                  mode="text"
+                  onPress={() => confirmFirstRound(null)}
+                  loading={firstRoundBusy}
+                  disabled={firstRoundBusy}
+                >
+                  使用通用设定（不绑定人设）
+                </Button>
+              </View>
+            ) : (
+              <ScrollView style={{ maxHeight: 300 }}>
+                {firstRoundPersonas.map(p => {
+                  const active = p.id === firstRoundSelectedId;
+                  return (
+                    <Pressable
+                      key={p.id}
+                      onPress={() => setFirstRoundSelectedId(p.id)}
+                      style={[
+                        styles.personaOption,
+                        active && { borderColor: palette.primary, backgroundColor: palette.surfaceVariant },
+                      ]}
+                    >
+                      <RNText style={{ color: palette.onSurface, fontWeight: active ? '700' : '500' }}>
+                        {p.name}{p.isGeneric ? '（通用）' : ''}
+                      </RNText>
+                      {!!p.description && (
+                        <RNText
+                          numberOfLines={2}
+                          style={{ color: palette.onSurfaceVariant, fontSize: 12, marginTop: 2 }}
+                        >
+                          {p.description}
+                        </RNText>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+            {!!firstRoundError && firstRoundPersonas.length > 0 && (
+              <Text style={{ color: palette.error, marginTop: 8 }}>{firstRoundError}</Text>
+            )}
+          </Dialog.Content>
+          <Dialog.Actions>
+            {firstRoundPersonas.length > 0 && (
+              <Button
+                onPress={() => firstRoundSelectedId && confirmFirstRound(firstRoundSelectedId)}
+                loading={firstRoundBusy}
+                disabled={!firstRoundSelectedId || firstRoundBusy}
+              >
+                确定
+              </Button>
+            )}
           </Dialog.Actions>
         </Dialog>
         {/* Spec: redesign-mobile-minimal-chat-client —— 断开连接二次确认 */}
@@ -1336,6 +2037,158 @@ export function ChatScreen() {
             <Button onPress={() => setDisconnectDialogVisible(false)}>取消</Button>
             <Button onPress={handleDisconnect} textColor={palette.error}>
               断开
+            </Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.6.0] AI 代写 / 润色：人称视角选择（对齐桌面端 AI回复 / 润色输入） */}
+        <Dialog
+          visible={assistMode !== null}
+          onDismiss={() => { if (!assistBusy) setAssistMode(null); }}
+        >
+          <Dialog.Title>{assistMode === 'polish' ? '润色输入' : 'AI 代写回复'}</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodySmall" style={{ color: palette.onSurfaceVariant, marginBottom: 8 }}>
+              {assistMode === 'polish'
+                ? 'AI 将按当前人设润色输入框中的文字，结果替换输入框内容（可继续编辑）。'
+                : (input.trim()
+                  ? '输入框中的文字将作为写作指令，AI 按当前人设代写你的下一句回复并填入输入框（不自动发送）。'
+                  : 'AI 将按当前人设代写你的下一句回复并填入输入框，可编辑后发送。')}
+            </Text>
+            <RNText style={{ fontSize: 12, color: palette.onSurfaceVariant, marginBottom: 6 }}>人称视角</RNText>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {([['first', '第一人称（我）'], ['second', '第二人称（你）'], ['third', '第三人称（名字）']] as const).map(([key, label]) => {
+                const active = assistPerson === key;
+                return (
+                  <Pressable
+                    key={key}
+                    onPress={() => setAssistPerson(key)}
+                    style={[
+                      styles.assistChip,
+                      { borderColor: palette.outline },
+                      active && { backgroundColor: palette.primary, borderColor: palette.primary },
+                    ]}
+                  >
+                    <RNText style={{ fontSize: 12, color: active ? palette.onPrimary : palette.onSurface }}>
+                      {label}
+                    </RNText>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {!!assistError && (
+              <Text style={{ color: palette.error, marginTop: 8 }}>{assistError}</Text>
+            )}
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setAssistMode(null)} disabled={assistBusy}>取消</Button>
+            <Button onPress={confirmAssist} loading={assistBusy} disabled={assistBusy}>生成</Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.6.0] 导出对话（对齐桌面端 ExportDialog） */}
+        <Dialog visible={exportVisible} onDismiss={() => { if (!exportBusy) setExportVisible(false); }}>
+          <Dialog.Title>导出对话</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodySmall" style={{ color: palette.onSurfaceVariant }}>
+              导出当前角色的完整对话记录，可通过系统分享保存或发送。
+            </Text>
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setExportVisible(false)} disabled={exportBusy}>取消</Button>
+            <Button onPress={() => doExport('md')} loading={exportBusy} disabled={exportBusy}>Markdown</Button>
+            <Button onPress={() => doExport('json')} disabled={exportBusy}>JSON</Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.6.0] 斜杠命令帮助（对齐桌面端 /help） */}
+        <Dialog visible={helpVisible} onDismiss={() => setHelpVisible(false)}>
+          <Dialog.Title>斜杠命令</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodyMedium">
+              /clear　清空上下文（含记忆与状态重置）{'\n'}
+              /retry　重试最后一条失败消息{'\n'}
+              /continue　让角色继续生成上一条回复{'\n'}
+              /ai-reply　AI 代写你的下一句回复{'\n'}
+              /roll　掷 1d100{'\n'}
+              /help　显示本帮助
+            </Text>
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setHelpVisible(false)}>知道了</Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.7.0] 消息编辑（对齐桌面端 editMessage） */}
+        <Dialog visible={editTarget !== null} onDismiss={() => { if (!editBusy) setEditTarget(null); }}>
+          <Dialog.Title>编辑消息</Dialog.Title>
+          <Dialog.Content>
+            <TextInput
+              mode="outlined"
+              multiline
+              value={editText}
+              onChangeText={setEditText}
+              textColor={palette.onSurface}
+              style={{ minHeight: 140, backgroundColor: palette.surface }}
+            />
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setEditTarget(null)} disabled={editBusy}>取消</Button>
+            <Button onPress={confirmEditMessage} loading={editBusy} disabled={editBusy}>保存</Button>
+          </Dialog.Actions>
+        </Dialog>
+        {/* [2026-12-19 v2.7.0] 角色自驱（对齐桌面端 SelfDriveModal）：小时数 + 分段 + 起始剧情时间 */}
+        <Dialog visible={selfDriveVisible} onDismiss={() => { if (!selfDriveBusy) setSelfDriveVisible(false); }}>
+          <Dialog.Title>角色自驱</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodySmall" style={{ color: palette.onSurfaceVariant, marginBottom: 8 }}>
+              不输入任何消息，让角色按指定时长自主推进剧情（可分段串行生成多条回复）。
+            </Text>
+            <TextInput
+              mode="outlined"
+              dense
+              label="推进时长（小时，0~168）"
+              value={selfDriveHours}
+              onChangeText={t => setSelfDriveHours(t.replace(/[^0-9.]/g, ''))}
+              keyboardType="numeric"
+              style={{ backgroundColor: palette.surface }}
+            />
+            <RNText style={{ fontSize: 12, color: palette.onSurfaceVariant, marginTop: 8, marginBottom: 4 }}>
+              分段生成（每段一条消息）
+            </RNText>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {[1, 2, 3, 4].map(n => {
+                const active = selfDriveSegments === n;
+                return (
+                  <Pressable
+                    key={n}
+                    onPress={() => setSelfDriveSegments(n)}
+                    style={[
+                      styles.assistChip,
+                      { borderColor: palette.outline },
+                      active && { backgroundColor: palette.primary, borderColor: palette.primary },
+                    ]}
+                  >
+                    <RNText style={{ fontSize: 12, color: active ? palette.onPrimary : palette.onSurface }}>
+                      {n === 1 ? '单段' : `${n} 段`}
+                    </RNText>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <TextInput
+              mode="outlined"
+              dense
+              label="起始剧情时间（可选，如：第三天 傍晚）"
+              value={selfDriveFromTime}
+              onChangeText={setSelfDriveFromTime}
+              style={{ backgroundColor: palette.surface, marginTop: 8 }}
+            />
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setSelfDriveVisible(false)} disabled={selfDriveBusy}>取消</Button>
+            <Button
+              onPress={handleSelfDrive}
+              loading={selfDriveBusy}
+              disabled={selfDriveBusy || streaming}
+            >
+              开始自驱
             </Button>
           </Dialog.Actions>
         </Dialog>
@@ -1371,15 +2224,18 @@ export function ChatScreen() {
         onRollback={handleRollback}
         onGenerateImage={handleGenerateImage}
         onViewPortrait={() => openAvatarViewer(portraitUrl)}
+        onContinue={(id) => handleContinue(id)}
+        canContinue={
+          !!actionTarget &&
+          actionTarget.role === 'assistant' &&
+          !actionTarget.streaming &&
+          !actionTarget.failed &&
+          messages.length > 0 &&
+          messages[messages.length - 1]?.id === actionTarget.id
+        }
+        onEdit={openEditMessage}
       />
 
-      {/* V2：记忆表格弹层 */}
-      <MemoryTableSheet
-        visible={tableSheetVisible}
-        onDismiss={() => setTableSheetVisible(false)}
-        baseUrl={baseUrl}
-        characterId={character.id}
-      />
       <NarrativeMemorySheet
         visible={narrativeSheetVisible}
         onDismiss={() => setNarrativeSheetVisible(false)}
@@ -1389,6 +2245,40 @@ export function ChatScreen() {
       <ReadingSettingsSheet
         visible={readingSheetVisible}
         onDismiss={() => setReadingSheetVisible(false)}
+      />
+      {/* [2026-12-19 v2.6.0] 角色状态面板（对齐桌面端 StatePanel） */}
+      <StateSheet
+        visible={stateSheetVisible}
+        onDismiss={() => setStateSheetVisible(false)}
+        baseUrl={baseUrl}
+        characterId={character.id}
+        onSnack={setSnack}
+      />
+      {/* [2026-12-19 v2.7.0] 完整配置面板 / 版本历史 / 对话质量检查 */}
+      <ConfigSheet
+        visible={configSheetVisible}
+        onDismiss={() => setConfigSheetVisible(false)}
+        baseUrl={baseUrl}
+        characterId={character.id}
+        onSaved={handleConfigSaved}
+        onOpenNarrative={() => setNarrativeSheetVisible(true)}
+        onSnack={setSnack}
+      />
+      <VersionHistorySheet
+        visible={versionSheetVisible}
+        onDismiss={() => setVersionSheetVisible(false)}
+        baseUrl={baseUrl}
+        characterId={character.id}
+        onRestored={() => { handleVersionRestored(); }}
+        onSnack={setSnack}
+      />
+      <QualityCheckSheet
+        visible={qualitySheetVisible}
+        onDismiss={() => setQualitySheetVisible(false)}
+        baseUrl={baseUrl}
+        characterId={character.id}
+        onMessageUpdated={handleMessageUpdated}
+        onSnack={setSnack}
       />
 
       {/* V5：头像/立绘全屏查看器（捏合缩放/双击/单击关闭） */}
@@ -1412,6 +2302,16 @@ function createStyles(p: Palette, rp: ReadingPalette) {
     center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10 },
     centerText: { color: rp.textSecondary },
     errorText: { color: p.error, textAlign: 'center', lineHeight: 20 },
+
+    // [2026-12-19 v2.5.0] 首轮「选择开局人设」选项
+    personaOption: {
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: p.outline,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      marginBottom: 8,
+    },
 
     // [2026-10-22] 悬浮顶栏
     headerWrap: {
@@ -1652,13 +2552,65 @@ function createStyles(p: Palette, rp: ReadingPalette) {
     jumpText: { fontSize: 13, fontWeight: '600' },
 
     // [2026-10-22] 输入坞
+    dockOuter: {
+      borderTopWidth: StyleSheet.hairlineWidth,
+    },
+    // [2026-12-19 v2.7.0] Token 使用条 + 自驱徽章
+    tokenBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingTop: 5,
+    },
+    tokenBarTrack: {
+      width: 56,
+      height: 4,
+      borderRadius: 2,
+      overflow: 'hidden',
+    },
+    tokenBarFill: { height: 4, borderRadius: 2 },
+    tokenText: { flex: 1, fontSize: 10 },
+    tokenBtn: {
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+      borderRadius: 10,
+      borderWidth: StyleSheet.hairlineWidth,
+    },
+    tokenBtnText: { fontSize: 11, fontWeight: '600' },
+    selfDriveBadge: {
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      borderRadius: 5,
+      backgroundColor: p.surfaceVariant,
+    },
+    selfDriveText: { fontSize: 10, fontWeight: '600', color: p.onSurfaceVariant },
+    dockTools: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingTop: 6,
+    },
+    toolChip: {
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+      borderRadius: 12,
+      borderWidth: StyleSheet.hairlineWidth,
+    },
+    toolChipText: { fontSize: 12, fontWeight: '600' },
+    assistChip: {
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: 14,
+      borderWidth: StyleSheet.hairlineWidth,
+    },
     dock: {
       flexDirection: 'row',
       alignItems: 'flex-end',
       gap: 8,
       paddingHorizontal: 10,
-      paddingTop: 8,
-      borderTopWidth: StyleSheet.hairlineWidth,
+      paddingTop: 6,
     },
     input: {
       flex: 1,

@@ -59,8 +59,6 @@ const ChatOverlays: React.FC<ChatOverlaysProps> = ({ chat, characterInfo, avatar
           characterPersonality={characterInfo.personality}
           characterScenario={characterInfo.scenario}
           avatarPath={avatarPath}
-          // 【Phase 4 / L5】传递当前对话历史，供「风格学习」Tab 基于对话历史学习角色风格
-          dialogueMessages={chat.stateWithVersionInfo.messages}
           onClose={() => setExpressionManagerOpen(false)}
         />
       </Suspense>

@@ -43,6 +43,48 @@ export interface StyleFingerprint {
   actionPhrases: string[];
   /** 各回复是否以问句收尾（按时间顺序） */
   questionEndings: boolean[];
+  /**
+   * [2026-12-18 v2.4.4] 各回复的「动作/台词机械交替」程度（0-1）：
+   * 统计回复中「独立动作段 ↔ 独立台词段」交替的比例。八股文式排版（一段动作、
+   * 空行、一句台词、空行……）会产生接近 1 的值；自然融合的写法接近 0。
+   */
+  formulaicAlternation: number[];
+}
+
+/**
+ * 检测单条回复的「动作段/台词段机械交替」程度（0-1）。
+ *
+ * 实现：按空行分段，把每段归类为 action（只有动作/旁白）/ dialogue（只有台词）/
+ * mixed（动作与台词融合）；统计相邻段在 action↔dialogue 之间来回切换的次数，
+ * 除以可比较的相邻段对总数（至少 4 段才有意义，否则返回 0）。
+ */
+export function detectFormulaicAlternation(reply: string): number {
+  if (!reply) return 0;
+  const paragraphs = reply
+    .split(/\n\s*\n/)
+    .map(p => p.trim())
+    .filter(p => p.length > 0);
+  if (paragraphs.length < 4) return 0;
+  const kinds = paragraphs.map(p => {
+    const hasQuoteDialogue = /"[^"\n]+"|“[^”\n]+”|「[^」\n]+」/.test(p);
+    // [2026-12-18 v2.4.4] 未加引号的「角色名: 台词」行也属于台词段（DeepSeek 常见格式，角色名可含空格）
+    const hasSpeakerDialogue = /(^|\n)\s*[^\n:：]{1,40}\s*[:：]\s*\S/.test(p);
+    const hasDialogue = hasQuoteDialogue || hasSpeakerDialogue;
+    const hasAction = /（[^）\n]+）|\([^)\n]+\)|\*[^*\n]+\*/.test(p)
+      || (!hasDialogue && /^[^"]+/.test(p));
+    if (hasDialogue && hasAction) return 'mixed';
+    if (hasDialogue) return 'dialogue';
+    return 'action';
+  });
+  let alternations = 0;
+  let comparable = 0;
+  for (let i = 1; i < kinds.length; i++) {
+    if (kinds[i] === 'mixed' || kinds[i - 1] === 'mixed') continue;
+    comparable++;
+    if (kinds[i] !== kinds[i - 1]) alternations++;
+  }
+  if (comparable < 3) return 0;
+  return alternations / comparable;
 }
 
 // ==================== 指纹提取 ====================
@@ -84,6 +126,7 @@ export function extractStyleFingerprint(replies: string[]): StyleFingerprint {
     openingTypes: valid.map(detectOpeningType),
     actionPhrases: valid.flatMap(extractActionPhrases),
     questionEndings: valid.map(endsWithQuestion),
+    formulaicAlternation: valid.map(detectFormulaicAlternation),
   };
 }
 
@@ -113,6 +156,17 @@ export function buildStyleAvoidancePrompt(fingerprint: StyleFingerprint): string
   if (openingTypes.length < MIN_REPLIES_FOR_AVOIDANCE) return '';
 
   const hints: string[] = [];
+
+  // 信号 0.5（2026-12-18 v2.4.4 新增）：动作段 / 台词段机械交替（八股文排版）
+  // 用户反馈 DeepSeek 最典型的「生硬」表现：固定一段动作、空行、一句台词、空行……
+  // 最近 3 条里只要出现 ≥1 条交替程度 ≥ 0.6，即提醒本轮把动作与台词融合在同一段
+  // （一次已成模式，不要求连续两条才提醒）。
+  const recentAlt = (fingerprint.formulaicAlternation ?? []).slice(-3);
+  if (recentAlt.length >= 1 && recentAlt.some(v => v >= 0.6)) {
+    hints.push(
+      '你最近几次回复把动作和台词写成一段动作、空行、一句台词的固定模板（八股文式排版），读起来很机械。这次请把动作、神态直接融进台词所在的段落里（如：她翻了个身，尾巴扫过被角："……"），不要每句台词都单独配一段动作，段落长短也要有变化。'
+    );
+  }
 
   // 信号 0（2026-12-04 新增）：连续以问句收尾
   // 用户实测「每轮回复都以『…吗？』结束」：剧情推进层的"主动提问"与状态描述里的

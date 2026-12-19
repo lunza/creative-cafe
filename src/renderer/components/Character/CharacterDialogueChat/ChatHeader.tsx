@@ -1,9 +1,12 @@
 import React, { useMemo } from 'react';
-import { Button, Space, Tooltip, Dropdown } from 'antd';
+import { Button, Space, Tooltip, Dropdown, message } from 'antd';
 import type { MenuProps } from 'antd';
 import { ClearOutlined, ExportOutlined, CloseOutlined, RobotOutlined, FullscreenOutlined, FullscreenExitOutlined, UserOutlined, HeartOutlined, HeartFilled, QuestionCircleOutlined, DownOutlined, SmileOutlined, HistoryOutlined } from '@ant-design/icons';
 // [2026-10-20] 对话配色一键切换（顶栏入口）
 import ChatPaletteSwitcher from './ChatPaletteSwitcher';
+// [2026-12-18] 重名角色卡在快速切换菜单中通过文件名 / 父目录区分；v2.3.2 菜单项带头像
+import { buildCharacterLabelMap } from '../../../utils/characterSelectOptions';
+import { CharacterAvatarBubble } from '../CharacterSelect';
 
 interface ChatHeaderProps {
   characterName: string;
@@ -50,10 +53,25 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const characterMenuItems = useMemo<MenuProps['items']>(() => {
     if (!hasCharacterList) return [];
-    const items: { key: string; label: string; disabled?: boolean }[] = characters!.slice(0, 50).map((c) => ({
-      key: c.path,
-      label: c.characterName || c.name,
-    }));
+    // [2026-12-18] 重名角色卡在快速切换菜单中追加文件名 / 父目录区分，避免同名项无法分辨
+    const labelMap = buildCharacterLabelMap(characters);
+    const items: { key: string; label: React.ReactNode; disabled?: boolean }[] = characters!.slice(0, 50).map((c) => {
+      const label = labelMap.get(String(c.path || '')) || c.characterName || c.name;
+      return {
+        key: c.path,
+        label: (
+          <span
+            title={String(c.path || '')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}
+          >
+            <CharacterAvatarBubble path={String(c.path || '')} name={String(label || '')} size={24} />
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {label}
+            </span>
+          </span>
+        ),
+      };
+    });
     if (characters!.length > 50) {
       items.push({ key: '__more__', label: '更多角色请在侧栏切换', disabled: true });
     }
@@ -207,11 +225,12 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
             />
           </Tooltip>
         )}
-        <Tooltip title="Enter 发送 · Shift+Enter 换行 · Esc 取消生成">
+        <Tooltip title="快捷键与斜杠命令">
           <Button
             type="text"
             icon={<QuestionCircleOutlined />}
             size="small"
+            onClick={() => message.info('Enter 发送 · Shift+Enter 换行 · Esc 取消生成 · Ctrl+K 命令面板 · 输入 / 查看斜杠命令（/clear 清空 · /retry 重新生成 · /continue 继续生成 · /roll 掷点 · /help 帮助）', 8)}
             style={{ color: 'var(--chat-header-btn-color, #8c8c8c)' }}
           />
         </Tooltip>
@@ -237,14 +256,15 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
             />
           </Tooltip>
         )}
-        {onToggleFullscreen && (
-          <Tooltip title={isFullscreen ? '退出全屏' : '全屏'}>
+        {/* 全屏态下右侧关闭按钮即「退出全屏」，此处不再重复渲染切换按钮 */}
+        {onToggleFullscreen && !isFullscreen && (
+          <Tooltip title="全屏">
             <Button
               type="text"
-              icon={isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
+              icon={<FullscreenOutlined />}
               onClick={onToggleFullscreen}
               size="small"
-              style={{ color: isFullscreen ? 'var(--color-primary, #6366f1)' : 'var(--text-secondary, #8c8c8c)' }}
+              style={{ color: 'var(--text-secondary, #8c8c8c)' }}
             />
           </Tooltip>
         )}

@@ -11,16 +11,15 @@
  *  - `UNCATEGORIZED_CATEGORY` 不在 `SYSTEM_TRAIT_CATEGORIES` 数组内（order=999，永远位于列表末尾）
  *  - `genTraitId()` 优先使用 `crypto.randomUUID()`，老环境回退到时间戳+随机数
  *
- * 与 v1 的关系：
- *  - v1 `CharacterTraitManifest`（`traits: string[]`）保留为废弃别名，由 service 层做 v1→v2 迁移
- *  - v2 `CharacterTraitManifestV2` 是新的存储真源，字段缺失时由 service 兜底补全
+ * 数据格式：
+ *  - v2 `CharacterTraitManifestV2` 是存储真源，字段缺失时由 service 兜底补全
  */
 
 /**
  * 特征分类（系统分类或自定义分类）。
  *
  * - 系统分类：`isSystem=true`，定义于 `SYSTEM_TRAIT_CATEGORIES` 常量，全局共享，不写入角色卡文件
- * - 自定义分类：`isSystem=false`，按角色卡独立存储于 `customCategories` 字段
+ * - 自定义分类：`isSystem=false`，存储在全局字典 `trait-categories.json`
  * - 未分类：`UNCATEGORIZED_CATEGORY_ID = 'uncategorized'`，作为迁移兜底与未归类特征容器
  */
 export interface TraitCategory {
@@ -171,7 +170,7 @@ export interface TraitCombination {
  * 与 v1 相比：
  * - `version` 升级为 `2`
  * - `traits` 由 `string[]` 升级为 `CharacterTraitItem[]`
- * - 新增 `customCategories` / `combinations` / `activeCombinationId`
+ * - 新增 `combinations` / `activeCombinationId`
  * - 保留 `appearanceDescription`（可选）
  *
  * 存储路径不变：`{userData}/data/character-traits/{sha256(cardId).slice(0,16)}/traits.json`
@@ -185,8 +184,6 @@ export interface CharacterTraitManifestV2 {
   appearanceDescription?: string;
   /** 结构化特征项数组，顺序代表用户优先级 */
   traits: CharacterTraitItem[];
-  /** 自定义分类列表（系统分类不写入，由常量提供） */
-  customCategories: TraitCategory[];
   /** 组合方案列表 */
   combinations: TraitCombination[];
   /** 当前激活的组合方案 ID（null 表示手动模式） */
@@ -198,11 +195,6 @@ export interface CharacterTraitManifestV2 {
  *
  * 存储所有自定义分类（跨角色卡共享），持久化到 `{userData}/data/trait-categories.json`。
  * 系统分类（`SYSTEM_TRAIT_CATEGORIES`）不写入此文件，由代码常量提供。
- *
- * 与 `CharacterTraitManifestV2.customCategories` 的关系：
- *  - `customCategories` 字段标记为废弃（保留以兼容旧文件读取，不再写入）
- *  - `GlobalTraitCategoryDictionary.categories` 是新的读取源
- *  - 首次加载时，将各角色卡 `customCategories` 合并到全局字典（按 name 去重）
  */
 export interface GlobalTraitCategoryDictionary {
   /** 字典版本号（v1 = 1） */

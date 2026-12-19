@@ -1,4 +1,5 @@
 import * as fsSync from 'fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from './logger';
 // [2026-10-23] LoRA 标签构建的单一真源（SDXL 与 Qwen 两条路径共用）
 import {
@@ -31,6 +32,7 @@ import {
   applyConsistencyToPrompt,
   buildConsistencyTraitTags,
 } from '../../shared/utils/sdxlPromptSpec';
+import { normalizeImageEngine } from '../../shared/utils/imageEngine';
 // [2026-11-13] Anima 基线 tag 纯函数（Spec: integrate-minimax-h3-and-anima-image-models / Task 2）
 import {
   applyAnimaPositiveBaseline,
@@ -876,8 +878,53 @@ function animaCheckpointMatches(entryName: string, target: string): boolean {
 // ==================== Service ====================
 
 class SDGenerationService {
+  /** 主进程统一 SD 串行队列：按后端（Forge endpoint / ComfyUI URL）串行，避免多入口并发压垮 GPU。 */
+  private readonly generationLockChains = new Map<string, Promise<void>>();
+  private readonly generationLockContext = new AsyncLocalStorage<Set<string>>();
+
   constructor() {
     console.log('[SDGenerationService] Initialized. Default endpoint:', DEFAULT_ENDPOINT);
+  }
+
+  private getGenerationLockKey(
+    endpoint: string,
+    modelType: SDModelType,
+    minimaxComfyUrl?: string
+  ): string {
+    if (modelType === 'minimax-h3') {
+      const url = (minimaxComfyUrl || MINIMAX_DEFAULT_COMFY_URL || '').trim().replace(/\/+$/, '');
+      return `minimax:${url}`;
+    }
+    return `forge:${this.normalizeEndpoint(endpoint)}`;
+  }
+
+  /**
+   * 以 key 为粒度串行执行生成任务（FIFO）。
+   * 使用 AsyncLocalStorage 支持同 key 重入：如 generateExpression 内部委托 generateTxt2Img 时直接放行，避免死锁。
+   */
+  private async withGenerationLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const held = this.generationLockContext.getStore();
+    if (held?.has(key)) return task();
+
+    const prev = this.generationLockChains.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.generationLockChains.set(key, tail);
+
+    await prev;
+    try {
+      const nextHeld = new Set(held ?? []);
+      nextHeld.add(key);
+      return await this.generationLockContext.run(nextHeld, task);
+    } finally {
+      release();
+      if (this.generationLockChains.get(key) === tail) {
+        this.generationLockChains.delete(key);
+      }
+    }
   }
 
   /**
@@ -889,6 +936,26 @@ class SDGenerationService {
       return DEFAULT_ENDPOINT;
     }
     return ep.replace(/\/+$/, '');
+  }
+
+  /** 清洗并截断错误细节，避免整页 HTML / 超长响应被持久化进聊天记录。 */
+  private sanitizeErrorDetail(text: string, maxLen = 300): string {
+    const cleaned = String(text || '')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return '';
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+  }
+
+  /** 生图尺寸归一：限制 64–2048 并对齐到 8 的倍数。 */
+  private sanitizeDimension(value: unknown, fallback = 1024): number {
+    const n = typeof value === 'number' ? value : Number(value);
+    const base = Number.isFinite(n) && n > 0 ? n : fallback;
+    const clamped = Math.min(2048, Math.max(64, Math.round(base)));
+    return Math.max(8, Math.round(clamped / 8) * 8);
   }
 
   /**
@@ -991,16 +1058,20 @@ class SDGenerationService {
    * @returns 用户友好的错误消息
    */
   private formatHttpError(response: Response, errorText: string): string {
+    const detail = this.sanitizeErrorDetail(errorText || response.statusText);
     if (response.status === 404) {
       return (
         `SD WebUI API 不可用（HTTP 404）。\n` +
         `请确认 Forge Neo 启动时已添加 --api 参数：\n` +
         `  在 webui-user.bat 中设置 set COMMANDLINE_ARGS=--api\n` +
         `修改后需关闭并重新启动 SD WebUI。\n` +
-        `原始响应：${errorText || response.statusText}`
+        `原始响应：${detail}`
       );
     }
-    return `SD WebUI 返回 HTTP ${response.status} ${response.statusText}${errorText ? ` - ${errorText}` : ''}`;
+    if (response.status === 401 || response.status === 403) {
+      return `SD WebUI 鉴权失败（HTTP ${response.status}）。若启用了 --api-auth，请确认账号密码配置正确。${detail ? ` - ${detail}` : ''}`;
+    }
+    return `SD WebUI 返回 HTTP ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ''}`;
   }
 
   /**
@@ -1017,6 +1088,14 @@ class SDGenerationService {
     init: RequestInit,
     timeoutMs: number
   ): Promise<Response> {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('protocol');
+      }
+    } catch {
+      throw new Error(`SD WebUI 端点格式无效（需以 http:// 或 https:// 开头）：${url}`);
+    }
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1566,38 +1645,13 @@ class SDGenerationService {
   }
 
   /**
-   * [2026-10-23] 将任意历史/跃迁的 modelType 值归一到当前仅存在的两种类型。
-   * [2026-11-13] 归一到当前存在的四种类型（追加 'anima' / 'minimax-h3' 直接识别），旧值归一规则逐字不变。
+   * 将任意 modelType 值归一到当前支持的四类引擎。
    *
-   * 背景：选项已收敛为 sdxl / qwen-image-2.1，但用户已保存的配置里可能仍是
-   * 'qwen-image'（2512）/ 'qwen-image-edit' / 'flux2' 等已移除的值。
-   * 若不归一，这些值会直接落到 generateTxt2Img 的分支判断上：
-   * ∀ 非 'qwen-image-2.1' 的值都会当成 SDXL 走 img2img（错误路径），
-   * 且 resolveAdditionalModules 返回 []，导致 2.1 模型报 state dict 缺失。
-   *
-   * 归一规则：'anima' / 'minimax-h3' → 自身（[2026-11-13]）；Qwen 系（任意年代）→ 'qwen-image-2.1'；
-   * 其余一切（含未知值）→ 'sdxl'。
+   * 归一规则与渲染层共用 `shared/utils/imageEngine.ts` 单一真源：
+   * 'qwen-image-2.1' / 'anima' / 'minimax-h3' 直接识别，其余一切（含 undefined / 未知值）→ 'sdxl'。
    */
   private normalizeModelType(modelType: unknown): SDModelType {
-    if (modelType === 'qwen-image-2.1') {
-      return 'qwen-image-2.1';
-    }
-    // [2026-11-13] 新增引擎标识直接识别（生成路径分支由后续任务接入）
-    if (modelType === 'anima') {
-      return 'anima';
-    }
-    if (modelType === 'minimax-h3') {
-      return 'minimax-h3';
-    }
-    // 已移除但仍可能在旧配置中的 Qwen 值：归位 2.1（同为 txt2img + 自然语言）
-    // 注意：这里用字符串包装比较而非直接与联合类型比较，否则 TS 会因
-    // “值已从类型中移除”而报 TS2367（无意义的比较）。
-    const legacyQwenTypes: readonly string[] = ['qwen-image', 'qwen-image-edit'];
-    if (typeof modelType === 'string' && legacyQwenTypes.includes(modelType)) {
-      return 'qwen-image-2.1';
-    }
-    // flux2 / sdxl / undefined / 其他异常值：均按 SDXL 处理
-    return 'sdxl';
+    return normalizeImageEngine(modelType) as SDModelType;
   }
 
   /**
@@ -1801,8 +1855,8 @@ class SDGenerationService {
         prompt,
         negativePrompt,
         referenceImages: references,
-        width: options.txt2imgWidth ?? 1024,
-        height: options.txt2imgHeight ?? 1024,
+        width: this.sanitizeDimension(options.txt2imgWidth),
+        height: this.sanitizeDimension(options.txt2imgHeight),
         seed: Number.isFinite(options.seed) ? options.seed : undefined,
         comfyUrl: options.minimaxComfyUrl?.trim() || MINIMAX_DEFAULT_COMFY_URL,
       });
@@ -1850,6 +1904,12 @@ class SDGenerationService {
    * @returns `{ success, imageBase64?, error?, warning? }`
    */
   async generateExpression(params: SDGenerateParams): Promise<SDGenerationResult> {
+    const modelType = this.normalizeModelType(params.options?.modelType);
+    const lockKey = this.getGenerationLockKey(params.endpoint, modelType, params.options?.minimaxComfyUrl);
+    return this.withGenerationLock(lockKey, () => this.generateExpressionImpl(params));
+  }
+
+  private async generateExpressionImpl(params: SDGenerateParams): Promise<SDGenerationResult> {
     try {
       let { baseImageBase64, prompt, negativePrompt, options = {} } = params;
       const endpoint = this.normalizeEndpoint(params.endpoint);
@@ -2056,8 +2116,8 @@ class SDGenerationService {
       const REFERENCE_TARGET = 1024;
       const scale = longSideTarget / REFERENCE_TARGET;
       if (scale < 1) {
-        const scaledWidth = Math.max(64, Math.round(options.width * scale));
-        const scaledHeight = Math.max(64, Math.round(options.height * scale));
+        const scaledWidth = this.sanitizeDimension(options.width * scale);
+        const scaledHeight = this.sanitizeDimension(options.height * scale);
         console.log(
           '[SDGenerationService] calculateImg2ImgDimensions: user-specified =',
           `${options.width}x${options.height}`,
@@ -2067,7 +2127,7 @@ class SDGenerationService {
         );
         return { width: scaledWidth, height: scaledHeight };
       }
-      return { width: options.width, height: options.height };
+      return { width: this.sanitizeDimension(options.width), height: this.sanitizeDimension(options.height) };
     }
     const originalDims = this.getPngDimensionsFromBase64(initImageBase64);
     if (originalDims) {
@@ -2302,8 +2362,17 @@ class SDGenerationService {
    * @returns `{ success, imageBase64?, error?, warning? }`
    */
   async generateTxt2Img(params: SDTxt2ImgParams): Promise<SDGenerationResult> {
+    const modelType = this.normalizeModelType(params.options?.modelType);
+    const lockKey = this.getGenerationLockKey(params.endpoint, modelType, params.options?.minimaxComfyUrl);
+    return this.withGenerationLock(lockKey, () => this.generateTxt2ImgImpl(params));
+  }
+
+  private async generateTxt2ImgImpl(params: SDTxt2ImgParams): Promise<SDGenerationResult> {
     const { endpoint, prompt, negativePrompt, options = {} } = params;
     const normalizedEndpoint = this.normalizeEndpoint(endpoint);
+    if (!prompt || !prompt.trim()) {
+      return { success: false, error: 'prompt 不能为空' };
+    }
 
     try {
       // [2026-10-30] Qwen 引擎判定提前：Qwen 分支绝不注入 consistency / ControlNet / ADetailer。
@@ -2416,8 +2485,8 @@ class SDGenerationService {
         // [2026-11-13] anima：未显式传时取 Anima 预设（25 / CFG 5）而非 SDXL 默认 28/7；显式传入以传入为准。
         steps: qwenSampling ? qwenSampling.steps : (options.steps ?? (isAnimaEngine ? MODEL_TYPE_PRESETS['anima'].steps : 28)),
         cfg_scale: qwenSampling ? qwenSampling.cfg_scale : (options.cfgScale ?? (isAnimaEngine ? MODEL_TYPE_PRESETS['anima'].cfgScale : 7)),
-        width: options.txt2imgWidth ?? 1024,
-        height: options.txt2imgHeight ?? 1024,
+        width: this.sanitizeDimension(options.txt2imgWidth),
+        height: this.sanitizeDimension(options.txt2imgHeight),
         // [2026-11-13] Task 2：anima 采样固定 Euler a + Automatic（取值依据见 ANIMA_SAMPLER_NAME 注释），
         // 不读 SDXL 设置的 sampler/scheduler，避免 v1.4.2 式参数泄漏。
         sampler_name: isAnimaEngine ? ANIMA_SAMPLER_NAME : (qwenSampling ? qwenSampling.sampler_name : samplerName),
@@ -2621,6 +2690,14 @@ class SDGenerationService {
   async generateQwenWithReferences(
     params: SDQwenReferenceParams
   ): Promise<SDGenerationResult & { usedReferences?: number }> {
+    const modelType = this.normalizeModelType(params.options?.modelType);
+    const lockKey = this.getGenerationLockKey(params.endpoint, modelType, params.options?.minimaxComfyUrl);
+    return this.withGenerationLock(lockKey, () => this.generateQwenWithReferencesImpl(params));
+  }
+
+  private async generateQwenWithReferencesImpl(
+    params: SDQwenReferenceParams
+  ): Promise<SDGenerationResult & { usedReferences?: number }> {
     const { endpoint, prompt, negativePrompt, options = {} } = params;
     const normalizedEndpoint = this.normalizeEndpoint(endpoint);
 
@@ -2672,8 +2749,8 @@ class SDGenerationService {
       // 两边不一致会让排查日志时被误导。改为在请求体构建后统一打印（见下方「采样参数」日志）。
       logger.info('生成图片请求 [qwen-reference]', finalPrompt, {
         negativePrompt: negativePrompt || '',
-        width: options.txt2imgWidth,
-        height: options.txt2imgHeight,
+        width: this.sanitizeDimension(options.txt2imgWidth),
+        height: this.sanitizeDimension(options.txt2imgHeight),
         model: options.model,
         referenceCount: useReference ? references.length : 0,
         references: describeQwenReferences(references),
@@ -2712,8 +2789,8 @@ class SDGenerationService {
         negative_prompt: negativePrompt || '',
         steps: qwenSampling.steps,
         cfg_scale: qwenSampling.cfg_scale,
-        width: options.txt2imgWidth ?? 1024,
-        height: options.txt2imgHeight ?? 1024,
+        width: this.sanitizeDimension(options.txt2imgWidth),
+        height: this.sanitizeDimension(options.txt2imgHeight),
         sampler_name: qwenSampling.sampler_name,
         scheduler: qwenSampling.scheduler,
         batch_size: 1,

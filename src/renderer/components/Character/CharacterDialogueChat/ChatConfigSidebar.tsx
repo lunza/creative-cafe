@@ -60,12 +60,7 @@ const ChatConfigSidebar: React.FC<ChatConfigSidebarProps> = ({ chat, characterIn
       personas={chat.personas}
       personasLoading={chat.personasLoading}
       boundKnowledgeBaseIds={characterConfig?.boundKnowledgeBaseIds || []}
-      memoryTableEnabled={chat.memoryTableEnabled}
-      memoryTableAutoOrganize={chat.memoryTableAutoOrganize}
-      memoryTableOrganizeMode={chat.memoryTableOrganizeMode}
-      memoryTableTemplateId={chat.memoryTableTemplateId}
-      memoryTableTemplateName={chat.memoryTableTemplateName}
-      // Spec: refactor-memory-table-to-narrative-timeline
+      memoryAutoRecord={chat.memoryAutoRecord}
       memoryMode={chat.memoryMode}
       memoryWriteLevel={chat.memoryWriteLevel}
       memoryCompactEveryTurns={chat.memoryCompactEveryTurns}
@@ -89,12 +84,9 @@ const ChatConfigSidebar: React.FC<ChatConfigSidebarProps> = ({ chat, characterIn
       onCustomStopSequencesChange={configActions.handleCustomStopSequencesChange}
       onBindKnowledgeBase={chat.bindKnowledgeBase}
       onUnbindKnowledgeBase={chat.unbindKnowledgeBase}
-      onMemoryTableToggle={chat.handleMemoryTableToggle}
-      onMemoryTableAutoOrganizeToggle={chat.handleMemoryTableAutoOrganizeToggle}
-      onMemoryTableOrganizeModeChange={chat.handleMemoryTableOrganizeModeChange}
-      onMemoryTableTemplateAssociate={chat.handleMemoryTableTemplateAssociate}
-      onMemoryTableManualOrganize={chat.handleManualOrganize}
-      memoryTableManualOrganizing={chat.manualOrganizing}
+      // 自动记录记忆开关复用原叙事配置 handler（[2026-12-18] O-11：外部属性改名 memoryAutoRecord，
+      // 持久化字段键仍沿用 memoryTableAutoOrganize，避免旧配置失效）
+      onMemoryAutoRecordToggle={(enabled) => chat.updateConfig({ memoryTableAutoOrganize: enabled })}
       onTokenManagementConfigChange={chat.handleTokenManagementConfigChange}
       onSaveConfig={chat.saveConfig}
       imageGenEnabled={imageGenEnabled}

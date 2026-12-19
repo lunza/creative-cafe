@@ -21,6 +21,8 @@ import {
 import { resolveEngineParams } from '../../../../shared/parameterResolver';
 // [2026-11-29] 端点 URL 单一真源（地址已含 /v1 时不重复拼接）
 import { buildChatCompletionsUrl } from '../../../../shared/utils/apiUrl';
+// [2026-12-18] DeepSeek V4 模板需 reasoning_effort=high/max 才注入长思考指令
+import { resolveReasoningEffort } from '../../../../shared/modelParameterPresets';
 
 export class ChatEngine implements IChatEngine {
   private streamCallback: StreamCallback | null = null;
@@ -211,6 +213,20 @@ export class ChatEngine implements IChatEngine {
           console.log('[ChatEngine] 指令模式模板联动：请求级关闭思考（chat_template_kwargs.enable_thinking=false）');
         } else if (thinkingMode === 'on') {
           console.log('[ChatEngine] 思考模式模板联动：请求级开启思考（chat_template_kwargs.enable_thinking=true）');
+        }
+      }
+      // [2026-12-18] 思考强度：DeepSeek V4/V4-Flash 模板仅在 reasoning_effort=high/max 时
+      // 注入长思考指令；不开思考时不发送（某些模板 effort 与 enable_thinking=false 冲突）。
+      if (wantsThinking === true) {
+        const reasoningEffort = resolveReasoningEffort(
+          config.model_name,
+          config.api_url,
+          config.reasoning_effort,
+          (config as any).model_series
+        );
+        if (reasoningEffort) {
+          requestBody.reasoning_effort = reasoningEffort;
+          console.log(`[ChatEngine] 思考强度注入：reasoning_effort=${reasoningEffort}（model=${config.model_name}）`);
         }
       }
 
@@ -647,6 +663,16 @@ export class ChatEngine implements IChatEngine {
         }
       }
 
+      // [2026-12-18] 思考内容兜底：流式未累积时，从最终响应 message 的 reasoning 字段补回
+      if (!tempReasoning && data.data) {
+        const finalMsg = data.data.choices?.[0]?.message;
+        const fallbackReasoning = finalMsg?.reasoning_content ?? finalMsg?.reasoning;
+        if (typeof fallbackReasoning === 'string' && fallbackReasoning.length > 0) {
+          tempReasoning = fallbackReasoning;
+          this.reasoningCallback?.(fallbackReasoning, false);
+        }
+      }
+
       // 【重点标记】修复：即使 finalContent 为空也必须调用 completeCallback，
       // 否则 hooks.ts 的 onComplete 永远不会触发，消息状态停留在 "sending"，
       // UI 永远显示"正在生成中"。
@@ -781,7 +807,13 @@ export class ChatEngine implements IChatEngine {
         if (!jsonStr || jsonStr === '[DONE]') continue;
         try {
           const parsed = JSON.parse(jsonStr);
-          const reasoning = parsed.choices?.[0]?.delta?.reasoning_content;
+          const choice = parsed.choices?.[0];
+          // [2026-12-18] 兼容 reasoning_content（DeepSeek/llama.cpp）与 reasoning（部分网关）
+          const reasoning =
+            choice?.delta?.reasoning_content
+            ?? choice?.delta?.reasoning
+            ?? choice?.message?.reasoning_content
+            ?? choice?.message?.reasoning;
           if (typeof reasoning === 'string' && reasoning.length > 0) {
             extracted += reasoning;
           }
@@ -795,7 +827,12 @@ export class ChatEngine implements IChatEngine {
       // Fallback: 直接 JSON 解析（非 SSE 格式的 chunk）
       try {
         const parsed = JSON.parse(line);
-        const reasoning = parsed.choices?.[0]?.delta?.reasoning_content;
+        const choice = parsed.choices?.[0];
+        const reasoning =
+          choice?.delta?.reasoning_content
+          ?? choice?.delta?.reasoning
+          ?? choice?.message?.reasoning_content
+          ?? choice?.message?.reasoning;
         if (typeof reasoning === 'string' && reasoning.length > 0) return reasoning;
       } catch {
         // 非 JSON，忽略

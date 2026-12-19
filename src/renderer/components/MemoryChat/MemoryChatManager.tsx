@@ -1,27 +1,26 @@
 /**
- * 记忆插件主管理组件
- * 整合表格模板管理和聊天记录管理功能
+ * 记忆中心（原「记忆管理」页）
+ *
+ * 统一承载：
+ *  - 叙事记忆（主轨道）：按角色卡查看 / 管理事件时间线、事实档案、摘要与注入预览
+ *  - 角色卡聊天记录：聊天记录文件管理与向量化
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { Tabs, Typography, Space, message } from 'antd';
+import { Tabs, message } from 'antd';
 import {
-  FileTextOutlined,
-  CommentOutlined,
-  FolderOpenOutlined,
-  CopyOutlined
+  DatabaseOutlined,
+  CommentOutlined
 } from '@ant-design/icons';
-import MemoryTemplateManager from './TemplateManager';
 import ChatManager from './ChatManager';
-import { StoragePathDisplay } from '../common/StoragePathDisplay';
+import NarrativeMemoryPanel from './NarrativeMemoryPanel';
+import { StoragePathDisplay } from '../Common/StoragePathDisplay';
 import { useUIStore } from '../../stores/uiStore';
 import '../../styles/list-common.css';
 import '../../styles/shared/MemoryChatManager.css';
 
-const { Text, Title } = Typography;
-
 const MemoryChatManager: React.FC = () => {
-  const [activeTab, setActiveTab] = useState('templates');
+  const [activeTab, setActiveTab] = useState('narrative');
   const [memoryDir, setMemoryDir] = useState<string>('');
   const appTheme = useUIStore(s => s.theme);
 
@@ -59,14 +58,14 @@ const MemoryChatManager: React.FC = () => {
 
   const tabItems = [
     {
-      key: 'templates',
-      label: '表格模板管理',
-      icon: <FileTextOutlined />,
-      children: <MemoryTemplateManager />
+      key: 'narrative',
+      label: '叙事记忆',
+      icon: <DatabaseOutlined />,
+      children: <NarrativeMemoryPanel />
     },
     {
       key: 'chats',
-      label: '聊天记录管理',
+      label: '聊天记录',
       icon: <CommentOutlined />,
       children: <ChatManager />
     }
@@ -74,7 +73,7 @@ const MemoryChatManager: React.FC = () => {
 
   return (
     <div className={`memory-chat-manager-container list-container ${appTheme === 'dark' ? 'dark' : ''}`}>
-      <h2>记忆管理</h2>
+      <h2>记忆中心</h2>
       {memoryDir && (
         <StoragePathDisplay
           label="存储路径"

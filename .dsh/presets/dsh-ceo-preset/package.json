@@ -1,0 +1,12 @@
+{
+  "name": "@local/dsh-ceo-preset",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "[2026-11-10] Agent preset `ceo`: a direct-to-user project delivery commander. Decomposes goals, assembles teams from existing agents and experts, dispatches task cards, verifies runtime evidence, and keeps the roster in Team.md.",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

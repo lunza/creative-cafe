@@ -153,26 +153,3 @@ export class UsageTracker {
  * 单次 agent 运行最多消耗 200K tokens（约等于 1 美元的 GPT-4 调用）。
  */
 export const DEFAULT_MAX_TOTAL_TOKENS = 200_000;
-
-/**
- * 合并多个 usage 快照（用于子 agent 结果汇总）。
- */
-export function mergeUsage(...usages: Array<TokenUsage | undefined>): TokenUsage {
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let totalTokens = 0;
-  let hasAny = false;
-  for (const u of usages) {
-    if (!u) continue;
-    hasAny = true;
-    promptTokens += u.promptTokens ?? 0;
-    completionTokens += u.completionTokens ?? 0;
-    totalTokens += u.totalTokens ?? (u.promptTokens ?? 0) + (u.completionTokens ?? 0);
-  }
-  if (!hasAny) return {};
-  return {
-    promptTokens: promptTokens || undefined,
-    completionTokens: completionTokens || undefined,
-    totalTokens: totalTokens || undefined,
-  };
-}

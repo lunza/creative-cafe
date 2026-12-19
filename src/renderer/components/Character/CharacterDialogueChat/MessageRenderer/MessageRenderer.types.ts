@@ -8,7 +8,3 @@ export interface MessageRendererProps {
   onLinkClick?: (href: string, event: React.MouseEvent) => void;
   onImageClick?: (src: string, event: React.MouseEvent) => void;
 }
-
-export interface MessageRendererInternalProps extends MessageRendererProps {
-  processedContent: string;
-}

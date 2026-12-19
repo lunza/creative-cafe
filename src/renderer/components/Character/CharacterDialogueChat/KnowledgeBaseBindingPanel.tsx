@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Button, Select, Empty, Tag, Tooltip, Spin, Space } from 'antd';
 import { DatabaseOutlined, InfoCircleOutlined, ReloadOutlined } from '@ant-design/icons';
+// [2026-12-18] B-08 / O-10：读取角色配置走服务封装，并正确解包 { success, config }
+import { characterConfig as characterConfigService, vector as vectorService } from '../../../services/characterChatService';
 import '../../../styles/shared/ConfigPanel.css';
 
 const { Option } = Select;
@@ -42,7 +44,7 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
       setLoading(true);
       setError(null);
 
-      const result = await window.electronAPI.vector.getAvailableScopes();
+      const result = await vectorService.getAvailableScopes();
 
       const scopes = result?.scopes || result || [];
       if (!Array.isArray(scopes)) {
@@ -104,12 +106,17 @@ const KnowledgeBaseBindingPanel: React.FC<KnowledgeBaseBindingPanelProps> = ({
     
     const loadSavedBindings = async () => {
       try {
-        const saved = await window.electronAPI.characterConfig.load(characterCardId);
-        if (saved && saved.boundKnowledgeBaseIds) {
-          const validIds = saved.boundKnowledgeBaseIds.filter(id => 
+        // characterConfig:load 返回 { success, config }，配置字段在 config 内（原实现误读顶层字段导致已保存绑定永远读不到）
+        const savedResult = await characterConfigService.load(characterCardId);
+        const savedConfig = savedResult?.success ? savedResult.config : undefined;
+        const savedIds = Array.isArray(savedConfig?.boundKnowledgeBaseIds)
+          ? (savedConfig!.boundKnowledgeBaseIds as string[])
+          : [];
+        if (savedIds.length > 0) {
+          const validIds = savedIds.filter(id =>
             knowledgeBases.some(kb => kb.id === id)
           );
-          if (validIds.length !== saved.boundKnowledgeBaseIds.length) {
+          if (validIds.length !== savedIds.length) {
             console.log('Some saved knowledge base IDs are no longer valid, filtering them out');
           }
           validIds.forEach(id => {

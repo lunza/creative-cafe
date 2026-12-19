@@ -100,14 +100,7 @@ const PromptHistory: React.FC<PromptHistoryProps> = ({
     try {
       const result = await window.electronAPI.prompt.getHistory(moduleId);
       if (result.success && result.data) {
-        // 【P3 修复 UI-04/O-15】归一化历史修改者：旧数据"用户手动回溯"统一为 user，
-        // 避免筛选下拉出现中英混杂的无效分类（展示层再做中文映射）
-        setHistory(
-          (result.data as PromptHistoryRecord[]).map((r) => ({
-            ...r,
-            modifiedBy: r.modifiedBy === '用户手动回溯' ? 'user' : r.modifiedBy,
-          }))
-        );
+        setHistory(result.data as PromptHistoryRecord[]);
       } else {
         message.error(result.error || '加载历史记录失败');
       }

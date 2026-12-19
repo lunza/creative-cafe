@@ -5,7 +5,6 @@
  * 与 Ctrl+K 快捷键监听 effect，供 ChatOverlays 渲染 CommandPalette。
  */
 import { useEffect, useMemo } from 'react';
-import { message } from 'antd';
 import type { CommandPaletteItem } from '../../Common/CommandPalette';
 import { useChatUIStore } from './stores/useChatUIStore';
 import type { ChatHook } from './CharacterDialogueChat.hooks';
@@ -20,6 +19,7 @@ export function useChatCommandPalette(
   const isFullscreen = useChatUIStore(s => s.isFullscreen);
   const setCommandPaletteVisible = useChatUIStore(s => s.setCommandPaletteVisible);
   const toggleFullscreen = useChatUIStore(s => s.toggleFullscreen);
+  const setConfigPanelCollapsed = useChatUIStore(s => s.setConfigPanelCollapsed);
 
   // Ctrl+K 命令面板快捷键（原 tsx effect 随命令面板逻辑一并迁入）
   useEffect(() => {
@@ -38,18 +38,20 @@ export function useChatCommandPalette(
     const items: CommandPaletteItem[] = [];
 
     // 导航类
+    // [2026-12-18] O-13：与快捷菜单 / 头部按钮统一描述；清空与斜杠 /clear（含别名 /reset）同义
     items.push({
       key: 'nav-clear',
       label: '清空对话',
-      description: '清除所有消息',
+      description: '清空当前对话（消息、叙事记忆与角色状态，需确认；同 /clear）',
       category: 'navigation',
-      shortcut: '',
-      onExecute: () => chat.clearChat(),
+      shortcut: '/clear',
+      onExecute: () => chat.confirmClearChat(),
     });
     items.push({
       key: 'nav-fullscreen',
-      label: isFullscreen ? '退出全屏' : '进入全屏',
+      label: isFullscreen ? '退出全屏' : '全屏',
       category: 'navigation',
+      shortcut: '',
       onExecute: () => toggleFullscreen(),
     });
     items.push({
@@ -69,8 +71,9 @@ export function useChatCommandPalette(
     items.push({
       key: 'action-retry',
       label: '重新生成',
-      description: '重试上一条 AI 回复',
+      description: '重试上一条 AI 回复（同 /retry）',
       category: 'actions',
+      shortcut: '/retry',
       onExecute: () => {
         const lastAssistantMsg = [...chat.stateWithVersionInfo.messages].reverse().find(m => m.role === 'assistant');
         if (lastAssistantMsg) {
@@ -81,23 +84,15 @@ export function useChatCommandPalette(
     items.push({
       key: 'action-continue',
       label: '继续生成',
-      description: '续写上一条 AI 回复',
+      description: '续写上一条 AI 回复（同 /continue）',
       category: 'actions',
+      shortcut: '/continue',
       onExecute: () => chat.continueConversation(),
-    });
-    items.push({
-      key: 'action-polish',
-      label: '润色输入',
-      description: '润色当前输入框文本',
-      category: 'actions',
-      onExecute: () => {
-        message.info('请在输入框中输入文本后点击润色按钮');
-      },
     });
     items.push({
       key: 'action-ai-reply',
       label: 'AI 回复',
-      description: '以当前用户人设生成对话回复',
+      description: '以当前用户人设生成对话回复（同输入栏「AI 回复」按钮 / /ai-reply）',
       category: 'actions',
       onExecute: () => inputActions.handleGenerateUserReply(),
     });
@@ -109,13 +104,16 @@ export function useChatCommandPalette(
       description: '打开参数面板',
       category: 'settings',
       onExecute: () => {
-        const panel = document.querySelector('[data-config-panel]') as HTMLElement;
-        if (panel) panel.scrollIntoView({ behavior: 'smooth' });
+        setConfigPanelCollapsed(false);
+        setTimeout(() => {
+          const panel = document.querySelector('[data-config-panel]') as HTMLElement;
+          if (panel) panel.scrollIntoView({ behavior: 'smooth' });
+        }, 0);
       },
     });
 
     return items;
-  }, [chat, isFullscreen, toggleFullscreen, exportActions, inputActions]);
+  }, [chat, isFullscreen, toggleFullscreen, exportActions, inputActions, setConfigPanelCollapsed]);
 
   return commandPaletteItems;
 }

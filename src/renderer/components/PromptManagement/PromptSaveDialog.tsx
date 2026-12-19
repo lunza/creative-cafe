@@ -29,6 +29,7 @@ const IMPACT_DESCRIPTIONS: Record<string, string> = {
   'character-card.generate': '此修改将影响角色卡所有字段的 AI 生成功能',
   'character-card.translate': '此修改将影响角色卡所有字段的翻译功能',
   'character-card.polish': '此修改将影响角色卡所有字段的 AI 润色功能',
+  'character-card.assistant': '此修改将影响角色卡编辑智能助手的回复行为',
   // 世界书管理
   'world-book.translate': '此修改将影响世界书条目文本翻译功能',
   'world-book.polish-keyword': '此修改将影响世界书关键词润色功能',
@@ -49,8 +50,7 @@ const IMPACT_DESCRIPTIONS: Record<string, string> = {
   // 创作中心-聊天模式
   'creative-chat.dialogue': '此修改将影响角色扮演对话的核心系统提示词',
   'creative-chat.continuation': '此修改将影响内容续写的核心系统提示词',
-  'creative-chat.async-table-instructions': '此修改将影响记忆表格异步整理指令',
-  'creative-chat.context-regions': '此修改将影响向量背景/记忆表格/异步指令的区域包装',
+  'creative-chat.context-regions': '此修改将影响向量背景/叙事记忆的区域包装',
 };
 
 const PromptSaveDialog: React.FC<PromptSaveDialogProps> = ({

@@ -341,8 +341,7 @@ export function buildDefaultSetting(): DefaultSetting {
     defaultEngineId: 'default',
     logLevel: 'info',
     dashboardBackgroundImage: '',
-    // 【M-13/S-12】animationEnabled / compactMode 已删除：uiStore 是唯一真相源，
-    // 磁盘侧死键由 settingMigrations v3 剥离。
+    // 【M-13/S-12】animationEnabled / compactMode 已删除：uiStore 是唯一真相源。
     debugMode: false,
     vector: {
       embeddingMode: 'remote',
@@ -386,6 +385,13 @@ export function buildDefaultSetting(): DefaultSetting {
     // [2026-10-29] Spec: build-human-style-sample-calibration / Task 1
     // 人类表达基线：仅采集与分析相关配置；本期不注入对话提示词。
     humanStyle: { ...DEFAULT_HUMAN_STYLE_CONFIG },
+    // [2026-12-18] 单模型自适应适配默认配置
+    modelAdaptation: {
+      enabled: true,
+      dialectLevel: 'standard',
+      autoRepair: true,
+      repairTimeoutMs: 15000,
+    },
     webSearch: { ...DEFAULT_WEB_SEARCH_CONFIG },
     // 主进程实存键：__USER_DATA__ 占位符（消费方读取时解析）
     characterPath: '__USER_DATA__/data/characters',

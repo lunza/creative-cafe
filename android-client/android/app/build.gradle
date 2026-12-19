@@ -84,8 +84,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         // [2026-10-22] 躺读体验重构（refactor-mobile-bedside-chat-ux）随应用 1.2.0 递增
         // [2026-12-08] 移动端极简躺读重构（自动发现 + 移除配置入口），对齐应用版本 1.44.0
-        versionCode 4
-        versionName "1.3.0"
+        // [2026-12-19] 最近会话瘦身（B-02 实时拉摘要）+ fold 思考保留（DeepSeek 独立思考通道）
+        versionCode 9
+        versionName "1.7.1"
     }
     signingConfigs {
         debug {

@@ -57,14 +57,6 @@ export function getAppDataPath(): string {
 export function getUserDataPath(): string {
   return getAppPath('userData');
 }
-
-/**
- * 获取临时目录
- */
-export function getTempPath(): string {
-  return getAppPath('temp');
-}
-
 /**
  * 获取项目根目录
  * 优先使用 Electron 的 app.getAppPath()（开发环境返回项目根，含 package.json 的目录），
@@ -105,37 +97,57 @@ export function isDevRuntime(): boolean {
 }
 
 /**
+ * 便携版（绿色版）根目录：electron-builder portable 构建会注入 PORTABLE_EXECUTABLE_DIR。
+ * 存在时所有可写数据落在 exe 同目录，不再写 %APPDATA%。
+ */
+export function getPortableRoot(): string | null {
+  const dir = process.env.PORTABLE_EXECUTABLE_DIR;
+  return dir && dir.trim() ? dir : null;
+}
+
+/**
  * 获取数据库文件存储目录。
  *
- * 开发环境（isDevRuntime）：项目根目录/database（用户可直观查看向量文件、meta 文件等）
- * 生产环境：userData/database（app.asar 只读，无法写入项目根）
+ * 统一收口到数据根下的 `database/`：
+ * - 开发环境：项目根/appData/database
+ * - 便携版：exe 同目录/appData/database
+ * - 安装版：userData/database
  *
  * 用于 SqliteVecBackend 的向量 DB 文件路径 + tagRagService 的 meta 文件路径。
  */
 export function getDatabaseDir(): string {
-  if (isDevRuntime()) {
-    return path.join(getProjectRoot(), 'database');
-  }
-  return path.join(getUserDataPath(), 'database');
+  return path.join(getDataRoot(), 'database');
+}
+
+/**
+ * 获取本地模型缓存目录（embedding 模型下载位置）。
+ *
+ * 统一收口到数据根下的 `models/`：
+ * - 开发环境：项目根/appData/models
+ * - 便携版：exe 同目录/appData/models
+ * - 安装版：userData/models
+ */
+export function getModelsDir(): string {
+  return path.join(getDataRoot(), 'models');
 }
 
 /**
  * 获取统一数据根目录（Spec: migrate-user-data-to-project-root）。
  *
- * 开发环境（isDevRuntime）：项目根目录/appData——与 logs/、database/、models/ 落项目根
- * 的既有模式一致，避免 2.9GB 用户数据挤占 C 盘 %APPDATA%。
- * 生产环境或兜底：默认 userData（%APPDATA%\creative-cafe，app.asar 只读）。
+ * - 开发环境（isDevRuntime）：项目根目录/appData
+ * - 便携版（PORTABLE_EXECUTABLE_DIR）：exe 同目录/appData（绿色版解压即用）
+ * - 安装版或兜底：userData（%APPDATA%\creative-cafe，app.asar 只读）
  *
- * 本函数是「重定向目标」的单一事实来源；index.ts 在 dev 模式下据此调用
- * app.setPath('userData', getDataRoot())，全部既有路径引用（getUserDataPath /
- * app.getPath('userData')）自动跟随，无需逐处修改。
- *
- * [2026-10-24] 判定由 `!app.isPackaged` 改为 `isDevRuntime()`：见该函数注释，
- * isPackaged 在 `electron .` 下不可信，曾导致 dev 重定向静默跳过。
+ * 本函数是「重定向目标」的单一事实来源；index.ts 在 dev / 便携版据此调用
+ * app.setPath('userData', getDataRoot())，全部既有路径引用自动跟随。
  */
 export function getDataRoot(): string {
   if (isDevRuntime()) {
     return path.join(getProjectRoot(), 'appData');
+  }
+  const portableRoot = getPortableRoot();
+  if (portableRoot) {
+    return path.join(portableRoot, 'appData');
   }
   return getAppPath('userData');
 }

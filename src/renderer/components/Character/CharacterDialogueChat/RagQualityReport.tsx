@@ -28,7 +28,7 @@ import {
   RobotOutlined,
 } from '@ant-design/icons';
 
-interface RagDebugData {
+export interface RagDebugData {
   enabled: boolean;
   status: string;
   retrievedTags: Array<{ name: string; category: number; count: number; score: number }>;

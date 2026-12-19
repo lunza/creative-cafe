@@ -1,5 +1,5 @@
 import React from 'react';
-import { Card, Form, Input, Select, Button, Space, Alert, AutoComplete, Table, Tag, Tooltip, Segmented, message } from 'antd';
+import { Card, Form, Input, Select, Button, Space, Alert, AutoComplete, Table, Tag, Tooltip, Segmented, Switch, message } from 'antd';
 // [2026-11-21] Modal 改由 AppModal 提供：默认禁用遮罩/Esc 关闭，仅按钮可关
 import { AppModal as Modal } from '../Common/AppModal';
 import { SettingOutlined, SaveOutlined, PlusOutlined, EditOutlined, CopyOutlined, SearchOutlined, SyncOutlined, EyeOutlined, BulbOutlined, ToolOutlined } from '@ant-design/icons';
@@ -14,6 +14,10 @@ import { MODEL_SERIES_PRESETS, getModelSeriesPreset } from '../../../shared/mode
 import { DEFAULT_ENGINE_PARAMS } from '../../../shared/settingDefaults';
 // [2026-11-30] 测试连通性探测到的模型元数据（上下文窗口 / 最大输出 token）展示
 import type { AIModelMetadata } from '../../../shared/types/aiModelMetadata';
+// [2026-12-18] 单模型自适应适配设置（画像展示 / 手动覆盖 / 方言强度 / 自动修复 / 诊断摘要）
+import { MODEL_PROFILES } from '../../../shared/modelAdaptation/modelProfiles';
+import { matchModelProfile, normalizeAdaptationSettings } from '../../../shared/modelAdaptation/matchProfile';
+import type { AdaptationLastDiagnostic, DialectLevel, ModelAdaptationSettings } from '../../../shared/modelAdaptation/types';
 
 /** 模型系列下拉选项（tooltip 承载官方来源说明） */
 const MODEL_SERIES_SELECT_OPTIONS = MODEL_SERIES_PRESETS.map(p => ({
@@ -124,6 +128,137 @@ const renderModelMetadata = (metadata?: AIModelMetadata) => {
     );
   }
   return <>{rows}</>;
+};
+
+/**
+ * [2026-12-18] 模型特性适配区块（单模型自适应）。
+ *
+ * 展示当前引擎自动匹配的画像，允许手动覆盖画像族、方言强度、自动修复与超时；
+ * 显示最近一轮诊断摘要（由对话链路写入 localStorage，不记录用户原文）。
+ */
+const ModelAdaptationSection: React.FC<{ setting: any; activeEngine: any }> = ({ setting, activeEngine }) => {
+  const [lastDiag, setLastDiag] = React.useState<AdaptationLastDiagnostic | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    try {
+      const raw = localStorage.getItem('cc:model-adaptation:last');
+      if (raw) setLastDiag(JSON.parse(raw));
+    } catch {
+      /* 忽略损坏的诊断摘要 */
+    }
+  }, []);
+
+  const normalized = normalizeAdaptationSettings(setting?.modelAdaptation);
+  const matched = matchModelProfile(activeEngine?.model_name || '', normalized);
+
+  const save = async (patch: Partial<ModelAdaptationSettings>) => {
+    const current = useSettingStore.getState().setting;
+    if (!current) return;
+    const next = {
+      ...current,
+      modelAdaptation: { ...normalizeAdaptationSettings(current.modelAdaptation), ...patch },
+    };
+    try {
+      setSaving(true);
+      await useSettingStore.getState().saveSetting(next as any);
+      message.success('模型特性适配设置已保存');
+    } catch (err) {
+      message.error(`模型特性适配设置保存失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card
+      size="small"
+      title="模型特性适配（单模型自适应）"
+      style={{ marginTop: 16 }}
+      extra={<Tag color="blue">当前识别画像：{matched.name}</Tag>}
+    >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message="每轮仅调用当前选中的模型，不引入第二个模型"
+        description="通过模型画像 + 前置提示词方言（反讨好/文笔强化/抗顶撞等）+ 后置确定性校验与同模型至多 1 次定向修复，让不同模型输出体验趋于一致；关闭总开关则回退旧单模型直出（仅保留最小协议解析）。"
+      />
+      <Space direction="vertical" style={{ width: '100%' }} size={12}>
+        <Space>
+          <Switch
+            checked={normalized.enabled}
+            loading={saving}
+            onChange={(v) => save({ enabled: v })}
+          />
+          <span>启用模型特性适配（默认开启）</span>
+        </Space>
+        <div>
+          <div style={{ marginBottom: 4 }}>手动覆盖画像族（留空 = 按模型名自动匹配，当前：{matched.name} / {matched.id}）</div>
+          <Select
+            allowClear
+            style={{ width: 320 }}
+            value={normalized.profileOverride}
+            placeholder={`自动匹配（${matched.name}）`}
+            disabled={saving}
+            onChange={(v) => save({ profileOverride: v || undefined })}
+            options={MODEL_PROFILES.map(p => ({ value: p.id, label: `${p.name}（${p.id}）` }))}
+          />
+        </div>
+        <div>
+          <div style={{ marginBottom: 4 }}>方言强度</div>
+          <Segmented
+            value={normalized.dialectLevel}
+            disabled={saving}
+            onChange={(v) => save({ dialectLevel: v as DialectLevel })}
+            options={[
+              { label: '关闭（off）', value: 'off' },
+              { label: '标准（standard）', value: 'standard' },
+              { label: '强化（strong）', value: 'strong' },
+            ]}
+          />
+        </div>
+        <Space size={24} wrap>
+          <Space>
+            <Switch
+              checked={normalized.autoRepair}
+              loading={saving}
+              onChange={(v) => save({ autoRepair: v })}
+            />
+            <span>严重违规时允许同模型 1 次定向修复</span>
+          </Space>
+          <Space>
+            <span>修复超时：</span>
+            <Select
+              style={{ width: 140 }}
+              value={normalized.repairTimeoutMs}
+              disabled={saving}
+              onChange={(v) => save({ repairTimeoutMs: Number(v) })}
+              options={[
+                { value: 8000, label: '8 秒' },
+                { value: 15000, label: '15 秒' },
+                { value: 30000, label: '30 秒' },
+              ]}
+            />
+          </Space>
+        </Space>
+        <div style={{ fontSize: 12, color: '#666' }}>
+          {lastDiag ? (
+            <>
+              <strong>最近一轮诊断：</strong>
+              画像 {lastDiag.profileId} · 方言 {lastDiag.dialectLevel} · 结果 {lastDiag.severity}
+              {lastDiag.repaired ? ' · 已定向修复' : ''}
+              {lastDiag.issueCodes?.length ? ` · 问题 [${lastDiag.issueCodes.join(', ')}]` : ' · 无问题'}
+              {` · 编译 ${lastDiag.promptBuildMs}ms · 约 ${lastDiag.estimatedTokens} tokens`}
+              {lastDiag.timestamp ? ` · ${new Date(lastDiag.timestamp).toLocaleString()}` : ''}
+            </>
+          ) : (
+            <>最近一轮诊断：暂无记录（完成一轮角色对话后在此显示，不包含对话原文）</>
+          )}
+        </div>
+      </Space>
+    </Card>
+  );
 };
 
 /**
@@ -248,6 +383,20 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
             </Space.Compact>
           </Form.Item>
 
+          <Form.Item
+            label="思考强度"
+            name="reasoning_effort"
+            tooltip="DeepSeek V4 / V4-Flash 本地或代理部署：仅当请求携带 reasoning_effort=high/max 时模板才注入长思考指令；不传则思考极短（约几十字）。自动 = 默认 max（仅对 DeepSeek 模型且非官方 api.deepseek.com 生效）；其它模型不发送。"
+          >
+            <Segmented
+              options={[
+                { label: '自动（默认 max）', value: 'auto' },
+                { label: '高', value: 'high' },
+                { label: '最大', value: 'max' },
+              ]}
+            />
+          </Form.Item>
+
           <Form.Item label="API密钥传输方式" name="api_key_transmission">
             <Select
               options={[
@@ -270,7 +419,7 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
           <Form.Item
             label="思考模式"
             name="thinking_mode"
-            tooltip="控制请求是否注入 enable_thinking 思考开关。开启：请求级显式开启思考（DeepSeek V4/GLM/Qwen3 等混合思考模型在 llama.cpp 默认不思考，必须显式开启）；关闭：请求级关闭思考；跟随系列：按「模型系列参数模板」推导。对话参数面板的「思考内容处理」仅控制思考内容的显示方式，不是此开关。"
+            tooltip="控制请求是否注入 enable_thinking 思考开关。开启：请求级显式开启思考（DeepSeek V4/GLM/Qwen3 等混合思考模型在 llama.cpp 默认不思考，必须显式开启）；关闭：请求级关闭思考；跟随系列：按「模型系列参数模板」推导，若对话参数面板「思考内容处理」设为折叠展示且模型为混合思考系列（DeepSeek/Qwen3/GLM 等）则自动开启思考。"
           >
             <Segmented
               options={[
@@ -376,6 +525,9 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
           )}
         </Form>
       </Card>
+
+      {/* [2026-12-18] 模型特性适配区块（单模型自适应） */}
+      <ModelAdaptationSection setting={setting} activeEngine={activeEngine} />
 
       {/* AI 引擎管理模态框 */}
       <Modal
@@ -555,13 +707,26 @@ const AIEngineSettingsPanel: React.FC<AIEngineSettingsPanelProps> = ({ form }) =
             <Form.Item
               label="思考模式"
               name="thinking_mode"
-              tooltip="控制请求是否注入 enable_thinking 思考开关。开启：请求级显式开启思考（DeepSeek V4/GLM/Qwen3 等混合思考模型在 llama.cpp 默认不思考，必须显式开启）；关闭：请求级关闭思考；跟随系列：按「模型系列参数模板」推导。对话参数面板的「思考内容处理」仅控制思考内容的显示方式，不是此开关。"
+              tooltip="控制请求是否注入 enable_thinking 思考开关。开启：请求级显式开启思考（DeepSeek V4/GLM/Qwen3 等混合思考模型在 llama.cpp 默认不思考，必须显式开启）；关闭：请求级关闭思考；跟随系列：按「模型系列参数模板」推导，若对话参数面板「思考内容处理」设为折叠展示且模型为混合思考系列（DeepSeek/Qwen3/GLM 等）则自动开启思考。"
             >
               <Segmented
                 options={[
                   { label: '跟随系列', value: 'auto' },
                   { label: '开启', value: 'on' },
                   { label: '关闭', value: 'off' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item
+              label="思考强度"
+              name="reasoning_effort"
+              tooltip="DeepSeek V4 / V4-Flash 本地或代理部署：仅当请求携带 reasoning_effort=high/max 时模板才注入长思考指令；不传则思考极短（约几十字）。自动 = 默认 max（仅对 DeepSeek 模型且非官方 api.deepseek.com 生效）；其它模型不发送。"
+            >
+              <Segmented
+                options={[
+                  { label: '自动（默认 max）', value: 'auto' },
+                  { label: '高', value: 'high' },
+                  { label: '最大', value: 'max' },
                 ]}
               />
             </Form.Item>

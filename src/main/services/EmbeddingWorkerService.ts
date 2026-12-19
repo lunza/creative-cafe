@@ -1,16 +1,7 @@
 import { ipcMain } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getProjectRoot } from '../utils/appPath';
-
-// 旧模型名 → 新模型名迁移映射
-const MODEL_NAME_MIGRATIONS: Record<string, string> = {
-  'electroglyph/Qwen3-Embedding-0.6B-ONNX-uint8': 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
-};
-
-function normalizeModelName(name: string): string {
-  return MODEL_NAME_MIGRATIONS[name] || name;
-}
+import { getModelsDir } from '../utils/appPath';
 
 export class EmbeddingWorkerService {
   private modelCacheDir: string = '';
@@ -26,46 +17,15 @@ export class EmbeddingWorkerService {
       const result = storage.get<any>('settings');
       if (result && result.vector) {
         this.vectorConfig = result.vector;
-        if (this.vectorConfig.localModel) {
-          this.vectorConfig.localModel = normalizeModelName(this.vectorConfig.localModel);
-        }
       }
     } catch (e) {
       console.warn('[EmbeddingWorker] Failed to load config:', e);
-    }
-
-    this.migrateOldModelPaths();
-  }
-
-  private migrateOldModelPaths(): void {
-    const cacheDir = this.getCacheDir();
-    if (!fs.existsSync(cacheDir)) return;
-
-    const entries = fs.readdirSync(cacheDir);
-    for (const entry of entries) {
-      if (entry.includes('_') && entry.startsWith('Xenova_')) {
-        const oldPath = path.join(cacheDir, entry);
-        const parts = entry.split('_');
-        const newDir = path.join(cacheDir, parts[0]);
-        const newSubdir = parts.slice(1).join('-');
-        const newPath = path.join(newDir, newSubdir);
-        
-        if (!fs.existsSync(newPath) && fs.statSync(oldPath).isDirectory()) {
-          try {
-            fs.mkdirSync(newDir, { recursive: true });
-            fs.renameSync(oldPath, newPath);
-            console.log(`[EmbeddingWorker] Migrated: ${entry} -> ${parts[0]}/${newSubdir}`);
-          } catch (e) {
-            console.warn(`[EmbeddingWorker] Failed to migrate ${entry}:`, e);
-          }
-        }
-      }
     }
   }
 
   private getCacheDir(): string {
     if (!this.modelCacheDir) {
-      this.modelCacheDir = path.join(getProjectRoot(), 'models');
+      this.modelCacheDir = getModelsDir();
     }
     return this.modelCacheDir;
   }

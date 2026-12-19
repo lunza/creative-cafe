@@ -23,8 +23,22 @@ export class KnowledgeBaseService {
       const storageService = getStorageService();
       const data = storageService.get<any[]>('knowledgeBase');
       if (data && Array.isArray(data)) {
+        let migrated = false;
         for (const item of data) {
+          if (!item || typeof item !== 'object') continue;
+          // 兼容旧数据/便携版旧备份：含内嵌 vector 的条目转为标记并剔除冗余向量
+          if (Array.isArray(item.vector) && item.vector.length > 0) {
+            item.metadata = { ...(item.metadata || {}), vectorized: true };
+            migrated = true;
+          }
+          if ('vector' in item) {
+            delete item.vector;
+            migrated = true;
+          }
           this.items.set(item.id, item);
+        }
+        if (migrated) {
+          await this.persist();
         }
       } else {
         await this.seedKnowledgeBase();
@@ -316,9 +330,13 @@ export class KnowledgeBaseService {
             createdAt: newItem.metadata.createdAt,
             updatedAt: Date.now()
           });
+          this.markVectorized(newItem);
           vectorizedCount++;
         } catch (error) {
           console.error(`[KnowledgeBaseService] createBatchWithVectors: failed to store vector for ${id}:`, error);
+        } finally {
+          // 预计算向量仅作瞬态输入，用完即删，不落盘
+          delete newItem.vector;
         }
       } else {
         // No pre-computed vector, vectorize it
@@ -458,15 +476,12 @@ export class KnowledgeBaseService {
       }))
     );
 
-    // 清理注册表中该文档的登记项（含旧 bug 遗留的 `kb_doc:...` 形式 sourceId）
+    // 清理注册表中该文档的登记项
     try {
       const scopes = await vectorRegistryService.getAvailableScopes();
       for (const scope of scopes) {
         if (scope.sourceType !== VectorSourceType.KNOWLEDGE) continue;
-        const matched = scope.sourceId === documentId
-          || scope.sourceId.startsWith(`kb_doc:${documentId}:`)
-          || this.extractDocumentIdFromRegistrySourceId(scope.sourceId) === documentId;
-        if (matched) {
+        if (scope.sourceId === documentId) {
           await vectorRegistryService.deleteVectorFile(scope.id);
         }
       }
@@ -620,7 +635,6 @@ export class KnowledgeBaseService {
       return false;
     }
 
-    item.vector = embedResult.vector;
     item.metadata = {
       ...item.metadata,
       embeddingMode: 'remote',
@@ -650,6 +664,9 @@ export class KnowledgeBaseService {
       storageConfig,
     });
 
+    // 向量已写入 vectors.db：仅打标记，不再把向量副本挂到条目上
+    this.markVectorized(item);
+
     // 只有非批处理模式下才立即持久化（单个条目操作时）
     // 批处理模式下由调用方统一持久化，避免重复写入
     if (!skipPersist) {
@@ -671,7 +688,7 @@ export class KnowledgeBaseService {
 
     let processed = 0;
     for (const item of this.items.values()) {
-      if (item.content && !item.vector) {
+      if (item.content && item.metadata?.vectorized !== true) {
         const success = await this.vectorizeItem(item.id);
         if (success) processed++;
       }
@@ -705,7 +722,7 @@ export class KnowledgeBaseService {
       if (item.source === 'worldbook') continue;
 
       const existing = groups.get(documentId);
-      const hasVector = Array.isArray(item.vector) && item.vector.length > 0;
+      const hasVector = item.metadata?.vectorized === true || (Array.isArray(item.vector) && item.vector.length > 0);
       if (existing) {
         existing.total += 1;
         if (hasVector) existing.vectorized += 1;
@@ -730,19 +747,12 @@ export class KnowledgeBaseService {
       return { repaired: 0 };
     }
 
-    // 注册项可能以 docId 或「整条条目 id」两种形式存在（后者是旧 bug 产物）
+    // 注册项 sourceId 为 documentId 格式
     const byDocId = new Map<string, typeof scopes[number]>();
-    const staleLegacyIds: string[] = [];
     for (const scope of scopes) {
       if (scope.sourceType !== VectorSourceType.KNOWLEDGE) continue;
-      const matchedDocId = this.extractDocumentIdFromRegistrySourceId(scope.sourceId);
-      if (matchedDocId && groups.has(matchedDocId)) {
-        // 优先保留 sourceId 正确的条目；旧格式条目记下来以便清理
-        if (scope.sourceId === matchedDocId && !byDocId.has(matchedDocId)) {
-          byDocId.set(matchedDocId, scope);
-        } else {
-          staleLegacyIds.push(scope.id);
-        }
+      if (scope.sourceId.startsWith('doc_') && groups.has(scope.sourceId) && !byDocId.has(scope.sourceId)) {
+        byDocId.set(scope.sourceId, scope);
       }
     }
 
@@ -780,33 +790,7 @@ export class KnowledgeBaseService {
       console.log(`[KnowledgeBaseService] repairVectorRegistry: 已修复 ${repaired} 个文档注册项（扫描 ${groups.size} 个文档）`);
     }
 
-    // 清理旧 bug 留下的错位条目（sourceId 形如 kb_doc:doc_xxx:0，与修复后的 docId 条目重复）
-    if (repaired > 0 && staleLegacyIds.length > 0) {
-      for (const legacyId of staleLegacyIds) {
-        try {
-          await vectorRegistryService.deleteVectorFile(legacyId);
-        } catch {
-          // 清理失败无碍：错误的重复条目最多让列表多一行，不影响检索
-        }
-      }
-    }
-
     return { repaired };
-  }
-
-  /**
-   * 从注册表 sourceId 中提取 documentId。
-   *
-   * 兼容两种历史格式：
-   *  - `doc_1765000000000_abc123`               （正确格式，直接返回）
-   *  - `kb_doc:doc_1765000000000_abc123:0`      （旧 bug 产物，提取中间的 docId）
-   */
-  private extractDocumentIdFromRegistrySourceId(sourceId: string): string | null {
-    if (!sourceId) return null;
-    const legacy = /^kb_doc:(doc_[^:]+):/.exec(sourceId);
-    if (legacy) return legacy[1];
-    if (sourceId.startsWith('doc_')) return sourceId;
-    return null;
   }
 
   private async textSearch(query: string, topK: number): Promise<SearchResult[]> {
@@ -835,10 +819,28 @@ export class KnowledgeBaseService {
     return results.slice(0, topK);
   }
 
+  /** 标记条目向量已写入向量库，并移除仅作瞬态输入的 vector 字段 */
+  private markVectorized(item: KnowledgeItem): void {
+    item.metadata = {
+      ...item.metadata,
+      vectorized: true
+    };
+    delete item.vector;
+  }
+
+  /** 序列化投影：统一剔除不落盘的 vector 字段 */
+  private toPersistedItems(): KnowledgeItem[] {
+    return Array.from(this.items.values()).map(item => {
+      const copy: KnowledgeItem = { ...item };
+      delete copy.vector;
+      return copy;
+    });
+  }
+
   private async persist(): Promise<void> {
     try {
       const storageService = getStorageService();
-      const data = Array.from(this.items.values());
+      const data = this.toPersistedItems();
       storageService.set('knowledgeBase', data);
     } catch (error) {
       console.error('[KnowledgeBaseService] 持久化失败:', error);

@@ -328,34 +328,20 @@ export const file = {
   selectDirectory: (): Promise<string | null> => api().file.selectDirectory(),
   write: (path: string, content: string): Promise<IpcSuccessResult> =>
     api().file.write(path, content),
+  /** [2026-12-18] O-10：组件读取图片 / 角色卡 base64 统一走服务封装 */
+  readAsBase64: (path: string): Promise<{ success: boolean; data?: string; error?: string }> =>
+    api().file.readAsBase64(path),
 };
 
-/** memory 命名空间：记忆表格与整理 */
+/** memory 命名空间：叙事记忆与对话范围清空 */
 export const memory = {
-  getTableData: (chatId: string): Promise<MemoryTableResult> =>
-    api().memory.getTableData(chatId),
-  parseTableEdit: (content: string): Promise<MemoryParseResult> =>
-    api().memory.parseTableEdit(content),
-  executeTableEditCommands: (chatId: string, commands: unknown[]): Promise<MemoryExecuteResult> =>
-    api().memory.executeTableEditCommands(chatId, commands),
-  processChatProgressive: (
-    chatId: string,
-    content: string,
-    engineConfig: Record<string, unknown>,
-    options?: Record<string, unknown>
-  ): Promise<ProgressiveOrganizeResult> => api().memory.processChatProgressive(chatId, content, engineConfig, options),
-  stopOrganizing: (chatId: string): Promise<IpcSuccessResult> =>
-    api().memory.stopOrganizing(chatId),
-  restoreTableFromSnapshot: (chatId: string, versionLinkId: string): Promise<IpcSuccessResult> =>
-    api().memory.restoreTableFromSnapshot(chatId, versionLinkId),
-  /** [2026-12-07] 清空对话：记忆表格 + 叙事记忆一起清空 */
-  clearConversation: (chatId: string): Promise<{ tableCleared: boolean; narrativeCleared: boolean; errors: string[] }> =>
+  /** 清空对话：清空该对话的叙事记忆 */
+  clearConversation: (chatId: string): Promise<{ narrativeCleared: boolean; errors: string[] }> =>
     api().memory.clearConversation(chatId),
-  // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆
   narrative: {
     getContext: (chatId: string, opts?: { maxContextTokens?: number; budgetTokens?: number }) =>
       api().memory.narrative.getContext(chatId, opts),
-    ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number }) =>
+    ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number; maxContextTokens?: number }) =>
       api().memory.narrative.ingest(chatId, turn, text, level, options),
     rollback: (chatId: string, cutoffTurn: number) =>
       api().memory.narrative.rollback(chatId, cutoffTurn),
@@ -363,8 +349,13 @@ export const memory = {
     updateEvent: (chatId: string, seq: number, summary: string) =>
       api().memory.narrative.updateEvent(chatId, seq, summary),
     deleteEvent: (chatId: string, seq: number) => api().memory.narrative.deleteEvent(chatId, seq),
+    saveFact: (chatId: string, fact: { entity: string; field: string; value: string }) =>
+      api().memory.narrative.saveFact(chatId, fact),
+    deleteFact: (chatId: string, entity: string, field: string) =>
+      api().memory.narrative.deleteFact(chatId, entity, field),
+    compact: (chatId: string, opts?: { batch?: number; mode?: 'oldest' | 'if-needed'; everyTurns?: number }) =>
+      api().memory.narrative.compact(chatId, opts),
     clear: (chatId: string) => api().memory.narrative.clear(chatId),
-    migrateFromTable: (chatId: string) => api().memory.narrative.migrateFromTable(chatId),
   },
 };
 
@@ -384,7 +375,7 @@ export const chatVersion = {
     api().chatVersion.getVersionIndex(characterCardName),
   getVersionContent: (versionFilePath: string): Promise<VersionContentData> =>
     api().chatVersion.getVersionContent(versionFilePath),
-  /** 【Phase 2 / M6】手动全局快照：创建聊天版本 + 表格快照（versionLinkId 关联），N1 */
+  /** 手动全局快照：创建聊天版本（versionLinkId 关联） */
   createLinkedVersion: (
     characterCardName: string,
     options: {
@@ -403,6 +394,9 @@ export const chatVersion = {
 export const character = {
   getWorldBookRelations: (characterCardId: string): Promise<Array<Record<string, any>> | null> =>
     api().character.getWorldBookRelations(characterCardId),
+  /** 读取角色卡内容（data / avatar）；[2026-12-18] O-10 收敛组件裸调后统一入口 */
+  read: (filePath: string): Promise<any> =>
+    api().character.read(filePath),
   /** 读取角色卡 character_state 字段（raw 通道，绕过 toSpecV3 白名单），无字段时返回空数组 */
   getCharacterState: (filePath: string): Promise<CharacterStateDef[]> =>
     api().character.getCharacterState(filePath),
@@ -435,6 +429,12 @@ export const characterState = {
     opts: { versionLinkId?: string; targetTimestamp?: number }
   ): Promise<{ success: boolean; values?: Record<string, number>; error?: string }> =>
     api().characterState.restoreFromVersion(chatId, opts),
+};
+
+/** vector 命名空间：知识库检索范围列表（[2026-12-18] O-10 收敛组件裸调） */
+export const vector = {
+  getAvailableScopes: (): Promise<any> =>
+    api().vector.getAvailableScopes(),
 };
 
 /** check 命名空间：随机点数鉴定（主进程产出 1-100 点数） */

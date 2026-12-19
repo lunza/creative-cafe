@@ -52,7 +52,7 @@
    - 驱动：`Runtime.evaluate` 注入脚本，用 `document.querySelector` + `dispatchEvent(new MouseEvent('click',{bubbles:true}))`
      点击真实按钮，用 `getBoundingClientRect()` 判断可见/可点，`getAttribute('disabled')`/`aria-disabled` 判断禁用；
    - 观察：`Runtime.consoleAPICalled` 抓渲染层报错、`Page.captureScreenshot` 取**真实截图**、
-     `Network.*` 抓请求状态；再对照 `logs/` 下主进程日志；
+     `Network.*` 抓请求状态；再对照 `appData/logs/` 下主进程日志；
    - 判定：无 `console.error`、目标元素存在且**未禁用**、点击后状态按预期变化、截图符合预期。
 
 2. **应用自带 LAN API**（`127.0.0.1:8787`，`src/main/services/lanApiServer/`）
@@ -150,7 +150,7 @@ Get-NetTCPConnection -LocalPort 5174,9333 -ErrorAction SilentlyContinue | Select
 - **必须同步 `CHANGELOG.md`**：新条目一律带版本号，格式 `` ## [vX.Y.Z] - YYYY-MM-DD - 标题 ``，
   标题后跟本次变更要点（参照已有 `[v1.1.0]` / `[v1.0.8]` 条目）。
 - **禁止在代码里硬编码应用版本号**（如曾经的 `AppSetting.version`）：UI 展示统一走 `app:getVersion` IPC；
-  `electron-builder.json` 的产物名 `${version}` 与 LAN API 的 `app.getVersion()` 会自动跟随 `package.json`。
+  `package.json` 的 `build.portable.artifactName`（`${version}`）与 LAN API 的 `app.getVersion()` 会自动跟随 `package.json`。
 - **严禁混用四类「版本」**：
   ① **应用版本** = `package.json` `version`；
   ② **数据结构版本** = `src/main/services/storage.types.ts` `CURRENT_VERSION`；
@@ -221,6 +221,12 @@ Get-NetTCPConnection -LocalPort 5174,9333 -ErrorAction SilentlyContinue | Select
 - ✅ 允许：直接调用 `buildSetupPrompt()`，断言提示词包含角色卡 / 世界书 / 状态约束；
 - ❌ 禁止：启动 Electron 后用 CDP 点击按钮，或截图确认界面是否生效；
 - ❌ 禁止：读取真实角色卡 PNG、真实世界书或聊天记录作为测试输入。
+
+> **⚠️ [2026-12-16] 用户最新指令（优先级最高，覆盖本节前述内容）**：
+> 「测试文件和 debug 文件都不留」——仓库内**不保留任何单元测试文件与调试文件**。
+> 已删除全部 `__tests__` / `*.test.*` / `*.spec.*` / vitest 与 jest 配置 / `src/main/debug/` /
+> 调试验证脚本与备份产物。后续验证只能使用 `tsc --noEmit`、构建检查、静态审查与受控接口调用，
+> **不得再向仓库新增测试文件或 debug 文件**（临时脚本放系统临时目录并在用完后删除）。
 
 ---
 

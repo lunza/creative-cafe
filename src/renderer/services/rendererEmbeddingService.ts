@@ -1,14 +1,5 @@
 import { VectorConfig, EmbeddingResult, ConnectionTestResult, ModeInfo } from '../types/vectorConfig';
 
-// 旧模型名 → 新模型名迁移映射
-const MODEL_NAME_MIGRATIONS: Record<string, string> = {
-  'electroglyph/Qwen3-Embedding-0.6B-ONNX-uint8': 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
-};
-
-function normalizeModelName(name: string): string {
-  return MODEL_NAME_MIGRATIONS[name] || name;
-}
-
 class RendererEmbeddingService {
   private vectorConfig: Partial<VectorConfig> | null = null;
 
@@ -16,10 +7,7 @@ class RendererEmbeddingService {
     try {
       const result = await window.electronAPI.storage.get('settings');
       if (result.success && result.data && result.data.vector) {
-        this.vectorConfig = result.data.vector;
-        if (this.vectorConfig.localModel) {
-          this.vectorConfig.localModel = normalizeModelName(this.vectorConfig.localModel) as any;
-        }
+        this.vectorConfig = result.data.vector as Partial<VectorConfig>;
       }
     } catch (error) {
       console.error('[RendererEmbeddingService] 加载配置失败:', error);

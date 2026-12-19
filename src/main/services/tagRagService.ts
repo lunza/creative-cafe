@@ -178,7 +178,8 @@ function getCurrentEmbeddingMode(): string {
  * 元数据文件路径：{databaseDir}/tag_rag_meta.json
  *
  * 路径与向量 DB 文件统一收敛到 getDatabaseDir()：
- *  - 开发环境：项目根目录/database/tag_rag_meta.json
+ *  - 开发环境：项目根/appData/database/tag_rag_meta.json
+ *  - 便携版：exe 同目录/appData/database/tag_rag_meta.json
  *  - 生产环境：userData/database/tag_rag_meta.json
  */
 function getMetaFilePath(): string {
@@ -264,19 +265,6 @@ function clearMetaFile(): void {
 const csvContentHashCache = new Map<string, { size: number; mtimeMs: number; hash: string }>();
 
 /**
- * 旧版指纹算法（path:size:mtimeMs）——仅用于存量 meta 的一次性迁移判定。
- * 向量化完成后 meta 会写入新算法值，此函数不再参与日常新鲜度判定。
- */
-function computeLegacyCsvHash(csvPath: string, stat: fs.Stats): string {
-  const crypto = require('crypto');
-  return crypto
-    .createHash('sha256')
-    .update(`${csvPath}:${stat.size}:${stat.mtimeMs}`)
-    .digest('hex')
-    .slice(0, 16);
-}
-
-/**
  * 计算 CSV 文件指纹（内容哈希，带 stat 缓存）。
  *
  * @returns 内容哈希（16 位十六进制），加载失败时返回空字符串
@@ -357,25 +345,6 @@ function computeFreshness(): 'ready' | 'stale' {
   const currentModel = getCurrentModel();
 
   if (currentCsvHash && meta.csvHash !== currentCsvHash) {
-    // 【存量 meta 一次性迁移】meta.csvHash 可能是旧算法值（path:size:mtimeMs）。
-    // 若与旧算法指纹匹配 → 证明自向量化以来 path/size/mtime 均未变（内容必未变），
-    // 原地迁移为新算法内容哈希值，避免不必要的 stale 误报与 37 分钟重向量化。
-    try {
-      const csvStatus = tagAutocompleteService.getLoadStatus();
-      if (csvStatus.csvPath) {
-        const stat = fs.statSync(csvStatus.csvPath);
-        const legacyHash = computeLegacyCsvHash(csvStatus.csvPath, stat);
-        if (meta.csvHash === legacyHash) {
-          logger.info(`meta.csvHash 为旧算法值且匹配，迁移为新算法内容哈希: ${legacyHash} → ${currentCsvHash}`);
-          const migratedMeta = { ...meta, csvHash: currentCsvHash };
-          currentState = { ...currentState, meta: migratedMeta };
-          saveMetaToDisk(migratedMeta);
-          return 'ready';
-        }
-      }
-    } catch (migrateErr) {
-      logger.warn('meta.csvHash 迁移判定失败（按 stale 处理）:', migrateErr instanceof Error ? migrateErr.message : String(migrateErr));
-    }
     logger.info(`索引 stale: csvHash 变更 (${meta.csvHash} → ${currentCsvHash})`);
     return 'stale';
   }

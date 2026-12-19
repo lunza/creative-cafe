@@ -24,16 +24,6 @@ export const ANIMATION_DELAYS = {
   '400': 'animate-delay-400',
   '500': 'animate-delay-500'
 };
-
-/**
- * 过渡效果类名
- */
-export const TRANSITIONS = {
-  all: 'transition-all',
-  transform: 'transition-transform',
-  opacity: 'transition-opacity'
-};
-
 /**
  * 悬停效果类名
  */

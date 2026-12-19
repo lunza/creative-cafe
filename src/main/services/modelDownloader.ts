@@ -2,7 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as https from 'https';
 import * as http from 'http';
-import { spawn, execSync } from 'child_process';
+import { spawn } from 'child_process';
+import { getProjectRoot } from '../utils/appPath';
 
 const HF_MIRROR = 'https://hf-mirror.com';
 const HF_OFFICIAL = 'https://huggingface.co';
@@ -93,34 +94,42 @@ export async function downloadModelFromHF(
   }
 }
 
-function findModelScopeExecutable(): string | null {
-  try {
-    const checkCmd = process.platform === 'win32' ? 'where modelscope' : 'which modelscope';
-    execSync(checkCmd, { stdio: 'pipe', timeout: 5000 });
-    console.log('[ModelDownloader] Found modelscope in PATH');
-    return 'modelscope';
-  } catch {}
+/**
+ * 查找项目内置 .venv 的 Python 解释器（绿色版不依赖本机 Python 环境）。
+ * 候选根目录顺序：项目根（开发）/ 打包 resources（portable 与安装版）/ exe 所在目录。
+ */
+function findVenvPython(): string | null {
+  const roots: string[] = [];
+  const addRoot = (dir: string | undefined | null) => {
+    if (dir && !roots.includes(dir)) roots.push(dir);
+  };
+  try { addRoot(getProjectRoot()); } catch { /* ignore */ }
+  try { addRoot(process.resourcesPath); } catch { /* ignore */ }
+  addRoot(process.env.PORTABLE_EXECUTABLE_DIR);
+  try { addRoot(path.dirname(process.execPath)); } catch { /* ignore */ }
 
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA;
-    if (localAppData) {
-      const pythonDir = path.join(localAppData, 'Programs', 'Python');
-      if (fs.existsSync(pythonDir)) {
-        try {
-          const versions = fs.readdirSync(pythonDir).filter(d => d.startsWith('Python'));
-          for (const ver of versions) {
-            const exePath = path.join(pythonDir, ver, 'Scripts', 'modelscope.exe');
-            if (fs.existsSync(exePath)) {
-              console.log(`[ModelDownloader] Found modelscope at: ${exePath}`);
-              return exePath;
-            }
-          }
-        } catch {}
+  const relCandidates = process.platform === 'win32'
+    ? [
+        ['.venv', 'python.exe'],
+        ['.venv', 'Scripts', 'python.exe'],
+      ]
+    : [
+        ['.venv', 'bin', 'python3'],
+        ['.venv', 'bin', 'python'],
+        ['.venv', 'python3'],
+      ];
+
+  for (const root of roots) {
+    for (const rel of relCandidates) {
+      const exe = path.join(root, ...rel);
+      if (fs.existsSync(exe)) {
+        console.log(`[ModelDownloader] Found project-venv Python: ${exe}`);
+        return exe;
       }
     }
   }
 
-  console.log('[ModelDownloader] modelscope CLI not found');
+  console.log('[ModelDownloader] project .venv Python not found');
   return null;
 }
 
@@ -129,17 +138,26 @@ async function downloadFromModelScopeCLI(
   localPath: string,
   onProgress?: (progress: number, status: string) => void
 ): Promise<{ success: boolean; error?: string }> {
-  const exe = findModelScopeExecutable();
-  if (!exe) {
-    return { success: false, error: 'modelscope CLI not found' };
+  const pythonExe = findVenvPython();
+  if (!pythonExe) {
+    return { success: false, error: 'project .venv Python not found' };
   }
 
-  console.log(`[ModelDownloader] Trying ModelScope via: ${exe}`);
-  onProgress?.(5, `ModelScope: starting ${path.basename(exe)}...`);
+  console.log(`[ModelDownloader] Trying ModelScope via: ${pythonExe}`);
+  onProgress?.(5, 'ModelScope: starting .venv Python...');
 
   return new Promise((resolve) => {
-    const args = ['download', '--model', modelName, '--local_dir', localPath];
-    const child = spawn(exe, args, { shell: true });
+    const args = ['-m', 'modelscope.cli.cli', 'download', '--model', modelName, '--local_dir', localPath];
+    const child = spawn(pythonExe, args, {
+      shell: false,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONNOUSERSITE: '1',
+      },
+    });
 
     let stderr = '';
     let resolved = false;

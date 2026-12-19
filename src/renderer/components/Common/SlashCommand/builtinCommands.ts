@@ -1,16 +1,12 @@
 import { slashCommandRegistry } from './SlashCommandRegistry';
-import type { SlashCommandContext } from './SlashCommandRegistry';
 
 // 命令回调接口（由 ChatInputBar 注入实际实现）
 export interface SlashCommandCallbacks {
-  onReset?: () => void;
   onRetry?: () => void;
   onContinue?: () => void;
-  onPolish?: () => void;
   onAIReply?: () => void;
   onClear?: () => void;
   onRollDice?: () => void;
-  onModelChange?: (model: string) => void;
   onHelp?: () => void;
 }
 
@@ -28,13 +24,6 @@ export function registerBuiltinCommands() {
   });
 
   slashCommandRegistry.register({
-    name: 'reset',
-    description: '重置当前对话（清空所有消息）',
-    requireConfirm: true,
-    handler: () => callbacksRef.onReset?.(),
-  });
-
-  slashCommandRegistry.register({
     name: 'retry',
     description: '重新生成上一条 AI 回复',
     handler: () => callbacksRef.onRetry?.(),
@@ -47,38 +36,18 @@ export function registerBuiltinCommands() {
   });
 
   slashCommandRegistry.register({
-    name: 'polish',
-    description: '润色当前输入框文本',
-    handler: () => callbacksRef.onPolish?.(),
-  });
-
-  slashCommandRegistry.register({
     name: 'ai-reply',
     description: '以当前用户人设生成对话回复',
     aliases: ['ai', 'reply'],
     handler: () => callbacksRef.onAIReply?.(),
   });
 
-  slashCommandRegistry.register({
-    name: 'model',
-    description: '切换 AI 模型',
-    argDescription: '<provider/model>',
-    argSuggestions: async (ctx: SlashCommandContext) => {
-      if (ctx.getAvailableModels) {
-        return await ctx.getAvailableModels();
-      }
-      return [];
-    },
-    handler: (args) => {
-      if (args.trim()) {
-        callbacksRef.onModelChange?.(args.trim());
-      }
-    },
-  });
-
+  // [2026-12-18] M-05：/reset 与 /clear 行为完全相同，合并为唯一 /clear，
+  // /reset 保留为别名（兼容既有习惯），两者共用同一确认流程与处理器。
   slashCommandRegistry.register({
     name: 'clear',
-    description: '清空当前对话',
+    description: '清空当前对话（重置消息、叙事记忆与角色状态）',
+    aliases: ['reset'],
     requireConfirm: true,
     handler: () => callbacksRef.onClear?.(),
   });

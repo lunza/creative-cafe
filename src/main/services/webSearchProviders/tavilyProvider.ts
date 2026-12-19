@@ -20,10 +20,9 @@
 
 import type { WebSearchProvider, SearchResult, SearchOptions } from './types';
 import {
-  fetchWithTimeout,
+  fetchSearchJson,
+  normalizeJsonResults,
   postProcessResults,
-  safeReadErrorBody,
-  DEFAULT_USER_AGENT,
   DEFAULT_TIMEOUT_MS,
 } from './providerUtils';
 
@@ -75,54 +74,17 @@ export class TavilyProvider implements WebSearchProvider {
       include_answer: false,
     };
 
-    let response: Response;
-    try {
-      response = await fetchWithTimeout(
-        TAVILY_ENDPOINT,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'User-Agent': DEFAULT_USER_AGENT,
-          },
-          body: JSON.stringify(body),
-        },
-        timeoutMs
-      );
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Tavily search failed (network error): ${reason}`);
-    }
-
-    if (!response.ok) {
-      const errBody = await safeReadErrorBody(response);
-      throw new Error(
-        `Tavily search failed: HTTP ${response.status} ${response.statusText}` +
-          (errBody ? ` — ${errBody}` : '')
-      );
-    }
-
-    let data: TavilyResponse;
-    try {
-      data = (await response.json()) as TavilyResponse;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Tavily search failed: invalid JSON response (${reason})`
-      );
-    }
-
-    const rawResults: SearchResult[] = (data.results ?? [])
-      .map((r) => ({
-        title: (r.title ?? '').trim(),
-        snippet: (r.content ?? '').trim(),
-        url: (r.url ?? '').trim(),
-        source: 'tavily',
-      }))
-      .filter((r) => r.url.length > 0);
-
-    return postProcessResults(rawResults, options);
+    const data = await fetchSearchJson<TavilyResponse>(
+      'Tavily',
+      TAVILY_ENDPOINT,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
+    return postProcessResults(normalizeJsonResults(data.results, 'tavily'), options);
   }
 }
 

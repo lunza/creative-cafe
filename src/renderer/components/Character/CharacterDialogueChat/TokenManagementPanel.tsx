@@ -1,6 +1,6 @@
-import React, { useState, useCallback, useEffect } from 'react';
-import { InputNumber, Space, Typography, Tooltip, Tag, Button, Select, Switch, Card } from 'antd';
-import { DownOutlined, RightOutlined, InfoCircleOutlined, RocketOutlined, ThunderboltOutlined, QuestionCircleOutlined } from '@ant-design/icons';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
+import { InputNumber, Space, Typography, Tooltip, Tag, Select, Switch } from 'antd';
+import { DownOutlined, RightOutlined, InfoCircleOutlined, RocketOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import '../../../styles/shared/ConfigPanel.css';
 
 const { Text } = Typography;
@@ -102,8 +102,6 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
     const saved = localStorage.getItem('token-management-panel-collapsed');
     return saved === 'true';
   });
-  const [showAdvanced, setShowAdvanced] = useState(false);
-
   useEffect(() => {
     localStorage.setItem('token-management-panel-collapsed', String(collapsed));
   }, [collapsed]);
@@ -111,6 +109,19 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
   const toggleCollapse = useCallback(() => {
     setCollapsed(prev => !prev);
   }, []);
+
+  // [2026-12-18] O-12：快捷配置 Select 改为受控 —— 按当前配置反查命中的预设名，
+  // 选完后能正确回显当前选择（原非受控组件选完即失显）
+  const matchedPresetName = useMemo(() => {
+    const preset = modelPresets.find(
+      (p) =>
+        p.maxContextTokens === config.maxContextTokens &&
+        p.reservedForResponse === config.reservedForResponse &&
+        p.minMessagesToKeep === config.minMessagesToKeep &&
+        p.maxMessagesToKeep === config.maxMessagesToKeep
+    );
+    return preset?.name;
+  }, [config.maxContextTokens, config.reservedForResponse, config.minMessagesToKeep, config.maxMessagesToKeep]);
 
   return (
     <div className="token-management-panel">
@@ -129,8 +140,8 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
 
       <div className={`token-management-panel-content ${collapsed ? 'collapsed' : ''}`}>
         <div className="token-management-settings">
-          <div className="memory-table-toggle-row">
-            <div className="memory-table-toggle-label">
+          <div className="narrative-memory-toggle-row">
+            <div className="narrative-memory-toggle-label">
               <span>是否启用</span>
               <Tooltip title="开启后将自动进行Token计数与上下文截断，关闭时发送所有对话历史">
                 <QuestionCircleOutlined style={{ marginLeft: 4, color: '#999', fontSize: 12 }} />
@@ -139,7 +150,7 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
             <Switch
               checked={config.enabled ?? false}
               onChange={(checked) => onConfigChange({ enabled: checked })}
-              className="memory-table-switch"
+              className="narrative-memory-switch"
             />
           </div>
 
@@ -240,6 +251,7 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
             size="small"
             style={{ flex: 1, minWidth: 0 }}
             placeholder="选择模型快速配置"
+            value={matchedPresetName}
             dropdownMatchSelectWidth={false}
             popupClassName="token-model-dropdown"
             onChange={(value) => {
@@ -269,58 +281,6 @@ const TokenManagementPanel: React.FC<TokenManagementPanelProps> = ({
             ))}
           </Select>
         </div>
-
-        {showAdvanced && (
-          <div className="token-management-advanced">
-            <Card size="small" title="1. 上下文管理策略" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>上下文折叠</Text>：对超长对话，可将早期消息压缩为摘要而非完整保留</li>
-                <li><Text strong>动态窗口调整</Text>：根据对话复杂度动态调整maxContextTokens</li>
-                <li><Text strong>中间位置退化</Text>：模型在长上下文中对中间部分信息的检索能力下降约30%</li>
-              </ul>
-            </Card>
-
-            <Card size="small" title="2. Token计数与估算优化" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>UTF-8估算精度</Text>：对中文可能偏差±15%，建议关键场景接入后端精确计数API</li>
-                <li><Text strong>缓存命中率提升</Text>：保持System Prompt稳定不变可显著提升缓存命中率至70-80%</li>
-                <li><Text strong>消息格式开销</Text>：OpenAI API每条消息有4 tokens固定开销，3 tokens数组填充</li>
-              </ul>
-            </Card>
-
-            <Card size="small" title="3. 推理效率提升" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>Thinking Mode优化</Text>：简单任务关闭thinking（节省30-50% token），复杂任务开启</li>
-                <li><Text strong>批量处理vs流式</Text>：流式体验更好，批量处理可节省10-20% API调用时间</li>
-                <li><Text strong>并发请求管理</Text>：多步骤操作使用并发可缩短40-60%总耗时</li>
-              </ul>
-            </Card>
-
-            <Card size="small" title="4. 资源分配建议" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>价格阈值管理</Text>：Gemini超过200K tokens触发2x价格附加费</li>
-                <li><Text strong>离线vs在线模型</Text>：开源模型可本地部署，无token费用但需要GPU资源</li>
-                <li><Text strong>MoE架构优势</Text>：稀疏架构推理成本仅为同参数量Dense模型的20-30%</li>
-              </ul>
-            </Card>
-
-            <Card size="small" title="5. 向量检索与RAG优化" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>检索结果数量</Text>：建议限制向量检索返回10-20条文档</li>
-                <li><Text strong>重排序</Text>：re-ranking可将top-k从20条减少到5-8条高质量结果</li>
-                <li><Text strong>文档摘要策略</Text>：长文档先AI生成摘要（200-500 tokens），而非直接注入完整文档</li>
-              </ul>
-            </Card>
-
-            <Card size="small" title="6. 对话历史管理最佳实践" style={{ marginBottom: 8 }}>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11 }}>
-                <li><Text strong>消息成对保护</Text>：截断时确保user+assistant消息成对保留</li>
-                <li><Text strong>关键轮次标记</Text>：对重要轮次添加标记，截断时优先保留</li>
-                <li><Text strong>定期记忆整理</Text>：每20-30轮对话后执行记忆表格整理</li>
-              </ul>
-            </Card>
-          </div>
-        )}
 
         <div className="token-management-tips">
           <Text type="secondary" style={{ fontSize: 11 }}>

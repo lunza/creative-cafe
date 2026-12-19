@@ -93,8 +93,13 @@ export class SSEStreamParser {
       if (!choice) return null;
 
       const content = choice.delta?.content ?? choice.message?.content ?? null;
-      // 【重点标记】提取 reasoning_content（DeepSeek/QwQ 等推理模型专用字段）
-      const reasoningContent = choice.delta?.reasoning_content ?? choice.message?.reasoning_content ?? null;
+      // 【重点标记】提取 reasoning_content（DeepSeek/QwQ 等推理模型专用字段）；[2026-12-18] 兼容 reasoning 字段
+      const reasoningContent =
+        choice.delta?.reasoning_content
+        ?? choice.delta?.reasoning
+        ?? choice.message?.reasoning_content
+        ?? choice.message?.reasoning
+        ?? null;
       const toolCallsDelta = choice.delta?.tool_calls ?? null;
       const finishReason = choice.finish_reason ?? null;
       return { content, reasoningContent, toolCallsDelta, finishReason };
@@ -489,21 +494,6 @@ export class SSEStreamParser {
       reader.releaseLock();
     }
   }
-}
-
-// 单例导出，方便直接 import 使用
-let singletonInstance: SSEStreamParser | null = null;
-
-/**
- * 获取 SSEStreamParser 单例
- *
- * SSEStreamParser 是无状态的纯解析工具，可全局复用。
- */
-export function getSSEStreamParser(): SSEStreamParser {
-  if (!singletonInstance) {
-    singletonInstance = new SSEStreamParser();
-  }
-  return singletonInstance;
 }
 
 export default SSEStreamParser;

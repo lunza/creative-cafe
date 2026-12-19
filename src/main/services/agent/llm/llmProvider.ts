@@ -124,19 +124,3 @@ export class AIServiceAdapter implements ILLMProvider {
     return this.aiService.probeAllCapabilities(config);
   }
 }
-
-// ==================== 工厂函数 ====================
-
-/**
- * 创建默认的 AIServiceAdapter 实例。
- *
- * 使用 AIService 单例，不传 onStreamChunk（非流式场景）。
- * agentLoop 如需流式推送 UI，应直接 new AIServiceAdapter(aiService, onChunk)。
- */
-export function createDefaultLLMProvider(
-  aiService?: AIService,
-  onStreamChunk?: StreamChunkCallback
-): ILLMProvider {
-  const service = aiService ?? new AIService();
-  return new AIServiceAdapter(service, onStreamChunk);
-}

@@ -22,8 +22,8 @@ export interface GroupPromptReferenceItem {
 }
 
 export interface GroupPromptMemoryInput {
-  /** 记忆表格的纯文本渲染（已由 UI / memory IPC 生成） */
-  tableText?: string;
+  /** 叙事记忆上下文（memory:narrative:getContext 生成的预算化文本） */
+  narrativeText?: string;
   /** 知识库检索片段（全局 + 分角色合并后的结果） */
   knowledgeItems?: GroupPromptReferenceItem[];
 }
@@ -120,8 +120,8 @@ function buildOutlineSection(session: GroupChatSession): string {
 function buildMemorySection(memory?: GroupPromptMemoryInput): string {
   if (!memory) return '';
   const blocks: string[] = [];
-  if (memory.tableText?.trim()) {
-    blocks.push(`【记忆表格（只读参考，不得改写）】\n${memory.tableText.trim()}`);
+  if (memory.narrativeText?.trim()) {
+    blocks.push(`【叙事记忆（只读参考，不得改写）】\n${memory.narrativeText.trim()}`);
   }
   if (memory.knowledgeItems && memory.knowledgeItems.length > 0) {
     const items = memory.knowledgeItems

@@ -1,4 +1,13 @@
-export type EmbeddingMode = 'remote' | 'local' | 'disabled';
+// [2026-12-16] 向量共享类型统一从 shared 单一真源 re-export（本文件仅保留渲染层 UI 类型）
+export type {
+  EmbeddingMode,
+  VectorConfig,
+  EmbeddingResult,
+  BatchEmbeddingResult,
+  ConnectionTestResult,
+  ModeInfo,
+  ModeSetResult,
+} from '../../shared/types/vector.types';
 
 export interface VectorDefaults {
   remoteModel?: string;

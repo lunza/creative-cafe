@@ -10,7 +10,7 @@ import {
 import { TableEditCommandExecutor } from './TableEditCommandExecutor';
 import { AIConfigProvider } from '../ai/AIConfigProvider';
 import { callAIAPIWithFetch, AIAPIConfig, AIAPIParams } from '../ai/aiHttpClient';
-import { TableTemplate, TableSheet } from '../memory/tableTemplateService';
+import { TableTemplate, TableSheet } from './writingTableTypes';
 import { resolveWritingTableTemplate } from './writingTemplateRegistry';
 import { tableEditParser } from '../memory/tableEditParser';
 import { addLog } from '../memory/chatLogService';
@@ -41,7 +41,7 @@ import {
  * - TableEditCommandExecutor: tableEdit 命令执行
  *
  * 跨层依赖（SubTask 9.7）：
- * - tableTemplateService / tableEditParser / addLog 仍直接 import，
+ * - tableEditParser / addLog 仍直接 import，
  *   已通过 Task 13 的后续抽取计划统一处理；此处已将它们的使用范围隔离在本文件内。
  */
 export class TableOrganizeService {
@@ -1371,27 +1371,6 @@ C. 输出前自查：本行各字段与已有数据是否一致（同一实体�
     return context + '\n' + quickIndex;
   }
 
-  // 保留以维持向后兼容；当前未被外部调用，但原代码已定义。
-  private buildTableContext(projectId: string, template: TableTemplate): string {
-    const tableData = loadTableData(projectId);
-    if (!tableData) return '';
-
-    let context = '当前表格数据状态:\n';
-    for (const sheetName of tableData.sheets) {
-      const rows = tableData.data[sheetName] || [];
-      context += `\n页签: ${sheetName}\n`;
-      context += `列: ${tableData.headers[sheetName]?.join(', ') || '无'}\n`;
-      context += `行数: ${rows.length}\n`;
-      if (rows.length > 0 && rows.length <= 5) {
-        context += '最近数据:\n';
-        rows.slice(-3).forEach((row: Record<string, unknown>, idx: number) => {
-          context += `  - ${JSON.stringify(row)}\n`;
-        });
-      }
-    }
-    return context;
-  }
-
   private buildWritingTableOrganizePrompt(
     chapterContent: string,
     template: TableTemplate,
@@ -1647,35 +1626,6 @@ insertRow(3, {"2":"badge_001","3":"金色徽章","4":"饰品","5":"朱迪","6":"
 
 【现在开始处理】
 请分析上述消息，参考现有表格数据，提取关键信息并生成tableEdit命令。记住：这是增量更新，不要重复插入已存在的实体！`;
-  }
-
-  // 保留以维持向后兼容；当前未被外部调用，但原代码已定义。
-  private buildChapterPrompt(chapter: Chapter, template: TableTemplate, tableContext: string): string {
-    let prompt = `你是一个小说数据整理助手。请分析以下章节内容，并根据模板结构提取关键信息到表格中。\n\n`;
-    prompt += `章节标题: ${chapter.title}\n`;
-    prompt += `章节索引: ${chapter.index}\n\n`;
-    prompt += `章节内容:\n${chapter.content?.substring(0, 8000)}\n\n`;
-
-    prompt += `表格模板结构:\n`;
-    for (const sheet of template.sheets) {
-      prompt += `页签: ${sheet.name}\n`;
-      prompt += `描述: ${sheet.description || '无'}\n`;
-      prompt += `列: ${sheet.headers.join(', ')}\n\n`;
-    }
-
-    if (tableContext) {
-      prompt += `${tableContext}\n\n`;
-    }
-
-    prompt += `请提取章节中的关键信息，使用以下格式更新表格：\n`;
-    prompt += `\`\`\`tableEdit\n`;
-    prompt += `sheet: 页签名称\n`;
-    prompt += `action: insert\n`;
-    prompt += `data: {"列名1": "值1", "列名2": "值2", ...}\n`;
-    prompt += `\`\`\`\n\n`;
-    prompt += `请只返回tableEdit命令，不要返回其他内容。`;
-
-    return prompt;
   }
 
   private async callAIAPI(

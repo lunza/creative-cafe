@@ -10,7 +10,6 @@
  * - userReplyPrompts.ts     用户回复与润色系统提示
  * - promptCore.ts           角色上下文与核心提示词（buildPromptCore 等）
  * - promptAssembly.ts       提示词装配（buildDialoguePrompt / buildSystemPrompt 等）
- * - tableOrganizePrompts.ts 异步表格整理指令
  * - emotionPromptMaps.ts    情绪预置与 SD 提示词映射（EMOTION_PRESETS / EMOTION_PROMPT_MAP）
  * - expressionPrompts.ts    表情约束与 NL 表情提示
  * - assetPromptTemplates.ts 素材生成提示词模板（NUDE_FIXED_TAGS / buildAssetPromptTemplate）
@@ -20,8 +19,7 @@ export * from './promptTypes';
 export * from './dialogueRules';
 export * from './userReplyPrompts';
 export * from './promptCore';
-export * from './promptAssembly';
-export * from './tableOrganizePrompts';
+// [2026-12-18] promptAssembly 已删除（提示词装配收敛到 shared/prompt/compilePrompt）
 export * from './emotionPromptMaps';
 export * from './expressionPrompts';
 export * from './assetPromptTemplates';

@@ -325,10 +325,6 @@ export class AIService {
       const url = buildChatCompletionsUrl(validBaseUrl);
 
       // 设置流式响应事件监听
-      let receivedChunkCount = 0;
-      let totalReceivedChars = 0;
-      const streamListenerStartTime = Date.now();
-
       // 【流式监听器泄漏与跨请求串扰修复 — 角色卡字段污染根因】
       // 背景：'ai:stream' / 'ai:stream:complete' 是按 webContents 广播的全局频道，原实现：
       // 1) 监听器不区分事件归属，清理依赖 complete 事件按时到达 + 各路径手工 off；
@@ -434,7 +430,6 @@ export class AIService {
           }
           
           // 如果所有方法都失败，返回空字符串（而不是原始 SSE 数据）
-          console.debug(`[AIService] 【SSE 解析】无法从 chunk 中提取内容，chunk 前 150 字符:`, rawChunk.substring(0, 150));
           return '';
         } catch (e) {
           console.warn('[AIService] SSE 解析失败:', e);
@@ -457,23 +452,9 @@ export class AIService {
         
         // 解析 SSE 数据，提取实际的文本内容
         const parsedContent = parseSSEChunk(data.chunk);
-        
-        if (receivedChunkCount === 0) {
-          // 只在第一个 chunk 时打印原始数据，避免日志过多
-          console.debug(`[AIService] 首个 chunk 原始数据:`, data.chunk?.substring(0, 200));
-          console.debug(`[AIService] 首个 chunk 解析结果: "${parsedContent.substring(0, 100)}" (长度: ${parsedContent.length})`);
-        }
-        
+
         if (parsedContent && streamOptions.onStream) {
-          receivedChunkCount++;
-          totalReceivedChars = data.accumulatedData?.length || 0;
           streamOptions.onStream(parsedContent, false);
-          
-          // 每 10 个 chunk 记录一次日志
-          if (receivedChunkCount % 10 === 0) {
-            const elapsed = ((Date.now() - streamListenerStartTime) / 1000).toFixed(2);
-            console.debug(`[AIService] 流式响应进度: 已接收 ${receivedChunkCount} 个 chunk, 解析后内容 ${parsedContent.length} 字符, 耗时 ${elapsed}s`);
-          }
         } else if (!parsedContent && data.chunk) {
           console.warn(`[AIService] 收到 chunk 但解析后为空，chunkIndex: ${data.chunkIndex}, chunkSize: ${data.chunkSize}, 原始内容: ${data.chunk.substring(0, 150)}`);
         }
@@ -484,13 +465,6 @@ export class AIService {
         if (disposed || !isOwnEvent(data)) {
           return;
         }
-        const totalElapsed = ((Date.now() - streamListenerStartTime) / 1000).toFixed(2);
-        console.debug(`[AIService] 流式响应完成回调触发`);
-        console.debug(`[AIService] 【流式响应】总计接收 ${receivedChunkCount} 个 chunk`);
-        console.debug(`[AIService] 【流式响应】最终内容长度: ${totalReceivedChars} 字符`);
-        console.debug(`[AIService] 【流式响应】总耗时: ${totalElapsed}s`);
-        console.debug(`[AIService] 【流式响应】响应数据:`, data);
-
         // 清理监听器（收敛为单一幂等 cleanup，全路径调用）
         cleanup();
 
@@ -500,24 +474,15 @@ export class AIService {
           // 尝试从 choices[0].message.content 获取
           if (data.data.choices?.[0]?.message?.content && data.data.choices[0].message.content.trim().length > 0) {
             fullContent = data.data.choices[0].message.content;
-            console.debug(`[AIService] 【内容提取】从 message.content 获取，长度: ${fullContent.length}`);
           }
           // 备用：尝试从 choices[0].delta.content 获取
           else if (data.data.choices?.[0]?.delta?.content && data.data.choices[0].delta.content.trim().length > 0) {
             fullContent = data.data.choices[0].delta.content;
-            console.debug(`[AIService] 【内容提取】从 delta.content 获取，长度: ${fullContent.length}`);
           }
           // 备用：如果完整响应包含 content 字段
           else if (data.data.content && typeof data.data.content === 'string' && data.data.content.trim().length > 0) {
             fullContent = data.data.content;
-            console.debug(`[AIService] 【内容提取】从 data.content 获取，长度: ${fullContent.length}`);
           }
-          else {
-            console.debug(`[AIService] 【内容提取】响应数据中未找到有效内容，使用流式累积内容`);
-            console.debug(`[AIService] 【响应数据结构】`, JSON.stringify(data.data, null, 2).substring(0, 500));
-          }
-        } else {
-          console.debug(`[AIService] 【内容提取】响应数据为空`);
         }
 
         if (streamOptions.onComplete) {
@@ -529,10 +494,7 @@ export class AIService {
           };
           // 修复：仅当 content 有实际内容时才传递，避免空字符串覆盖已累积内容
           if (fullContent && fullContent.trim().length > 0) {
-            console.debug(`[AIService] 【onComplete】传递内容长度: ${fullContent.length}`);
             streamOptions.onComplete(responseData);
-          } else {
-            console.debug(`[AIService] 【onComplete】无有效内容，跳过覆盖`);
           }
         }
 
@@ -771,117 +733,6 @@ export class AIService {
     }
   }
 }
-
-// 自定义 Hook：使用 AI 服务
-export function useAIService(config: AIServiceConfig) {
-  const [status, setStatus] = useState<AIRequestStatus>('idle');
-  const [response, setResponse] = useState<any>(null);
-  const [error, setError] = useState<AIError | null>(null);
-  const [responseTime, setResponseTime] = useState<number | null>(null);
-
-  const aiService = useMemo(() => {
-    return new AIService(config);
-  }, [config]);
-
-  const createRequestHandler = useCallback((
-    requestFn: (options: AIRequestOptions) => Promise<AIResult>
-  ) => {
-    return async (options: AIRequestOptions) => {
-      setStatus('loading');
-      setError(null);
-      setResponse(null);
-      setResponseTime(null);
-
-      const result = await requestFn(options);
-      setStatus(result.status);
-      setResponse(result.response);
-      setError(result.error || null);
-      setResponseTime(result.responseTime || null);
-
-      return result;
-    };
-  }, []);
-
-  const createStreamHandler = useCallback((
-    streamFn: (options: AIRequestOptions, streamOptions: AIStreamOptions) => Promise<void>
-  ) => {
-    return async (options: AIRequestOptions, streamOptions: AIStreamOptions) => {
-      setStatus('loading');
-      setError(null);
-
-      await streamFn(options, {
-        ...streamOptions,
-        onError: (err) => {
-          setStatus('error');
-          setError(err);
-          if (streamOptions.onError) {
-            streamOptions.onError(err);
-          }
-        },
-        onComplete: (res) => {
-          setStatus('success');
-          setResponse(res);
-          if (streamOptions.onComplete) {
-            streamOptions.onComplete(res);
-          }
-        }
-      });
-    };
-  }, []);
-
-  const sendChatRequest = useMemo(() => 
-    createRequestHandler(aiService.sendChatRequest.bind(aiService)),
-    [createRequestHandler, aiService]
-  );
-
-  const sendStreamChatRequest = useMemo(() => 
-    createStreamHandler(aiService.sendStreamChatRequest.bind(aiService)),
-    [createStreamHandler, aiService]
-  );
-
-  const sendCompletionRequest = useMemo(() => 
-    createRequestHandler(aiService.sendCompletionRequest.bind(aiService)),
-    [createRequestHandler, aiService]
-  );
-
-  const sendStreamCompletionRequest = useMemo(() => 
-    createStreamHandler(aiService.sendStreamCompletionRequest.bind(aiService)),
-    [createStreamHandler, aiService]
-  );
-
-  const sendChatRequestVercel = useMemo(() => 
-    createRequestHandler(aiService.sendChatRequestVercel.bind(aiService)),
-    [createRequestHandler, aiService]
-  );
-
-  const sendStreamChatRequestVercel = useMemo(() => 
-    createStreamHandler(aiService.sendStreamChatRequestVercel.bind(aiService)),
-    [createStreamHandler, aiService]
-  );
-
-  const reset = useCallback(() => {
-    setStatus('idle');
-    setResponse(null);
-    setError(null);
-    setResponseTime(null);
-  }, []);
-
-  return {
-    aiService,
-    status,
-    response,
-    error,
-    responseTime,
-    sendChatRequest,
-    sendStreamChatRequest,
-    sendCompletionRequest,
-    sendStreamCompletionRequest,
-    sendChatRequestVercel,
-    sendStreamChatRequestVercel,
-    reset
-  };
-}
-
 export const defaultAIServiceConfig = AIConfigValidator.createDefaultConfig();
 export const defaultAIService = new AIService(defaultAIServiceConfig);
 export { AIConfigValidator, AIErrorHandler, AIUtils } from './AIService.utils';

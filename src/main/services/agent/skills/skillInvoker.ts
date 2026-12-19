@@ -207,36 +207,3 @@ async function invokeViaTool(
     };
   }
 }
-
-// ==================== 批量调用 ====================
-
-/**
- * 批量调用技能（顺序执行，失败不中断后续）。
- *
- * @param entries 技能条目列表
- * @param argsList 参数列表（与 entries 一一对应）
- * @param context 工具调用上下文
- * @param options 调用选项
- * @returns 每个技能的调用结果
- */
-export async function invokeSkillsBatch(
-  entries: SkillEntry[],
-  argsList: Record<string, unknown>[],
-  context: ToolCallContext | undefined,
-  options: {
-    invokedBy: SkillInvokeSource;
-    toolProvider: IToolProvider;
-    availabilityContext?: SkillAvailabilityContext;
-  }
-): Promise<SkillInvokeResult[]> {
-  if (entries.length !== argsList.length) {
-    throw new Error(`Entries length (${entries.length}) does not match args length (${argsList.length})`);
-  }
-
-  const results: SkillInvokeResult[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const result = await invokeSkill(entries[i], argsList[i], context, options);
-    results.push(result);
-  }
-  return results;
-}

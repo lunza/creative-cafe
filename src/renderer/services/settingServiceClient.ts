@@ -13,12 +13,3 @@ export function getSettingAPI(): SettingAPI | null {
   const api = (window as Window & { electronAPI?: { setting?: SettingAPI } }).electronAPI?.setting;
   return api ?? null;
 }
-
-/** 同步取 API；不可用时抛错（用于确定运行在 Electron 内的调用点） */
-export function requireSettingAPI(): SettingAPI {
-  const api = getSettingAPI();
-  if (!api) {
-    throw new Error('setting API 不可用：当前环境未注入 preload');
-  }
-  return api;
-}

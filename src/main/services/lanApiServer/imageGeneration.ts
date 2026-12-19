@@ -29,8 +29,12 @@ import { characterTraitService } from '../characterTraitService';
 import { characterLoraService } from '../characterLoraService';
 import {
   EMOTION_PROMPT_MAP,
-  buildAssetPromptTemplate,
 } from '../../../renderer/components/Character/CharacterDialogueChat/PromptBuilder';
+import { buildConversationPrompts } from '../../../renderer/components/Character/CharacterDialogueChat/conversationImagePrompt';
+import { extractPersonaCues } from '../../../renderer/components/Character/CharacterDialogueChat/qwenPersonaCues';
+import type { ImageEngineType } from '../../../shared/utils/imageEngine';
+import { normalizeImageEngine } from '../../../shared/utils/imageEngine';
+import { truncateConversationContext } from '../../../shared/utils/conversationContext';
 import type {
   ImageAttachment,
   ImageHistoryItem,
@@ -77,11 +81,30 @@ const EXPRESSION_PROMPT_EXCLUDE_TAGS = new Set([
   'looking_at_viewer', 'looking_away', 'looking_down', 'looking_up', 'looking_sideways',
 ]);
 
-const DEFAULT_NEGATIVE_PROMPT =
-  'deformed, ugly, bad_anatomy, bad_hands, missing_fingers, extra_digits, low_quality, worst_quality, normal_quality, jpeg_artifacts, blurry, watermark';
-
 /** 并发防护：同一消息同时只允许一次生成（key = characterFilePath::messageId） */
 const inFlight = new Set<string>();
+
+/** 会话持久化串行锁：避免同一角色的多张图片同时落盘时互相覆盖会话文件。 */
+const chatFileLocks = new Map<string, Promise<void>>();
+
+async function withChatFileLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const prev = chatFileLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  chatFileLocks.set(key, tail);
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (chatFileLocks.get(key) === tail) {
+      chatFileLocks.delete(key);
+    }
+  }
+}
 
 // ==================== 工具函数 ====================
 
@@ -362,12 +385,14 @@ async function generateConversationImageInner(
 
   // ---- 4. SD 配置与状态检查 ----
   const settings = getStorageService().getSettings() as Record<string, any>;
-  const sdConfig: Record<string, any> = settings?.sdWebui || {};
+  const rawSdConfig: Record<string, any> = settings?.sdWebui || {};
+  const engine: ImageEngineType = normalizeImageEngine(rawSdConfig.modelType);
+  const sdConfig: Record<string, any> = { ...rawSdConfig, modelType: engine };
   const endpoint: string = sdConfig.endpoint || '';
   // [2026-11-13] 引擎感知状态检查（Spec: integrate-minimax-h3-and-anima-image-models Task 4.4）：
   // minimax-h3 走 ComfyUI 后端，不依赖 Forge endpoint（用户可能根本没开 Forge），
   // 因此仅非 minimax 引擎才强制要求 endpoint；sdxl / qwen 的旧字符串调用逐字不变。
-  const modelType: string = sdConfig.modelType || 'sdxl';
+  const modelType: string = engine;
   if (!endpoint && modelType !== 'minimax-h3') {
     return fail(characterFilePath, messageId, baseline, 'SD_NOT_CONFIGURED', 'SD WebUI 未配置，请先在桌面端设置中配置端点');
   }
@@ -393,9 +418,29 @@ async function generateConversationImageInner(
     return fail(characterFilePath, messageId, baseline, 'SD_UNAVAILABLE', 'SD WebUI 未连接或不可用，请检查服务状态');
   }
 
-  // ---- 5. 组装提示词与选项（复用 general 模板：{traits}, {camera}, high quality, best quality） ----
-  const promptTemplate = buildAssetPromptTemplate('general');
-  const negativePrompt = sdConfig.negativePrompt || DEFAULT_NEGATIVE_PROMPT;
+  // ---- 5. 组装提示词与选项（与桌面端共用 buildConversationPrompts，自然语言引擎走中文描述） ----
+  const card = await characterService.readCharacter(characterFilePath);
+  const cardData = ((card as any)?.data || {}) as Record<string, any>;
+  const characterName =
+    cardData.name || path.basename(characterFilePath, path.extname(characterFilePath));
+  const conversationContext = truncateConversationContext(
+    messages
+      .filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+      .slice(-30)
+      .map(m => `${m.role === 'user' ? '用户' : characterName}: ${m.content}`)
+      .join('\n\n'),
+  );
+  const { prompt: promptTemplate, negativePrompt } = buildConversationPrompts({
+    engine,
+    characterName,
+    traits: finalTraits,
+    appearanceDescription: traitManifest.appearanceDescription,
+    emotionKey: emotionSnapshot,
+    conversationContext,
+    personaClause: extractPersonaCues(cardData.personality, cardData.description),
+    sdNegativePrompt: sdConfig.negativePrompt,
+    customNegativePrompt: sdConfig.customNegativePrompt,
+  });
   const width = typeof cp.image_gen_width === 'number' ? cp.image_gen_width : 1024;
   const height = typeof cp.image_gen_height === 'number' ? cp.image_gen_height : 1024;
 
@@ -426,27 +471,40 @@ async function generateConversationImageInner(
     return fail(characterFilePath, messageId, baseline, 'SD_GENERATION_FAILED', sdResult?.error || '图片生成失败');
   }
 
-  // ---- 7. 素材落盘（失败回退 dataUrl 作 assetId，仅当前响应可用） ----
+  // ---- 7. 素材落盘（唯一 assetId；失败明确报错，不再把 dataURL 写入会话） ----
   const PNG_DATA_URI_PREFIX = 'data:image/png;base64,';
   const dataUrl = sdResult.imageBase64.startsWith(PNG_DATA_URI_PREFIX)
     ? sdResult.imageBase64
     : PNG_DATA_URI_PREFIX + sdResult.imageBase64;
 
-  const assetId = `conv_${Date.now()}`;
-  let savedAssetId = assetId;
+  const assetId = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const savedAssetId = assetId;
   try {
     const saveResult = await assetService.saveAsset(characterFilePath, 'general', assetId, dataUrl);
     if (!saveResult?.success) {
-      savedAssetId = dataUrl;
+      return fail(
+        characterFilePath,
+        messageId,
+        baseline,
+        'ASSET_SAVE_FAILED',
+        `图片保存失败：${saveResult?.error || '未知错误'}`,
+      );
     }
-  } catch {
-    savedAssetId = dataUrl;
+  } catch (e) {
+    return fail(
+      characterFilePath,
+      messageId,
+      baseline,
+      'ASSET_SAVE_FAILED',
+      `图片保存失败：${e instanceof Error ? e.message : String(e)}`,
+    );
   }
 
   // ---- 8. 更新 imageAttachment（history 追加 + 快照） ----
   const historyItem: ImageHistoryItem = {
     assetId: savedAssetId,
     createdAt: Date.now(),
+    engine,
     usedTags: finalTraits,
     usedPrompt: sdResult.finalPrompt,
     usedNegativePrompt: negativePrompt,
@@ -492,8 +550,18 @@ async function fail(
   return { ok: false, code, message, imageAttachment };
 }
 
-/** 将 imageAttachment 写回指定消息并保存整个会话 */
+/** 将 imageAttachment 写回指定消息并保存整个会话（同角色会话写入串行化） */
 async function persistImageAttachment(
+  characterFilePath: string,
+  messageId: string,
+  imageAttachment: ImageAttachment,
+): Promise<void> {
+  return withChatFileLock(characterFilePath, () =>
+    persistImageAttachmentUnlocked(characterFilePath, messageId, imageAttachment),
+  );
+}
+
+async function persistImageAttachmentUnlocked(
   characterFilePath: string,
   messageId: string,
   imageAttachment: ImageAttachment,

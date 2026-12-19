@@ -38,6 +38,7 @@
 import { create } from 'zustand';
 import { LRUCache } from 'lru-cache';
 import { EMOTION_PRESETS } from '../components/Character/CharacterDialogueChat/PromptBuilder';
+import { preloadImage } from '@shared/utils/imageUtils';
 
 // ==================== 【Phase 3 / L7 - conversation-mode-optimization-report】imageCache LRU（P3） ====================
 // 原 imageCache 为无容量上限的 Record，长时间使用后无限增长。
@@ -201,25 +202,6 @@ interface ExpressionState {
 
 // ==================== 工具函数 ====================
 
-/**
- * 预加载单张图片到浏览器图像缓存（fire-and-forget）。
- *
- * Spec: add-character-expression-system / Task 6.3 + Task 12.2
- * 通过 `new Image()` 触发浏览器下载并缓存图像，后续切换情绪时可直接命中缓存避免闪烁。
- * 不需要 await——加载失败也不影响业务流程，最多出现一次图片加载失败回退。
- */
-function preloadImage(imagePath: string): void {
-  try {
-    if (typeof Image !== 'undefined') {
-      const img = new Image();
-      img.src = imagePath;
-    }
-  } catch (e) {
-    // 预加载失败仅打印日志，不影响业务流程
-    console.warn('[expressionStore] preloadImage failed:', imagePath, e);
-  }
-}
-
 // ==================== Store 实现 ====================
 
 export const useExpressionStore = create<ExpressionState>((set, get) => ({
@@ -301,7 +283,7 @@ export const useExpressionStore = create<ExpressionState>((set, get) => ({
 
       // 预加载所有图像到浏览器缓存（fire-and-forget，无需 await）
       for (const path of Object.values(imageCache)) {
-        preloadImage(path);
+        preloadImage(path, 'expressionStore');
       }
 
       set({
@@ -397,7 +379,7 @@ export const useExpressionStore = create<ExpressionState>((set, get) => ({
         });
 
         // 预加载新上传的图片到浏览器缓存
-        preloadImage(imageSrcForCache);
+        preloadImage(imageSrcForCache, 'expressionStore');
       }
 
       return { success: result?.success ?? false, error: result?.error };

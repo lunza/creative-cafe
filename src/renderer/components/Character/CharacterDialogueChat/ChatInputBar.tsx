@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { Button, Tooltip, Select, message } from 'antd';
-import { SendOutlined, StopOutlined, ClearOutlined, RobotOutlined, LoadingOutlined, HighlightOutlined, ClockCircleOutlined } from '@ant-design/icons';
+import { Button, Tooltip, Select, message, Modal } from 'antd';
+import { SendOutlined, StopOutlined, RobotOutlined, LoadingOutlined, HighlightOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { SlashCommandAutoComplete, slashCommandRegistry, registerBuiltinCommands, setSlashCommandCallbacks } from '../../Common/SlashCommand';
 import type { SlashCommand } from '../../Common/SlashCommand';
 import { QuickActionsMenu } from '../../Common/QuickActions';
@@ -10,10 +10,8 @@ import TokenUsageBar from './TokenUsageBar';
 interface ChatInputBarProps {
   onSend: (message: string) => void;
   onCancel?: () => void;
-  onStopOrganizing?: () => void;
   disabled?: boolean;
   isStreaming?: boolean;
-  isOrganizing?: boolean;
   placeholder?: string;
   // 新增 props（Spec: add-ai-user-reply-button）
   onGenerateUserReply?: (currentInput?: string) => void;
@@ -31,7 +29,6 @@ interface ChatInputBarProps {
   onRetry?: () => void;
   onContinue?: () => void;
   onClear?: () => void;
-  onReset?: () => void;
   onRollDice?: () => void;
   /** [2026-12-08] 角色自驱（时间轴推进）入口 */
   onSelfDrive?: () => void;
@@ -49,10 +46,8 @@ interface ChatInputBarProps {
 const ChatInputBar: React.FC<ChatInputBarProps> = ({
   onSend,
   onCancel,
-  onStopOrganizing,
   disabled = false,
   isStreaming = false,
-  isOrganizing = false,
   placeholder = 'Type a message...',
   onGenerateUserReply,
   isGeneratingUserReply = false,
@@ -66,7 +61,6 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
   onRetry,
   onContinue,
   onClear,
-  onReset,
   onRollDice,
   onSelfDrive,
   quickActionItems,
@@ -86,15 +80,13 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
   // 注册斜杠命令回调（组件挂载时注入实际处理函数）
   useEffect(() => {
     setSlashCommandCallbacks({
-      onReset: () => { onReset?.(); },
       onRetry: () => { onRetry?.(); },
       onContinue: () => { onContinue?.(); },
-      onPolish: () => { onPolishInput?.(input); },
-      onAIReply: () => { onGenerateUserReply?.(input.trim() || undefined); },
+
+      onAIReply: () => { onGenerateUserReply?.(); },
       onClear: () => { onClear?.(); },
       onRollDice: () => { onRollDice?.(); },
 
-      onModelChange: (model: string) => { message.info(`模型切换功能开发中: ${model}`); },
       onHelp: () => {
         const cmds = slashCommandRegistry.getAll();
         const helpText = cmds.map(c => `/${c.name} - ${c.description}`).join('\n');
@@ -102,7 +94,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
       },
     });
     registerBuiltinCommands();
-  }, [onReset, onRetry, onContinue, onPolishInput, onGenerateUserReply, onClear, onRollDice, input]);
+  }, [onRetry, onContinue, onGenerateUserReply, onClear, onRollDice]);
 
   // 斜杠命令过滤列表
   const slashCommands = useMemo(() => {
@@ -115,7 +107,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
     setInput(value);
 
     // 检测斜杠命令前缀
-    if (value.startsWith('/') && !isStreaming && !isOrganizing) {
+    if (value.startsWith('/') && !isStreaming) {
       const afterSlash = value.slice(1);
       // 检查是否有空格（表示命令名已完成，开始输入参数）
       const spaceIdx = afterSlash.indexOf(' ');
@@ -136,13 +128,24 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
     } else {
       setSlashVisible(false);
     }
-  }, [isStreaming, isOrganizing]);
+  }, [isStreaming]);
 
   // 选择斜杠命令
   const handleSlashCommandSelect = useCallback((cmd: SlashCommand) => {
     setSlashVisible(false);
     setInput('');
-    // 执行命令
+    // 破坏性命令（/reset、/clear）必须先二次确认，避免误选直接清空对话与叙事记忆
+    if (cmd.requireConfirm) {
+      Modal.confirm({
+        title: `确认执行 /${cmd.name}？`,
+        content: cmd.description + '，此操作不可撤销。',
+        okText: '确认',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => { cmd.handler('', { input: '', characterCardId: undefined }); },
+      });
+      return;
+    }
     cmd.handler('', { input: '', characterCardId: undefined });
   }, []);
 
@@ -244,7 +247,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
       `}</style>
       {/* 快捷操作菜单（Spec: optimize-agent-interaction-from-openclaw / M1-Task3） */}
       {/* ⚡按钮，聚合常用操作，在非流式/非整理状态下显示 */}
-      {!isStreaming && !isOrganizing && quickActionItems && (
+      {!isStreaming && quickActionItems && (
         <div style={{ alignSelf: 'center', flexShrink: 0 }}>
           <QuickActionsMenu
             dialogueActions={quickActionItems.dialogueActions}
@@ -256,7 +259,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
       )}
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, position: 'relative' }} ref={inputContainerRef}>
       {/* Token 使用量进度条（Spec: optimize-agent-interaction-from-openclaw / M3-Task11） */}
-      {tokenUsage && !isStreaming && !isOrganizing && (
+      {tokenUsage && !isStreaming && (
         <div style={{ marginBottom: '6px' }}>
           <TokenUsageBar
             used={tokenUsage.used}
@@ -314,7 +317,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
         }}
         className="chat-textarea"
       />
-      {!isStreaming && !isOrganizing && (
+      {!isStreaming && (
         <div style={{ textAlign: 'right', fontSize: '11px', color: 'var(--chat-input-placeholder, #8c8c8c)', paddingTop: '4px', paddingRight: '4px' }}>
           Enter 发送 · Shift+Enter 换行
         </div>
@@ -344,29 +347,6 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
             }}
           />
         </Tooltip>
-      ) : isOrganizing ? (
-        <Tooltip title="停止整理">
-          <Button
-            type="primary"
-            danger
-            icon={<ClearOutlined />}
-            onClick={onStopOrganizing}
-            size="large"
-            style={{
-              borderRadius: '50%',
-              width: '44px',
-              height: '44px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-              border: 'none',
-              boxShadow: '0 4px 12px rgba(245, 158, 11, 0.4)',
-              alignSelf: 'center',
-              flexShrink: 0,
-            }}
-          />
-        </Tooltip>
       ) : (
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', alignSelf: 'center', flexShrink: 0 }}>
           {/* [2026-12-08] 角色自驱：让 AI 按时间轴自主叙述一段时间内的行动（不回复用户） */}
@@ -375,7 +355,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
               type="primary"
               icon={<ClockCircleOutlined />}
               onClick={onSelfDrive}
-              disabled={disabled || isStreaming || isOrganizing || isGeneratingUserReply || isPolishingInput}
+              disabled={disabled || isStreaming || isGeneratingUserReply || isPolishingInput}
               size="large"
               style={{
                 borderRadius: '50%',
@@ -397,7 +377,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
             size="small"
             value={userReplyPerson}
             onChange={(v) => onUserReplyPersonChange?.(v as 'first' | 'second' | 'third')}
-            disabled={disabled || isStreaming || isOrganizing || isGeneratingUserReply || isPolishingInput}
+            disabled={disabled || isStreaming || isGeneratingUserReply || isPolishingInput}
             style={{
               width: '110px',
             }}
@@ -422,7 +402,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
                   onGenerateUserReply?.(input.trim() || undefined);
                 }
               }}
-              disabled={!isGeneratingUserReply && (disabled || isStreaming || isOrganizing || isPolishingInput)}
+              disabled={!isGeneratingUserReply && (disabled || isStreaming || isPolishingInput)}
               size="large"
               style={{
                 borderRadius: '50%',
@@ -456,7 +436,7 @@ const ChatInputBar: React.FC<ChatInputBarProps> = ({
                   onPolishInput?.(input);
                 }
               }}
-              disabled={!isPolishingInput && (!input.trim() || disabled || isStreaming || isOrganizing || isGeneratingUserReply)}
+              disabled={!isPolishingInput && (!input.trim() || disabled || isStreaming || isGeneratingUserReply)}
               size="large"
               style={{
                 borderRadius: '50%',

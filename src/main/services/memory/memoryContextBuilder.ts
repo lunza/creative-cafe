@@ -8,7 +8,8 @@
  *  2. 按 token 预算裁剪：先丢最旧事件 → 再压缩摘要条数 → 事实按最近变动保留
  *  3. 输出绝对不出现「被截断的半句」：裁剪以整行为单位
  *
- * 预算：默认 min(900, maxContextTokens * 4%)，硬上限 1200，硬下限 200。
+ * 预算：默认 min(10000, maxContextTokens * 4%)，硬上限 10000，硬下限 200。
+ * [2026-12-19 v2.4.8] 原预算过短（面板显示「注入约 897 / 900 tokens」），扩容到 1 万 token。
  */
 import { getTokenCountService } from '../TokenCountService';
 import { inferStoryTimeFromText } from '../../../shared/utils/narrativeTime';
@@ -19,8 +20,8 @@ import {
   type NarrativeFact,
 } from './NarrativeMemoryStore';
 
-export const DEFAULT_MEMORY_BUDGET = 900;
-export const MAX_MEMORY_BUDGET = 1200;
+export const DEFAULT_MEMORY_BUDGET = 10000;
+export const MAX_MEMORY_BUDGET = 10000;
 export const MIN_MEMORY_BUDGET = 200;
 
 export interface MemoryContextInput {
@@ -56,7 +57,7 @@ function defaultCounter(text: string): number {
   }
 }
 
-/** 解析预算：maxContextTokens 的 4%，收敛到 [200, 1200]，缺省 900 */
+/** 解析预算：maxContextTokens 的 4%，收敛到 [200, 10000]，缺省 10000 */
 export function resolveMemoryBudget(maxContextTokens?: number): number {
   if (!maxContextTokens || !Number.isFinite(maxContextTokens) || maxContextTokens <= 0) {
     return DEFAULT_MEMORY_BUDGET;
@@ -134,7 +135,10 @@ export function renderMemoryContext(input: MemoryContextInput): MemoryContextRes
   const budget = Math.min(MAX_MEMORY_BUDGET, Math.max(0, Math.floor(input.budgetTokens)));
 
   const factLines = renderFactLines(input.facts);
-  const arcLines = input.arcs.map(renderArcLine);
+  // [2026-12-19 v2.4.9] 已被摘要弧覆盖的旧事件不再逐条注入（避免与摘要重复占预算）
+  const arcs = input.arcs ?? [];
+  const isCoveredByArc = (seq: number) => arcs.some((a) => seq >= a.fromSeq && seq <= a.toSeq);
+  const timelineEvents = input.events.filter((ev) => !isCoveredByArc(ev.seq));
 
   // [2026-12-06] 时间锚点：把最近的时间点显式写进注入文本，
   // 否则模型只看到「第 N 轮」而不知道现在是什么时候，会出现深夜却接清晨的话题。
@@ -172,23 +176,23 @@ export function renderMemoryContext(input: MemoryContextInput): MemoryContextRes
   }
   remaining -= factUsed;
 
-  const includedArcLines: string[] = [];
-  let includedArcs = 0;
-  // 远期摘要从旧到新，能放几条放几条
-  for (const line of arcLines) {
-    const t = count(line) + 1;
+  // [v2.4.9] 摘要按「近期优先」入选（预算不足时丢最旧摘要），展示时仍按时间正序
+  const selectedArcs: NarrativeArc[] = [];
+  for (const arc of [...arcs].sort((a, b) => b.fromSeq - a.fromSeq)) {
+    const t = count(renderArcLine(arc)) + 1;
     if (t > remaining) {
       truncated = true;
       break;
     }
-    includedArcLines.push(line);
-    includedArcs++;
+    selectedArcs.push(arc);
     remaining -= t;
   }
+  const includedArcLines = selectedArcs.sort((a, b) => a.fromSeq - b.fromSeq).map(renderArcLine);
+  const includedArcs = selectedArcs.length;
 
-  // 事件：关键事件优先保留，其余从最新往前填
+  // 事件：关键事件优先保留，其余从最新往前填（只注入未被摘要覆盖的事件）
   const includedEventSeqs = new Set<number>();
-  const sortedByImportance = input.events
+  const sortedByImportance = timelineEvents
     .filter((e) => e.importance >= 2)
     .sort((a, b) => b.seq - a.seq);
   for (const ev of sortedByImportance) {
@@ -197,7 +201,7 @@ export function renderMemoryContext(input: MemoryContextInput): MemoryContextRes
     includedEventSeqs.add(ev.seq);
     remaining -= t;
   }
-  const sortedBySeqDesc = [...input.events].sort((a, b) => b.seq - a.seq);
+  const sortedBySeqDesc = [...timelineEvents].sort((a, b) => b.seq - a.seq);
   for (const ev of sortedBySeqDesc) {
     if (includedEventSeqs.has(ev.seq)) continue;
     const t = count(renderEventLine(ev)) + 1;
@@ -209,7 +213,7 @@ export function renderMemoryContext(input: MemoryContextInput): MemoryContextRes
     remaining -= t;
   }
 
-  const keptEvents = input.events
+  const keptEvents = timelineEvents
     .filter((e) => includedEventSeqs.has(e.seq))
     .sort((a, b) => a.seq - b.seq);
 
@@ -230,7 +234,7 @@ export function renderMemoryContext(input: MemoryContextInput): MemoryContextRes
     includedEvents: keptEvents.length,
     includedArcs,
     includedFacts,
-    truncated: truncated || includedEventSeqs.size < input.events.length,
+    truncated: truncated || includedEventSeqs.size < timelineEvents.length,
     currentStoryTime: current.stale ? undefined : current.storyTime,
   };
 }
@@ -253,10 +257,11 @@ export function buildMemoryContext(chatId: string, opts: BuildMemoryContextOptio
     ? Math.min(MAX_MEMORY_BUDGET, Math.max(0, Math.floor(opts.budgetTokens)))
     : resolveMemoryBudget(opts.maxContextTokens);
 
-  const windowSize = Math.max(20, opts.eventWindow ?? 120);
+  // [v2.4.8] 预算扩到 1 万后放宽取数窗口，避免事件/事实条数上限先于 token 预算成为瓶颈
+  const windowSize = Math.max(20, opts.eventWindow ?? 400);
   const events = narrativeMemoryStore.getRecentEvents(chatId, windowSize);
   const arcs = narrativeMemoryStore.getArcs(chatId);
-  const facts = narrativeMemoryStore.getFacts(chatId, 80);
+  const facts = narrativeMemoryStore.getFacts(chatId, 200);
 
   if (events.length === 0 && arcs.length === 0 && facts.length === 0) {
     return {

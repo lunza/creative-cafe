@@ -33,6 +33,13 @@ export interface ChatMessage {
   reasoning?: string;
   /** 辅助模式推荐选项（SSE options 事件 / 历史加载时由 options 字段映射；点击填入输入框） */
   suggestedOptions?: string[];
+  /** [2026-12-19 v2.7.0] 角色自驱消息元数据（对齐 PC ChatMessage.selfDrive） */
+  selfDrive?: {
+    hours: number;
+    fromStoryTime?: string;
+    segmentIndex?: number;
+    segmentTotal?: number;
+  };
 }
 
 export interface ExpressionEntry {
@@ -111,6 +118,8 @@ export interface SessionCustomParameters {
   frequency_penalty?: number;
   presence_penalty?: number;
   dry_multiplier?: number;
+  /** [2026-12-19 v2.7.0] 允许 AI 优化角色特征标签（图片生成配置） */
+  ai_optimize_traits?: boolean;
 }
 
 /** 每角色会话配置（全部存服务端，客户端不保存任何功能配置） */
@@ -118,9 +127,8 @@ export interface SessionConfig {
   selectedPersonaId: string | null;
   customParameters: SessionCustomParameters;
   boundKnowledgeBaseIds: string[];
-  memoryTableEnabled: boolean;
-  /** 记忆模式（narrative=叙事记忆 / table=旧表格 / off=关闭；缺省按 memoryTableEnabled 回落） */
-  memoryMode?: 'narrative' | 'table' | 'off';
+  /** 记忆模式（narrative=叙事记忆 / off=关闭） */
+  memoryMode?: 'narrative' | 'off';
   /** 叙事记忆自动记录（每轮让模型输出 <memoryEdit>） */
   memoryTableAutoOrganize?: boolean;
   /** 叙事记忆写入档位 */
@@ -181,16 +189,6 @@ export interface ImageGenResponse {
   warnings?: string[];
 }
 
-// ==================== 记忆表格（Spec: fix-android-chat-feature-parity / Task 6） ====================
-
-export interface MemoryTableData {
-  enabled: boolean;
-  sheets: string[];
-  headers: Record<string, string[]>;
-  data: Record<string, Array<Record<string, unknown>>>;
-  sheetDescriptions?: Record<string, string>;
-}
-
 // ==================== 叙事记忆（Spec: improve-mobile-chat-memory-parity，只读预览） ====================
 
 export interface NarrativeMemoryEvent {
@@ -235,7 +233,7 @@ export interface NarrativeMemoryStats {
 export interface NarrativeMemoryData {
   success: boolean;
   chatId: string;
-  memoryMode?: 'narrative' | 'table' | 'off';
+  memoryMode?: 'narrative' | 'off';
   events: NarrativeMemoryEvent[];
   facts: NarrativeMemoryFact[];
   arcs: NarrativeMemoryArc[];

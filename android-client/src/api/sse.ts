@@ -2,7 +2,10 @@
  * SSE 流式发送消息（Spec: add-android-chat-client / R5）
  *
  * 基于 react-native-sse（Android 上通过 XHR onprogress 增量读取实现）。
- * 协议：POST /api/chats/:characterId/messages → 事件 chunk / emotion / done / error
+ * 协议：POST /api/chats/:characterId/{messages|continue|self-drive} → 事件 chunk / reasoning / emotion / options / done / error
+ *
+ * [2026-12-19 v2.7.0] 抽出通用 openChatStream，新增续写（continue）与角色自驱（self-drive）通道，
+ * 与普通发消息共用同一套事件解析/清理逻辑。
  *
  * 注意：任何结束/错误后立即 close，杜绝 EventSource 语义的自动重连导致重复发送消息。
  */
@@ -14,8 +17,6 @@ export interface SendMessageHandlers {
   /** 思考过程增量（think_tag_mode=fold 流式期间；Spec: fix-android-chat-parity-v3） */
   onReasoning?: (delta: string) => void;
   onEmotion: (emotion: string) => void;
-  /** 记忆表格编辑指令已执行（Spec: fix-android-chat-feature-parity；至多一次，可能不触发） */
-  onTable?: (result: { executed: number; errors: string[] }) => void;
   /** 辅助模式推荐选项（Spec: fix-android-chat-parity-v3；至多一次，可能不触发） */
   onOptions?: (options: string[]) => void;
   onDone: (result: {
@@ -25,6 +26,8 @@ export interface SendMessageHandlers {
     emotion: string | null;
     content: string;
     timestamp: number;
+    /** [2026-12-19] 思考过程全文（服务端 done 事件附带；独立 reasoning_content 通道如 DeepSeek 走这里，fold 模式用于完成态折叠块） */
+    reasoning?: string;
   }) => void;
   onError: (err: { code: string; message: string }) => void;
 }
@@ -38,14 +41,17 @@ interface ServerErrorPayload {
   message?: string;
 }
 
-export function sendMessageStream(
+type ChatStreamEndpoint = 'messages' | 'continue' | 'self-drive';
+
+function openChatStream(
   baseUrl: string,
   characterId: string,
-  content: string,
+  endpoint: ChatStreamEndpoint,
+  body: Record<string, unknown>,
   handlers: SendMessageHandlers
 ): StreamHandle {
   let finished = false;
-  let source: EventSource<'chunk' | 'reasoning' | 'emotion' | 'table' | 'options' | 'done'> | null = null;
+  let source: EventSource<'chunk' | 'reasoning' | 'emotion' | 'options' | 'done'> | null = null;
 
   const close = () => {
     finished = true;
@@ -63,12 +69,12 @@ export function sendMessageStream(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ content }),
+    body: JSON.stringify(body),
     timeoutBeforeConnection: 15000,
   };
 
-  source = new EventSource<'chunk' | 'reasoning' | 'emotion' | 'table' | 'options' | 'done'>(
-    `http://${baseUrl}/api/chats/${encodeURIComponent(characterId)}/messages`,
+  source = new EventSource<'chunk' | 'reasoning' | 'emotion' | 'options' | 'done'>(
+    `http://${baseUrl}/api/chats/${encodeURIComponent(characterId)}/${endpoint}`,
     options
   );
 
@@ -114,18 +120,6 @@ export function sendMessageStream(
     }
   });
 
-  source.addEventListener('table', e => {
-    if (finished) return;
-    try {
-      const data = JSON.parse(e.data || '{}');
-      if (typeof data.executed === 'number' && handlers.onTable) {
-        handlers.onTable({ executed: data.executed, errors: Array.isArray(data.errors) ? data.errors : [] });
-      }
-    } catch {
-      /* 忽略坏行 */
-    }
-  });
-
   source.addEventListener('done', e => {
     if (finished) return;
     try {
@@ -166,4 +160,38 @@ export function sendMessageStream(
   });
 
   return { cancel: close };
+}
+
+export function sendMessageStream(
+  baseUrl: string,
+  characterId: string,
+  content: string,
+  handlers: SendMessageHandlers
+): StreamHandle {
+  return openChatStream(baseUrl, characterId, 'messages', { content }, handlers);
+}
+
+/** [2026-12-19 v2.7.0] 续写上一条 AI 回复（不新增用户消息） */
+export function continueMessageStream(
+  baseUrl: string,
+  characterId: string,
+  body: { messageId?: string },
+  handlers: SendMessageHandlers
+): StreamHandle {
+  return openChatStream(baseUrl, characterId, 'continue', body, handlers);
+}
+
+/** [2026-12-19 v2.7.0] 角色自驱（时间轴推进，单段请求；多段由客户端串行调用） */
+export function selfDriveStream(
+  baseUrl: string,
+  characterId: string,
+  body: {
+    hours: number;
+    segmentIndex?: number;
+    segmentTotal?: number;
+    fromStoryTime?: string;
+  },
+  handlers: SendMessageHandlers
+): StreamHandle {
+  return openChatStream(baseUrl, characterId, 'self-drive', body, handlers);
 }

@@ -3,6 +3,10 @@
 > Spec: `add-novel-writing-pipeline-api`（2026-09-29）
 > 实现层：主进程 `src/main/services/writing/WritingPipelineService.ts`（编排既有服务，零 V1 改动）+ `src/main/ipc/handlers/writingPipelineHandlers.ts`
 > 类型契约：`src/shared/types/writing-v2.types.ts`（`PipelineAPI` 等）；纯函数 `src/shared/utils/pipelineUtils.ts`
+>
+> **[2026-12-16] 注册范围收敛**：渲染层对 `writing:pipeline:*` 的调用方为 0，现仅在开发运行时
+> （`isDevRuntime()`，见 `src/main/ipc/index.ts`）注册这些通道；打包后的生产版不注册，
+> 调用会返回未处理通道错误。
 
 ## 1. 概述
 

@@ -364,10 +364,3 @@ export function getMemoryStore(config?: MemoryStoreConfig): MemoryStore {
 export function isMemoryStoreInitialized(): boolean {
   return memoryStoreInstance !== null;
 }
-
-/**
- * 重置 MemoryStore 单例（仅测试用）。
- */
-export function resetMemoryStore(): void {
-  memoryStoreInstance = null;
-}

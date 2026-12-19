@@ -33,9 +33,29 @@ Base URL：`http://<电脑局域网IP>:8787`（端口可通过设置文件 `lanA
 | GET | `/api/characters/:id/avatar` | 头像二进制 | `image/png` 等 |
 | GET | `/api/characters/:id/expressions` | 表情清单 | `{ emotions: [{ key, type, label, url }], hasCustom }` |
 | GET | `/api/characters/:id/expressions/:emotion` | 情绪立绘二进制 | `image/png` |
-| GET | `/api/chats/:characterId` | 历史消息 | `{ messages: [{ id, role, content, timestamp, emotion?, imageAttachment? }], updatedAt }` |
+| GET | `/api/chats/:characterId` | 历史消息 | `{ messages: [{ id, role, content, timestamp, emotion?, imageAttachment? }], updatedAt, needsFirstRoundInit }` |
 | POST | `/api/chats/:characterId/messages` | 发送消息（SSE） | `text/event-stream` |
-| POST | `/api/chats/:characterId/clear` | 清空上下文（同时清空记忆表格与叙事记忆） | `{ success: true, memoryCleared?: { tableCleared, narrativeCleared, errors } }` |
+| POST | `/api/chats/:characterId/clear` | 清空上下文（同时清空叙事记忆并重置角色状态为卡默认值） | `{ success: true, stateReset, needsFirstRoundInit: true, memoryCleared?: { narrativeCleared, errors } }` |
+| POST | `/api/chats/:characterId/first-round` | 首轮初始化（v2.5.0，与 PC 一致：body `{ personaId: string \| null }` → 人设写回、AI 初始值/人设匹配、状态落库、first_mes 或 AI 开场白落库 + 开场记忆） | `{ success, kind, values, firstMessage, greetingSource, warnings }` |
+| GET | `/api/chats/:characterId/state` | 角色状态快照（v2.6.0：数值 + 定义 + 当前阶段名/行为） | `{ defs: [{ key,label,defaultValue,min,max,stages:[{index,anchorValue,name}] }], runtime, stages: { [key]: { name, behavior } } }` |
+| PUT | `/api/chats/:characterId/state` | 手动调整状态（v2.6.0，body `{ values }`，服务端按 min/max 钳制） | 同 GET 快照 |
+| POST | `/api/chats/:characterId/state/reset` | 重置角色状态为角色卡默认值（v2.6.0） | 同 GET 快照 |
+| POST | `/api/chats/:characterId/user-reply` | AI 代写用户回复（v2.6.0，body `{ instruction?, person?: first\|second\|third }`） | `{ success, content }` |
+| POST | `/api/chats/:characterId/polish` | 润色输入框文本（v2.6.0，body `{ text, person? }`） | `{ success, content }` |
+| GET | `/api/chats/:characterId/export?format=md\|json` | 导出对话记录（v2.6.0） | `{ format, filename, content }` |
+| POST | `/api/chats/:characterId/continue` | 续写最后/指定 AI 回复（v2.7.0，SSE；body `{ messageId? }`，不新增用户消息） | SSE `chunk/reasoning/emotion/options/done/error`（done.content 为合并后全文） |
+| POST | `/api/chats/:characterId/self-drive` | 角色自驱单段（v2.7.0，SSE；body `{ hours, segmentIndex?, segmentTotal?, fromStoryTime? }`） | SSE 同上；消息落库带 `selfDrive` 元数据 |
+| GET | `/api/chats/:characterId/token-usage` | Token 使用量（v2.7.0） | `{ used, total, remaining, percent, threshold, needsCompact, messageCount, enabled }` |
+| POST | `/api/chats/:characterId/compress` | 手动压缩上下文（v2.7.0，70% 阈值 + AI 摘要 + 保留最近 10 轮） | `{ success, noop?, message, before?, after?, usedBefore?, usedAfter?, total?, summary? }` |
+| PUT | `/api/chats/:characterId/messages/:messageId` | 编辑消息内容（v2.7.0，body `{ content }`） | `{ success, message }` |
+| GET/POST | `/api/chats/:characterId/versions` | 版本列表 / 创建手动快照（v2.7.0，POST body `{ remark? }`） | `{ versions } / { success, version }` |
+| POST/DELETE | `/api/chats/:characterId/versions/:versionId[/restore]` | 恢复版本（POST .../restore）/ 删除版本（DELETE） | `{ success, messages, messageCount } / { success }` |
+| POST | `/api/chats/:characterId/quality-check` | 对话质量检查（v2.7.0，三维度评分 + 问题清单） | `{ success, report?, error? }` |
+| GET/DELETE | `/api/chats/:characterId/quality-history` | 质量检查历史 / 清空历史（v2.7.0） | `{ success, history } / { success }` |
+| POST | `/api/chats/:characterId/quality-fix` | AI 修正指定问题（v2.7.0，body `{ issue, targetMessageId? }`） | `{ success, fixedContent?, error? }` |
+| GET/DELETE | `/api/chats/:characterId/style` | 角色风格学习结果 / 删除（v2.7.0） | `{ success, style } / { success }` |
+| POST | `/api/chats/:characterId/style/learn` | 从当前对话学习角色风格（v2.7.0） | `{ success, resource?, error? }` |
+| GET | `/api/chats/:characterId/assets-info` | 素材信息只读视图（v2.7.0：表情 / 特征 / 插图·三视图·通用素材） | `{ emotions, traits, assets }` |
 | POST | `/api/chats/:characterId/rollback` | 卷回消息（V5，body `{ messageId }`，从该 user 消息起截断；叙事模式同时回退记忆） | `{ success: true, content, removedCount, memoryRollback? }` |
 | GET | `/api/favorites` | 角色收藏列表（V6，与 PC 端共用 `userData/character-favorites.json`） | `{ favorites: [{ name, addedAt }] }`（name=文件名） |
 | PUT | `/api/favorites` | 全量替换收藏（V6，body `{ favorites: [{ fileName, addedAt }] }`，幂等） | `{ favorites: [...] }` |
@@ -57,7 +77,15 @@ Base URL：`http://<电脑局域网IP>:8787`（端口可通过设置文件 `lanA
 | GET | `/api/worldbooks` | 世界书清单（V4） | `{ worldbooks: [{ name, path, size, modified }] }` |
 
 - `:id` 即角色卡文件名（如 `AmazingAA.png`），请求时需 `encodeURIComponent`。
-- 无历史且有 `first_mes` 时，history 接口会合成一条问候消息（不落盘）。
+- 无历史时 history 接口返回 `messages: []` + `needsFirstRoundInit: true`，不再临时合成问候（v2.5.0 起与桌面端一致：先选开局人设 → `POST /first-round` → 开场白落盘后再拉 history）。
+- 首轮流程（v2.5.0）：空对话/清空后手机端弹出不可关闭的「选择开局人设」弹窗；确认后服务端按 PC 顺序初始化，失败项以 `warnings` 返回并在手机端 Snackbar 提示。
+- 对话模式补齐第一批（v2.6.0）：⋯ 菜单新增「角色状态」「导出对话」「斜杠命令帮助」；输入坞新增「AI 代写」「润色」「/ 命令」；支持斜杠命令 `/clear` `/retry` `/roll` `/help`（由手机端拦截处理，不走消息发送）；AI 代写/润色按当前用户人设与历史生成，代写结果只填入输入框不自动发送；正文渲染前清洗残留协议标签。
+- 对话模式全量对齐（v2.7.0）：
+  - 输入坞上方 Token 使用量条（`used / total tokens · %` + 进度条 + 压缩按钮）；发送/续写/压缩/编辑/版本恢复后自动刷新；
+  - 继续生成（气泡操作表最后一条 AI 回复 / ⋯ 菜单 / `/continue`）、角色自驱（输入坞「自驱」/ ⋯ 菜单；小时数、1~4 分段串行、起始剧情时间、自驱徽章、可停止）；
+  - 消息操作表新增「编辑消息」；⋯ 菜单新增「对话配置」「继续生成」「角色自驱」「上下文压缩」「检查本次对话」「消息版本历史」；
+  - `ConfigSheet` 六页签：AI 参数 / 记忆与知识库 / Token 管理 / 图片生成 / 风格学习 / 素材管理（素材为只读预览）；
+  - `VersionHistorySheet`（快照/恢复/删除）；`QualityCheckSheet`（检查/AI 修正预览采纳/历史/清空）；斜杠命令新增 `/continue` `/ai-reply`。
 
 ### 2.1 SSE 对话协议
 
@@ -305,12 +333,13 @@ cd android
 
 > ⚠️ **Release 签名占位**：`signingConfig signingConfigs.debug`（模板默认）。仅供个人局域网使用；若需正式分发，请生成自有 keystore 并修改 `android/app/build.gradle` 的 `signingConfigs.release`。
 
-> **[2026-12-08] 当前源码版本**：`versionCode 4` / `versionName 1.3.0`（对应应用 1.44.0 极简重构），
-> `android-client/apk/creative-cafe-release.apk` 仍是 2026-10-24 的旧构建（`versionCode 3` / `versionName 1.2.1`），
-> **本次改动尚未重新打包**，需自行 `cd android-client/android && ./gradlew assembleRelease` 生成新 APK。
+> **[2026-12-19] 当前源码与 APK**：`versionCode 9` / `versionName 1.7.1`（[v2.7.1] 重点修复移动端角色自驱只输出协议标签、无正文且标签落库；自驱失败提示不再残留标签碎片）。
+> `android-client/apk/creative-cafe-release.apk` 已于 **2026-12-19 重新构建**（61,529,553 bytes；aapt2 抽验 versionCode=9 / versionName=1.7.1）。上一版为 versionCode 8 / 1.7.0（61,529,425 bytes）。
+> 桌面端需同步升级到 v2.5.0（新接口 `/first-round` 与清空重置状态在主进程），否则旧主进程上手机首轮弹窗确认会 404。
 > `versionCode` 必须随每次修复递增（写在 `android/app/build.gradle` 的 `defaultConfig`），
 > 否则真机上无法覆盖安装同一 versionCode 的包；装到真机用 `adb install -r <apk>` 或直接把 APK 拷进手机点击安装。
 > 真机运行前提：桌面端已启动并开启局域网 API（8787），手机与电脑在同一 WiFi。
+> 构建环境（本机已装）：Node 24 / JDK 17（`C:\Program Files\Microsoft\jdk-17.0.20.8-hotspot`）/ Android SDK `G:\Android\Sdk`（platform 37、build-tools 37.0.0、NDK 27.1.12297006、cmake 3.22.1）。首次构建约 10 分钟（下载依赖）。
 
 > ⚠️ **图标字体集成（§7.52 教训，勿删）**：`android/app/build.gradle` 中必须保留
 > `apply from: "../../node_modules/react-native-vector-icons/fonts.gradle"`
@@ -352,11 +381,11 @@ cd android
 3. （v1.44.0）历史地址失效 → 自动转扫描 → 命中后进入列表（不卡在连接页）
 4. （v1.44.0）对话中关闭桌面端 → 列表/对话顶部出现断开提示 → 重开桌面端 → 点重试恢复，阅读位置不跳
 5. 搜索框输入角色名/tags → 过滤正确；下拉刷新 → 数据重同步
-6. 点角色 → 加载历史（含 first_mes 问候）→ 发消息 → 气泡逐字增长 → 立绘切换情绪
+6. 点角色 → 有历史直接加载；空对话（首次/清空后）先弹「选择开局人设」→ 确定后出现 first_mes/生成开场白 → 发消息 → 气泡逐字增长 → 立绘切换情绪
 7. 桌面端打开同一角色 → 历史与手机端一致（同一存储）
 8. （v1.44.0）列表页无「编辑 / 新建 / 删除」入口；对话页 ⋯ 菜单无「会话配置」入口
 9. （v1.44.0）在 PC 端调整人设 / 思考三态 / 图片开关 / 记忆模式 → 手机重进对话页按新配置渲染（手机不再能改）
-10. 对话页 ⋯ → 清空上下文 → 双端历史清空 → 出现 first_mes 问候
+10. 对话页 ⋯ → 清空上下文 → 双端历史/叙事记忆清空 + 角色状态重置 → 弹出「选择开局人设」→ 确定后出现开场白
 11. （V2）AI 回复气泡出现「生成图片」按钮（PC 端已开启）→ 点击 → loading → 图片内嵌展示 → ‹›切换历史 → 重新生成 → 点图全屏
 12. （V3）PC 端把思考内容处理切到「可折叠查看」→ 手机重进对话 → 气泡内出现「思考过程」折叠面板（流式期间自动展开）→ 完成后收起 → 点击可再展开
 13. （V3/V5）PC 端开启辅助模式 → 手机发消息 → AI 回复下方出现 3 个推荐选项 chips → 点击任一 → **文本填入输入框**（可编辑后发送）
@@ -378,3 +407,6 @@ cd android
 29. （v1.39.0）PC 端记忆模式为「叙事记忆 + 自动记录」→ 手机重进对话页 → ⋯ 菜单显示「叙事记忆」→ 完成一轮后打开弹层 → 统计/事件/事实有数据（只读）
 30. （v1.39.0）叙事模式卷回用户消息 → Snackbar 提示「记忆回退 N 条」
 31. （V7）语义化正文：对白强调色、动作弱化斜体、粗体、行内代码、列表/引用/代码块/分隔线/标题渲染正确，代码内标记不解析；5000 字长文滚动不卡顿
+32. （v2.5.0 首轮对齐）清空/首次进入空对话 → 不可关闭「选择开局人设」弹窗（可点系统返回无效）→ 选定并确定 → 服务端执行 AI 初始值/人设匹配/状态落库/开场白；PC 端角色状态面板初始值同步、开场白出现在手机与 PC 两端、叙事记忆出现「开场：…」事件；AI 失败时 Snackbar 提示回退默认值且仍可正常开聊
+33. （v2.6.0 对话补齐）⋯ 菜单：角色状态面板（数值/阶段/行为，±调整保存、重置默认）与 PC 状态面板一致；导出对话 MD/JSON 可分享；输入坞「AI 代写」选人称后填入输入框不自动发送、「润色」替换输入框；斜杠 `/clear` `/retry` `/roll` `/help` 生效；含旧版残留 `<<<STATE_UPDATE>>>` 等标签的消息渲染不露标签
+34. （v2.7.0 全量对齐）Token 条显示用量/百分比并可一键压缩（无需压缩有提示）；最后一条 AI 消息可「继续生成」且停止后原文还原；「角色自驱」按小时分段生成带徽章的消息、可停止；消息可编辑并落库；版本历史可创建快照/恢复/删除（版本列表含自动存档）；「检查本次对话」给出评分/问题并可 AI 修正采纳；配置面板六页签可保存并在 PC 端会话配置生效；斜杠 `/continue` `/ai-reply` 可用

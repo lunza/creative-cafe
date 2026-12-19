@@ -16,12 +16,3 @@ export function getWritingV2API(): WritingV2API | null {
     ?.writingV2;
   return api ?? null;
 }
-
-/** 同步取 API；不可用时抛错（用于确定运行在 Electron 内的调用点） */
-export function requireWritingV2API(): WritingV2API {
-  const api = getWritingV2API();
-  if (!api) {
-    throw new Error('writingV2 API 不可用：当前环境未注入 preload');
-  }
-  return api;
-}

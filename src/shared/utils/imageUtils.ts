@@ -52,3 +52,18 @@ export async function resolveAvatarUrl(avatar: string): Promise<string> {
   if (avatar.length > 100) return base64ToDataUrl(avatar);
   return avatar;
 }
+
+/**
+ * 预加载图片到浏览器缓存（非浏览器环境或失败时仅告警，不影响业务流程）。
+ * [2026-12-16] 原 assetStore / expressionStore 各自持有同一实现，统一收口到此。
+ */
+export function preloadImage(imagePath: string, logTag = 'imageStore'): void {
+  try {
+    if (typeof Image !== 'undefined') {
+      const img = new Image();
+      img.src = imagePath;
+    }
+  } catch (e) {
+    console.warn(`[${logTag}] preloadImage failed:`, imagePath, e);
+  }
+}

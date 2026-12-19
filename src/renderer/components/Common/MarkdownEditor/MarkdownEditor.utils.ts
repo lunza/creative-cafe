@@ -35,7 +35,8 @@ export function clearThemeStyles(element: HTMLElement): void {
  * 创建Crepe编辑器实例
  * @param element - 挂载的DOM元素
  * @param config - 编辑器配置
- * @returns Promise<Crepe> 编辑器实例
+ * @param isCancelled - 取消判定回调（组件卸载/重建时返回 true，避免迟到实例泄漏）
+ * @returns Promise<Crepe | null> 编辑器实例；创建期间已取消时返回 null 并自行销毁
  */
 export async function createEditorInstance(
   element: HTMLElement,
@@ -47,8 +48,9 @@ export async function createEditorInstance(
       placeholder?: { text: string };
       [key: string]: unknown;
     };
-  }
-): Promise<Crepe> {
+  },
+  isCancelled?: () => boolean
+): Promise<Crepe | null> {
   // 当内容为空时，使用空段落确保光标可见
   // Milkdown/ProseMirror 需要至少一个段落来放置光标
   const defaultContent = config.defaultValue && config.defaultValue.trim() 
@@ -69,6 +71,12 @@ export async function createEditorInstance(
   const crepe = new Crepe(crepeConfig);
   await crepe.create();
 
+  // [2026-12-17] 性能治理：创建期间组件已卸载/重建时立即销毁，避免孤儿实例泄漏
+  if (isCancelled?.()) {
+    destroyEditorInstance(crepe);
+    return null;
+  }
+
   // 如果内容为空，确保编辑器可聚焦并显示光标
   // 通过确保编辑器区域有最小高度和正确的CSS
   if (!defaultContent) {
@@ -79,8 +87,9 @@ export async function createEditorInstance(
     }
     
     // 自动聚焦到空编辑器，确保光标可见
-    // 使用更长的延迟确保 DOM 完全渲染
-    setTimeout(() => {
+    // 使用更长的延迟确保 DOM 完全渲染（句柄挂在实例上，销毁时一并清理）
+    const focusTimer = setTimeout(() => {
+      if (isCancelled?.() || !element.isConnected) return;
       const focusable = element.querySelector('[contenteditable="true"]') as HTMLElement;
       if (focusable) {
         // 确保 contenteditable 属性正确设置
@@ -88,6 +97,7 @@ export async function createEditorInstance(
         focusable.focus();
       }
     }, 200);
+    (crepe as any).__focusTimer = focusTimer;
   }
 
   return crepe;
@@ -99,6 +109,12 @@ export async function createEditorInstance(
  */
 export function destroyEditorInstance(instance: Crepe | null): void {
   if (!instance) return;
+
+  const focusTimer = (instance as any).__focusTimer;
+  if (focusTimer) {
+    clearTimeout(focusTimer);
+    (instance as any).__focusTimer = null;
+  }
 
   try {
     instance.destroy();

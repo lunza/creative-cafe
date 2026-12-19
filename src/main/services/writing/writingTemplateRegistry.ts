@@ -3,9 +3,8 @@
  *
  * 写作与对话模板分离（用户要求）：
  * - 模板列表（getAllTemplates）只返回写作域内置模板（WRITING_TABLE_TEMPLATES）
- * - 整理流程按 id 解析模板时：写作内置模板优先（适配为 TableTemplate 形状，
- *   调用点无需改动）；未命中再回退记忆（对话）模块模板库——
- *   兼容历史上已绑定对话模板的存量项目，避免整理流程报"模板不存在"。
+ * - 整理流程按 id 解析模板时：只解析写作内置模板与写作自定义模板
+ *   （记忆表格已下线，不再回退记忆模块模板库）。
  */
 import fs from 'fs';
 import path from 'path';
@@ -18,7 +17,7 @@ import {
   validateWritingTemplate,
   type V2TableTemplateView,
 } from '../../../shared/utils/v2TableUtils';
-import { tableTemplateService, type TableTemplate } from '../memory/tableTemplateService';
+import type { TableTemplate } from './writingTableTypes';
 import { getWritingProjectsPath } from './WritingProjectRepository';
 
 /** 自定义模板存储文件（全局，非按项目） */
@@ -103,11 +102,11 @@ function asTableTemplate(t: WritingTableTemplate): TableTemplate {
   };
 }
 
-/** 按 id 解析模板：写作内置 → 写作自定义 → 记忆模块（存量兼容） */
+/** 按 id 解析模板：写作内置 → 写作自定义 */
 export function resolveWritingTableTemplate(id: string): TableTemplate | null {
   const builtin = BUILTIN_AS_TABLE_TEMPLATE.find((t) => t.id === id);
   if (builtin) return builtin;
   const custom = loadCustomTemplates().find((t) => t.id === id);
   if (custom) return asTableTemplate(custom);
-  return tableTemplateService.getTemplate(id);
+  return null;
 }

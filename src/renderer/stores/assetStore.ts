@@ -35,6 +35,7 @@
  */
 
 import { create } from 'zustand';
+import { preloadImage } from '@shared/utils/imageUtils';
 
 // ==================== 类型定义 ====================
 
@@ -169,24 +170,6 @@ function createEmptyImageCache(): Record<AssetType, Record<string, string>> {
   };
 }
 
-/**
- * 预加载单张图片到浏览器图像缓存（fire-and-forget）。
- *
- * 通过 `new Image()` 触发浏览器下载并缓存图像，后续切换素材时可直接命中缓存避免闪烁。
- * 不需要 await——加载失败也不影响业务流程，最多出现一次图片加载失败回退。
- */
-function preloadImage(imagePath: string): void {
-  try {
-    if (typeof Image !== 'undefined') {
-      const img = new Image();
-      img.src = imagePath;
-    }
-  } catch (e) {
-    // 预加载失败仅打印日志，不影响业务流程
-    console.warn('[assetStore] preloadImage failed:', imagePath, e);
-  }
-}
-
 // ==================== Store 实现 ====================
 
 export const useAssetStore = create<AssetState>((set, get) => ({
@@ -271,7 +254,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
 
       // 预加载所有图像到浏览器缓存（fire-and-forget，无需 await）
       for (const dataUrl of Object.values(nextTypeCache)) {
-        preloadImage(dataUrl);
+        preloadImage(dataUrl, 'assetStore');
       }
 
       set((state) => ({
@@ -368,7 +351,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
         });
 
         // 预加载新上传的图片到浏览器缓存
-        preloadImage(imageSrcForCache);
+        preloadImage(imageSrcForCache, 'assetStore');
       }
 
       return { success: result?.success ?? false, error: result?.error };

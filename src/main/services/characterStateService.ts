@@ -3,7 +3,7 @@
  *
  * Spec: optimize-dialogue-state-system-and-coordination / Task 7.2
  *
- * per-chatId 持久化当前数值快照（chatId 与消息存储同源：characterCardName || characterCardId）。
+ * per-chatId 持久化当前数值快照（chatId 与消息存储同源：deriveChatId(characterCardId)）。
  * 存储路径：{userData}/data/memories/state/<chatId>.json（与记忆表格同 data/memories 根）。
  *
  * 职责边界：
@@ -193,6 +193,48 @@ export class CharacterStateService {
     const next = await this._persist({ chatId, values: this.defaultsFrom(defs), updatedAt: Date.now() });
     await this.versionService.recordVersion(chatId, { values: next.values, triggerType: 'reset' });
     return next;
+  }
+
+  /**
+   * [2026-12-18] 会话标识迁移：把旧 chatId 的状态文件改挂到新 chatId。
+   * - 同步改写文件内 chatId 字段（否则 load 会拿到旧 chatId 并写回旧路径）；
+   * - 目标文件已存在时不覆盖，返回 false。
+   */
+  async renameChat(oldChatId: string, newChatId: string): Promise<boolean> {
+    if (!oldChatId || !newChatId || oldChatId === newChatId) return false;
+    const src = this.filePath(oldChatId);
+    const dest = this.filePath(newChatId);
+    if (src === dest) return false;
+    try {
+      await fs.access(src);
+    } catch {
+      return false;
+    }
+    try {
+      await fs.access(dest);
+      return false;
+    } catch {
+      /* 目标不存在 → 继续迁移 */
+    }
+    try {
+      const raw = await fs.readFile(src, 'utf-8');
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && typeof parsed === 'object') {
+        await fs.writeFile(dest, JSON.stringify({ ...parsed, chatId: newChatId }, null, 2), 'utf-8');
+        await fs.unlink(src);
+      } else {
+        await fs.rename(src, dest);
+      }
+      return true;
+    } catch (err) {
+      console.warn('[CharacterState] renameChat failed:', oldChatId, '→', newChatId, err instanceof Error ? err.message : String(err));
+      return false;
+    }
   }
 }
 

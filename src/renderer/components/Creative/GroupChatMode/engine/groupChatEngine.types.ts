@@ -52,6 +52,13 @@ export interface GroupChatEngineDeps {
     session: GroupChatSession,
     message: GroupChatMessage
   ) => Promise<GroupChatImageAttachment | null>;
+  /** 写入一轮群聊叙事记忆（解析 <memoryEdit> 载荷后落库） */
+  ingestMemory?: (
+    chatId: string,
+    turn: number,
+    text: string,
+    level?: 'lite' | 'structured'
+  ) => Promise<void> | void;
   /** 会话落盘（防抖由调用方实现） */
   persist?: () => void;
   now?: () => number;

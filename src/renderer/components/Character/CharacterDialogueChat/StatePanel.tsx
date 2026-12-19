@@ -9,7 +9,7 @@
  *
  * 数据来源：
  * - 状态定义（CharacterStateDef[]）：character.getCharacterState(characterCardId)，旧卡回退内置好感度态
- * - 运行时状态（RuntimeState）：characterState.load(chatId, defs)，chatId = characterCardName || characterCardId
+ * - 运行时状态（RuntimeState）：characterState.load(chatId, defs)，chatId = deriveChatId(characterCardId, characterCardName)
  */
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { Slider, InputNumber, Button, Tooltip, Spin, message } from 'antd';
@@ -18,12 +18,16 @@ import { stageIndex, stageOf, getScale } from '@shared/characterState/stageCalc'
 import type { CharacterStateDef, RuntimeState, StateHistoryEntry } from '@shared/characterState/types';
 // [2026-10-20] 状态变更事件：hooks 中任何状态落库路径（初始化/AI 更新/重置/回退）派发，本面板监听刷新
 import { CHARACTER_STATE_UPDATED_EVENT } from './CharacterDialogueChat.hooks';
+// [2026-12-18] B-01：会话标识与对话链路同源（角色卡 ID 哈希）
+import { deriveChatId } from '@shared/utils/chatIdentity';
+// [2026-12-18] O-10：状态读写收敛到服务封装，不再裸调 window.electronAPI
+import { character as characterService, characterState as characterStateService } from '../../../services/characterChatService';
 import './StatePanel.css';
 
 interface StatePanelProps {
   /** 角色卡文件路径（characterCardId，可直接用于 character.getCharacterState） */
   characterCardId: string;
-  /** 角色卡名称（用于 chatId 计算，与消息存储同源） */
+  /** 角色卡名称（仅在缺少 characterCardId 时作为 chatId 兜底） */
   characterCardName: string;
 }
 
@@ -59,22 +63,25 @@ const TrendSparkline: React.FC<{ history: StateHistoryEntry[]; key: string; min:
 };
 
 const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardName }) => {
-  const chatId = characterCardName || characterCardId;
+  const chatId = useMemo(() => deriveChatId(characterCardId, characterCardName), [characterCardId, characterCardName]);
   const [defs, setDefs] = useState<CharacterStateDef[]>([]);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   const [loading, setLoading] = useState(true);
+  // [2026-12-18] O-09：滑块拖动期间的本地预览值（拖动结束 onAfterChange 才真正写 IPC）
+  const [dragValues, setDragValues] = useState<Record<string, number>>({});
 
   const loadAll = useCallback(async () => {
     if (!characterCardId) return;
     setLoading(true);
     try {
       // 1. 读取角色卡状态定义（旧卡回退内置好感度态，数组始终非空）
-      const stateDefs = await window.electronAPI.character.getCharacterState(characterCardId);
+      const stateDefs = await characterService.getCharacterState(characterCardId);
       const safeDefs = Array.isArray(stateDefs) && stateDefs.length > 0 ? stateDefs : [];
       setDefs(safeDefs);
       // 2. 读取 per-chatId 运行时状态（不存在回退默认值）
-      const state = await window.electronAPI.characterState.load(chatId, safeDefs);
+      const state = await characterStateService.load(chatId, safeDefs);
       setRuntime(state);
+      setDragValues({});
     } catch (err) {
       console.error('[StatePanel] 加载角色状态失败:', err);
       message.error('加载角色状态失败');
@@ -94,9 +101,9 @@ const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardN
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ chatId?: string }>).detail;
       if (detail?.chatId && detail.chatId !== chatId) return;
-      window.electronAPI.characterState
+      characterStateService
         .load(chatId, defs)
-        .then(setRuntime)
+        .then((next) => { setRuntime(next); setDragValues({}); })
         .catch((err) => console.warn('[StatePanel] 状态同步刷新失败:', err));
     };
     window.addEventListener(CHARACTER_STATE_UPDATED_EVENT, handler);
@@ -112,7 +119,7 @@ const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardN
     const next: RuntimeState = { ...runtime, values: nextValues };
     setRuntime(next); // 乐观更新
     try {
-      const saved = await window.electronAPI.characterState.save(next);
+      const saved = await characterStateService.save(next);
       setRuntime(saved);
     } catch (err) {
       console.error('[StatePanel] 保存状态失败:', err);
@@ -121,11 +128,29 @@ const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardN
     }
   }, [runtime, loadAll]);
 
+  // [2026-12-18] O-09：拖动中只更新本地预览，不调用 IPC；松手后提交一次
+  const handleSliderDrag = useCallback((def: CharacterStateDef, raw: number) => {
+    const scale = getScale(def);
+    const clamped = Math.max(scale.min, Math.min(scale.max, Math.round(raw)));
+    setDragValues((prev) => ({ ...prev, [def.key]: clamped }));
+  }, []);
+
+  const handleSliderCommit = useCallback((def: CharacterStateDef, raw: number) => {
+    setDragValues((prev) => {
+      if (!(def.key in prev)) return prev;
+      const next = { ...prev };
+      delete next[def.key];
+      return next;
+    });
+    void handleManualSet(def, raw);
+  }, [handleManualSet]);
+
   const handleReset = useCallback(async () => {
     if (!characterCardId) return;
     try {
-      const reset = await window.electronAPI.characterState.reset(chatId, defs);
+      const reset = await characterStateService.reset(chatId, defs);
       setRuntime(reset);
+      setDragValues({});
       message.success('已重置为角色卡默认值');
     } catch (err) {
       console.error('[StatePanel] 重置状态失败:', err);
@@ -175,7 +200,8 @@ const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardN
       </div>
       <div className="state-list">
         {defs.map(def => {
-          const value = runtime.values[def.key] ?? def.defaultValue;
+          // 拖动期间优先显示本地预览值（committed 值在松手提交后回写）
+          const value = dragValues[def.key] ?? runtime.values[def.key] ?? def.defaultValue;
           const scale = getScale(def);
           const stage = stageOf(value, def.stages, scale);
           const stageNo = stageIndex(value, scale);
@@ -203,7 +229,8 @@ const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardN
                   max={scale.max}
                   step={1}
                   value={value}
-                  onChange={(v) => handleManualSet(def, v)}
+                  onChange={(v) => handleSliderDrag(def, v)}
+                  onChangeComplete={(v) => handleSliderCommit(def, v)}
                   tooltip={{ formatter: (v) => String(v ?? 0) }}
                 />
                 <InputNumber

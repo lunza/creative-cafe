@@ -31,6 +31,8 @@ interface HumanStyleCalibrationModalProps {
   onClose: () => void;
   /** 关闭后刷新设置页状态 */
   onChanged?: () => void;
+  /** 内联模式：不渲染 Modal 外壳，直接把 Tabs 内容随父容器渲染（供「风格中心」页嵌入） */
+  inline?: boolean;
 }
 
 type CalibrationTab = 'analysis' | 'samples';
@@ -63,7 +65,10 @@ export default function HumanStyleCalibrationModal({
   initialTab,
   onClose,
   onChanged,
+  inline = false,
 }: HumanStyleCalibrationModalProps) {
+  // 内联模式视为始终打开（供嵌入页面直接展示内容）
+  const isOpen = inline || open;
   const [activeTab, setActiveTab] = useState<CalibrationTab>('analysis');
   // 提示词预览（含门槛信息）
   const [promptView, setPromptView] = useState<HumanStylePromptView | null>(null);
@@ -122,7 +127,7 @@ export default function HumanStyleCalibrationModal({
 
   // 打开时复位弹窗内状态并拉取提示词
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) return;
     setActiveTab(initialTab ?? 'analysis');
     setAnalyzeResult(null);
     setSummary('');
@@ -133,14 +138,14 @@ export default function HumanStyleCalibrationModal({
     setSamples(null);
     setSamplesPage(1);
     void refreshPrompt();
-  }, [open, initialTab, refreshPrompt]);
+  }, [isOpen, initialTab, refreshPrompt]);
 
   // 切到样本页且尚无缓存时加载第一页
   useEffect(() => {
-    if (open && activeTab === 'samples' && !samples && !samplesLoading) {
+    if (isOpen && activeTab === 'samples' && !samples && !samplesLoading) {
       void loadSamples(1);
     }
-  }, [open, activeTab, samples, samplesLoading, loadSamples]);
+  }, [isOpen, activeTab, samples, samplesLoading, loadSamples]);
 
   /** 复制「system + user」完整提示词（剪贴板失败回退 execCommand） */
   const handleCopy = useCallback(async () => {
@@ -442,6 +447,21 @@ export default function HumanStyleCalibrationModal({
     </Spin>
   );
 
+  const tabsElement = (
+    <Tabs
+      activeKey={activeTab}
+      onChange={key => setActiveTab(key as CalibrationTab)}
+      items={[
+        { key: 'analysis', label: '提示词与分析', children: renderAnalysisTab() },
+        { key: 'samples', label: '样本预览', children: renderSamplesTab() },
+      ]}
+    />
+  );
+
+  if (inline) {
+    return <div className="human-style-calibration-inline">{tabsElement}</div>;
+  }
+
   return (
     <Modal
       title="人类表达基线校准"
@@ -453,14 +473,7 @@ export default function HumanStyleCalibrationModal({
         <Button onClick={onClose}>关闭</Button>
       }
     >
-      <Tabs
-        activeKey={activeTab}
-        onChange={key => setActiveTab(key as CalibrationTab)}
-        items={[
-          { key: 'analysis', label: '提示词与分析', children: renderAnalysisTab() },
-          { key: 'samples', label: '样本预览', children: renderSamplesTab() },
-        ]}
-      />
+      {tabsElement}
     </Modal>
   );
 }

@@ -32,18 +32,14 @@
  * - `setTraits(string[])` 采用 MERGE 策略：保留已分类项不丢失，仅替换未分类项
  *
  * 【重点标记 - 全局分类字典迁移】Spec: fix-asset-trait-and-scene-defects / Task 4
- * - 自定义分类不再存储于角色卡 manifest 的 `customCategories` 字段，改为全局字典 `trait-categories.json`
+ * - 自定义分类存储于全局字典 `trait-categories.json`
  * - store 新增 `globalCategories: TraitCategory[]` state，由 `categoryDictionary.load()` IPC 填充
- * - 旧的 `customCategories` state 字段保留但永远为 `[]`，仅为兼容 `CharacterTraitManifestV2` 类型签名
- *   （saveTraits 写入 `customCategories: []`，不再更新此字段）
  * - `addCategory` / `updateCategory` / `deleteCategory` 旧同步 actions 已移除，改为
  *   `createCategory` / `renameCategory` / `deleteCategory` 异步 actions 调用 IPC 写入全局字典
- * - 主进程 `characterTraitService.loadTraitData` 在加载含 `customCategories` 的旧 manifest 时
- *   自动调用 `categoryDictionaryService.migrateFromManifest()` 合并到全局字典（一次性迁移）
  *
  * 参考：src/renderer/stores/expressionStore.ts（无 persist 的 IPC 适配 store 模式）
  *      src/shared/types/characterTrait.types.ts（v2 类型定义与系统分类常量）
- *      src/main/services/characterTraitService.ts（主进程持久化实现 + 旧 customCategories 迁移）
+ *      src/main/services/characterTraitService.ts（主进程持久化实现）
  *      src/main/services/categoryDictionaryService.ts（全局分类字典服务）
  *      src/main/ipc/handlers/characterTraitHandlers.ts（IPC handler）
  *      src/main/ipc/handlers/categoryDictionaryHandlers.ts（全局字典 IPC handler）
@@ -73,8 +69,6 @@ import type {
  * - `traits`：结构化特征项数组（v2），顺序代表用户优先级（前置特征优先级更高）
  * - `globalCategories`：全局自定义分类列表（Spec: fix-asset-trait-and-scene-defects / Task 4）
  *   由 `categoryDictionary.load()` IPC 填充，跨角色卡共享，是自定义分类的唯一读取源
- * - `customCategories`：【已废弃】永远为 `[]`，仅为兼容 `CharacterTraitManifestV2` 类型签名保留
- *   旧实现从 manifest 读取，现改为全局字典；saveTraits 写入 `[]`，不再更新此字段
  * - `combinations`：组合方案列表（命名快照，支持一键切换启用集合）
  * - `activeCombinationId`：当前激活的组合方案 ID（null 表示手动模式）
  * - `appearanceDescription`：角色外观描述（中文自然语言，AI 生成特征时自动提取，可手动编辑）
@@ -84,7 +78,6 @@ import type {
  * Actions 说明：
  * - `loadTraits`：异步，从主进程拉取完整 v2 数据 + 调用 `categoryDictionary.load()` 填充 globalCategories
  * - `saveTraits`：异步，乐观更新 + 失败回滚，将当前 store 全部 v2 state 持久化到主进程
- *   （customCategories 字段强制写 `[]`，不再作为读取源；自定义分类由全局字典独立持久化）
  * - `addTrait` / `removeTrait` / `updateTrait` / `setTraits`：同步，仅修改本地 state（不调 IPC），
  *   调用方需在合适时机调用 saveTraits 持久化
  * - `createCategory` / `renameCategory` / `deleteCategory`：异步分类 CRUD（Spec: fix-asset-trait-and-scene-defects / Task 4）
@@ -112,13 +105,6 @@ interface CharacterTraitState {
    * UI 拼装「全部分类」时应使用 `SYSTEM_TRAIT_CATEGORIES + globalCategories + UNCATEGORIZED_CATEGORY`。
    */
   globalCategories: TraitCategory[];
-  /**
-   * 【已废弃】永远为 `[]`，仅为兼容 `CharacterTraitManifestV2` 类型签名保留。
-   *
-   * 旧实现从角色卡 manifest 读取自定义分类，现改为全局字典（`globalCategories`）。
-   * saveTraits 写入 `[]`，不再更新此字段；UI 不应再读取此字段。
-   */
-  customCategories: TraitCategory[];
   /** 组合方案列表（命名启用集合快照） */
   combinations: TraitCombination[];
   /** 当前激活的组合方案 ID（null 表示手动模式） */
@@ -147,10 +133,8 @@ interface CharacterTraitState {
    *
    * Spec: fix-asset-trait-and-scene-defects / Task 4
    * - 调用 `window.electronAPI.characterTrait.loadData` 拉取完整 v2 manifest
-   *   （主进程 `characterTraitService.loadTraitData` 已在加载含 `customCategories` 的旧 manifest 时
-   *   自动调用 `categoryDictionaryService.migrateFromManifest()` 合并到全局字典，渲染进程无感知）
    * - 调用 `window.electronAPI.categoryDictionary.load()` 拉取全局分类字典，填充 `globalCategories`
-   * - 不再从 manifest 读取 `customCategories`（强制设为 `[]`，自定义分类的唯一读取源是 `globalCategories`）
+   * - 自定义分类的唯一读取源是 `globalCategories`
    * - 文件不存在时主进程返回空白 v2（traits=[] 等），本 store 透传空值
    * - 防御性兜底：loadData / categoryDictionary.load 返回值字段缺失时补默认
    * - 设置全部 v2 字段 + globalCategories + currentCharacterCardId
@@ -159,7 +143,7 @@ interface CharacterTraitState {
 
   /**
    * 保存当前 store 全部 v2 state 到主进程（乐观更新 + 失败回滚）。
-   * - 保存旧 v2 state 引用（traits / customCategories / combinations / activeCombinationId /
+   * - 保存旧 v2 state 引用（traits / combinations / activeCombinationId /
    *   appearanceDescription）
    * - `characterCardId` 可选：未传入时使用 `get().currentCharacterCardId`
    * - 若显式传入 appearanceDescription（含空串），先 set 更新 store.appearanceDescription 再保存；undefined 时使用 store 当前值
@@ -167,10 +151,7 @@ interface CharacterTraitState {
    * - 失败时回滚全部 v2 字段
    * - 返回 `{ success, error? }`
    *
-   * 【重点标记 - customCategories 不再写入】Spec: fix-asset-trait-and-scene-defects / Task 4
-   * - v2 manifest 构造时 `customCategories` 强制写 `[]`（不再从 store 读取，因 store 中此字段永远为 `[]`）
    * - 自定义分类由全局字典 `categoryDictionary.*` IPC 独立持久化，不依赖 saveTraits
-   * - 保留 `customCategories: []` 字段以兼容 `CharacterTraitManifestV2` 类型签名与旧文件读取
    *
    * 注：traits / combinations / activeCombinationId 已由各 action 修改完毕，
    *     saveTraits 仅负责持久化，不再接收 traits 参数（v1 旧签名已废弃）。
@@ -298,7 +279,7 @@ interface CharacterTraitState {
    * - 返回 `{ success, error?, category? }`（与 IPC 返回值一致，便于 UI 拿到新分类 id）
    *
    * 与旧 `addCategory` 同步 action 的差异：
-   * - 旧 action 仅修改本地 `customCategories` state，需调用方再调 `saveTraits` 持久化到 manifest
+   * - 分类操作直接走 `categoryDictionary.*` IPC 持久化到全局字典
    * - 新 action 直接通过 IPC 持久化到全局字典 `trait-categories.json`，跨角色卡共享
    */
   createCategory: (name: string) => Promise<{ success: boolean; error?: string; category?: TraitCategory }>;
@@ -344,7 +325,7 @@ interface CharacterTraitState {
    * - 返回 `{ success, error? }`
    *
    * 【重点标记 - 使用 globalCategories 校验】Spec: fix-asset-trait-and-scene-defects / Task 4
-   * - 目标分类存在性校验改为读取 `globalCategories`（不再读 `customCategories`）
+   * - 目标分类存在性校验读取 `globalCategories`
    * - 因 `globalCategories` 由全局字典填充，跨角色卡共享，移动目标范围与 UI 显示的分类列表一致
    */
   moveTrait: (traitId: string, targetCategoryId: string) => { success: boolean; error?: string };
@@ -433,9 +414,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
   // - globalCategories 由 categoryDictionary.load() IPC 填充，跨角色卡共享，是自定义分类的唯一读取源
   // - 初始值 []，loadTraits 完成后填充
   globalCategories: [],
-  // customCategories 已废弃：永远为 []，仅为兼容 CharacterTraitManifestV2 类型签名
-  // 旧实现从 manifest 读取，现改为全局字典；saveTraits 写入 []
-  customCategories: [],
   combinations: [],
   activeCombinationId: null,
   // 【Spec: optimize-trait-translation-and-temp-scheme】traitSnapshot 方案应用前的 traits 备份
@@ -461,8 +439,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
           loading: false,
           error: 'electronAPI.characterTrait.loadData 不可用',
           traits: [],
-          // customCategories 已废弃，永远为 []
-          customCategories: [],
           // globalCategories 兜底为 []（IPC 不可用时无分类可加载）
           globalCategories: [],
           combinations: [],
@@ -476,15 +452,11 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
       // 调用 loadData 一次性获取完整 v2 manifest（含 traits / combinations /
       // activeCombinationId / appearanceDescription）
       //
-      // 【重点标记 - 不再读取 manifest.customCategories】Spec: fix-asset-trait-and-scene-defects / Task 4
-      // - 主进程 loadTraitData 仍会返回 customCategories 字段（兼容旧文件），但本 store 不再使用它
-      // - 主进程加载含 customCategories 的旧 manifest 时已自动调用 migrateFromManifest 合并到全局字典
-      // - 自定义分类的唯一读取源改为下方 categoryDictionary.load() 返回的 globalCategories
+      // 自定义分类的唯一读取源为下方 categoryDictionary.load() 返回的 globalCategories
       const data = await window.electronAPI.characterTrait.loadData(characterCardId);
 
       // 防御性兜底：loadData 返回值字段缺失时补默认（主进程已兜底，此处二次防御）
       const safeTraits: CharacterTraitItem[] = Array.isArray(data?.traits) ? data.traits : [];
-      // customCategories 强制为 []（不再读取 manifest 的 customCategories 字段）
       const safeCombinations: TraitCombination[] = Array.isArray(data?.combinations)
         ? data.combinations
         : [];
@@ -526,8 +498,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
 
       set({
         traits: safeTraits,
-        // customCategories 已废弃，永远为 []
-        customCategories: [],
         globalCategories: safeGlobalCategories,
         combinations: safeCombinations,
         activeCombinationId: safeActiveCombinationId,
@@ -560,7 +530,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
 
       // 保存旧 v2 state 引用，用于失败回滚
       const prevTraits = state.traits;
-      const prevCustomCategories = state.customCategories;
       const prevCombinations = state.combinations;
       const prevActiveCombinationId = state.activeCombinationId;
       const prevDescription = state.appearanceDescription;
@@ -579,7 +548,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
         version: 2,
         appearanceDescription: descToSave,
         traits: state.traits,
-        customCategories: state.customCategories,
         combinations: state.combinations,
         activeCombinationId: state.activeCombinationId,
       };
@@ -593,7 +561,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
         // 失败回滚全部 v2 字段
         set({
           traits: prevTraits,
-          customCategories: prevCustomCategories,
           combinations: prevCombinations,
           activeCombinationId: prevActiveCombinationId,
           appearanceDescription: prevDescription,
@@ -1048,7 +1015,7 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
   moveTrait: (traitId: string, targetCategoryId: string) => {
     try {
       // 【重点标记 - 使用 globalCategories 校验】Spec: fix-asset-trait-and-scene-defects / Task 4
-      // - 目标分类存在性校验改为读取 `globalCategories`（不再读 `customCategories`）
+      // - 目标分类存在性校验读取 `globalCategories`
       // - 因 `globalCategories` 由全局字典填充，跨角色卡共享，移动目标范围与 UI 显示的分类列表一致
       const { traits, globalCategories } = get();
       const exists = traits.some((t) => t.id === traitId);
@@ -1321,8 +1288,6 @@ export const useCharacterTraitStore = create<CharacterTraitState>((set, get) => 
     set({
       currentCharacterCardId: null,
       traits: [],
-      // customCategories 已废弃，永远为 []
-      customCategories: [],
       // 【重点标记 - 重置 globalCategories】Spec: fix-asset-trait-and-scene-defects / Task 4
       // - 离开角色卡编辑界面时清空全局分类缓存，下次 loadTraits 重新拉取
       globalCategories: [],

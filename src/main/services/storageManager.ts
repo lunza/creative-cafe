@@ -14,11 +14,9 @@ import {
   StoragePermission,
   MODULE_PATH_MAP,
   MODULE_PREFIX_MAP,
-  LEGACY_KEY_TO_MODULE,
   DEDICATED_JSON_FILES,
   DEFAULT_PERMISSIONS,
   StorageResult,
-  Metadata,
   CURRENT_VERSION,
   STORAGE_DIRECTORIES,
   NAMING_RULES,
@@ -32,6 +30,9 @@ export class StorageManager {
   private logCallback?: (message: string, type: 'error' | 'warn' | 'info' | 'debug', context?: any) => void;
   private baseDataPath: string;
   private appDirPath: string;
+  // [2026-12-17] 性能治理：settings.json 元数据落盘节流（避免高频 set 每次整份读改写）
+  private lastMetaWriteAt = 0;
+  private static readonly META_WRITE_THROTTLE_MS = 5000;
 
   constructor(logCallback?: (message: string, type: 'error' | 'warn' | 'info' | 'debug', context?: any) => void) {
     this.stores = new Map();
@@ -39,9 +40,6 @@ export class StorageManager {
     this.logCallback = logCallback;
     this.initializeBaseDirectories();
     this.initializeStores();
-    // [2026-12-12] 一次性把 settings.json 里的大键（knowledgeBase）迁到独立文件。
-    // 迁移失败时保留原键，不影响启动；迁移成功后再读写都只碰独立小文件。
-    this.migrateDedicatedKeysFromSettingsFile();
   }
 
   /**
@@ -299,16 +297,6 @@ export class StorageManager {
       };
     }
 
-    // 首先检查是否是旧的存储键
-    const legacyMapping = LEGACY_KEY_TO_MODULE[key];
-    if (legacyMapping) {
-      return {
-        module: legacyMapping.module,
-        storeKey: key,
-        isSettingsFileKey: false
-      };
-    }
-
     // 检查是否是编辑器内容
     if (key.includes('markdown_content') || key.endsWith('_content')) {
       return {
@@ -493,13 +481,19 @@ export class StorageManager {
         settings = JSON.parse(raw);
       }
 
+      // [2026-12-17] 性能治理：写入 settings/version 时在同一次读改写中顺带更新 _lastUpdated，
+      // 避免 set() 后再单独调用 updateMetadata() 造成整份 settings.json 二次读改写
       if (key === 'settings') {
         // 将设置值合并到 settings.json 的顶层
-        settings = { ...settings, ...(value as Record<string, any>) };
+        settings = { ...settings, ...(value as Record<string, any>), _lastUpdated: new Date().toISOString() };
+        this.lastMetaWriteAt = Date.now();
       } else if (key === 'version') {
         settings._version = value as string;
+        settings._lastUpdated = new Date().toISOString();
+        this.lastMetaWriteAt = Date.now();
       } else if (key === 'lastUpdated') {
         settings._lastUpdated = value as string;
+        this.lastMetaWriteAt = Date.now();
       } else {
         settings[key] = value;
       }
@@ -560,116 +554,6 @@ export class StorageManager {
       this.log(`删除独立文件失败 - ${fileName}: ${error instanceof Error ? error.message : '未知错误'}`, 'error');
       return { success: false, error: error instanceof Error ? error.message : '未知错误' };
     }
-  }
-
-  /**
-   * [2026-12-12] 把 settings.json 里的大键迁到独立文件（幂等，启动时自动执行）。
-   *
-   * 背景：`knowledgeBase` 曾作为 settings.json 顶层键，条目内嵌 768 维向量，
-   * 可达 87MB；设置快照又复制整份设置，叠加后 settings.json 达 400MB+。
-   * 启动 setting:load 与每次设置保存都要整文件读写，导致应用整体卡死。
-   *
-   * 顺序：写独立文件 → 读回校验条目数 → 备份 settings.json → 删除原键与快照副本 → 原子写回。
-   * 任一步失败都保留原键，不影响数据安全。
-   */
-  private migrateDedicatedKeysFromSettingsFile(): void {
-    const settingsPath = path.join(this.baseDataPath, 'settings.json');
-    if (!fs.existsSync(settingsPath)) return;
-
-    let settings: Record<string, any>;
-    try {
-      const raw = fs.readFileSync(settingsPath, 'utf-8');
-      if (!raw.trim()) return;
-      settings = JSON.parse(raw);
-    } catch (error) {
-      // 文件损坏交由 readSettingsFile 的恢复流程处理，这里不介入
-      this.log(
-        `[迁移] 跳过独立文件迁移：settings.json 无法解析（${error instanceof Error ? error.message : '未知错误'}）`,
-        'warn'
-      );
-      return;
-    }
-    if (!settings || typeof settings !== 'object') return;
-
-    let changed = false;
-
-    for (const [key, fileName] of Object.entries(DEDICATED_JSON_FILES)) {
-      const value = settings[key];
-      if (value === undefined || value === null) continue;
-
-      try {
-        const targetPath = this.getDedicatedFilePath(fileName);
-        let payload: any = value;
-
-        // 目标文件已存在时做条目并集，避免覆盖更完整的既有数据
-        if (fs.existsSync(targetPath)) {
-          const existingRaw = fs.readFileSync(targetPath, 'utf-8').trim();
-          const existing = existingRaw ? JSON.parse(existingRaw) : null;
-          if (Array.isArray(existing) && Array.isArray(value)) {
-            const merged = new Map<string, any>();
-            for (const item of existing) merged.set(item?.id ?? JSON.stringify(item), item);
-            for (const item of value) {
-              const id = item?.id ?? JSON.stringify(item);
-              if (!merged.has(id)) merged.set(id, item);
-            }
-            payload = Array.from(merged.values());
-          }
-        }
-
-        atomicWriteJsonSync(targetPath, payload);
-
-        // 校验：写后读回，条目数不得少于待写入数量
-        const backRaw = fs.readFileSync(targetPath, 'utf-8').trim();
-        const back = backRaw ? JSON.parse(backRaw) : null;
-        if (Array.isArray(payload) && (!Array.isArray(back) || back.length < payload.length)) {
-          throw new Error(`读回校验失败：写入 ${payload.length} 条，读回 ${Array.isArray(back) ? back.length : 0} 条`);
-        }
-
-        delete settings[key];
-        changed = true;
-        this.log(`[迁移] ${key} 已迁移到 ${fileName}（${Array.isArray(payload) ? payload.length : 0} 条）`, 'info');
-      } catch (error) {
-        this.log(
-          `[迁移] ${key} 迁移失败，保留在 settings.json：${error instanceof Error ? error.message : '未知错误'}`,
-          'error'
-        );
-      }
-    }
-
-    // 设置快照 content 里的同名大键也一并清理，否则历史快照仍会把体积留在文件里
-    if (Array.isArray(settings.versions)) {
-      for (const version of settings.versions) {
-        const content = version?.content;
-        if (!content || typeof content !== 'object') continue;
-        for (const key of Object.keys(DEDICATED_JSON_FILES)) {
-          if (key in content) {
-            delete content[key];
-            changed = true;
-          }
-        }
-      }
-    }
-
-    if (!changed) return;
-
-    // 迁移前备份（便于回滚）
-    try {
-      const backupDir = path.join(this.baseDataPath, 'backups');
-      if (!fs.existsSync(backupDir)) {
-        fs.mkdirSync(backupDir, { recursive: true });
-      }
-      const backupPath = path.join(
-        backupDir,
-        `settings.json.bak-before-dedicated-split-${this.formatTimestamp(new Date())}.json`
-      );
-      fs.copyFileSync(settingsPath, backupPath);
-      this.log(`[迁移] 已备份 settings.json → ${backupPath}`, 'info');
-    } catch (error) {
-      this.log(`[迁移] 备份 settings.json 失败（继续迁移）：${error instanceof Error ? error.message : '未知错误'}`, 'warn');
-    }
-
-    atomicWriteJsonSync(settingsPath, settings);
-    this.log('[迁移] settings.json 已移除大键，体积恢复为常规设置', 'info');
   }
 
   /**
@@ -812,19 +696,19 @@ export class StorageManager {
    * 初始化元数据
    */
   initializeMetadata(): void {
-    const metadata: Metadata = {
-      version: CURRENT_VERSION,
-      lastUpdated: new Date().toISOString()
-    };
+    // 写入 version 时已在同一次读改写中同步 _lastUpdated，无需再单独写一次
     this.writeToSettingsFile('version', CURRENT_VERSION);
-    this.writeToSettingsFile('lastUpdated', metadata.lastUpdated);
   }
 
   /**
-   * 更新元数据
+   * 更新元数据（节流：高频 set 时不反复整份读改写 settings.json，最多每 5s 落盘一次）
    */
   private updateMetadata(): void {
-    this.writeToSettingsFile('lastUpdated', new Date().toISOString());
+    const now = Date.now();
+    if (now - this.lastMetaWriteAt < StorageManager.META_WRITE_THROTTLE_MS) {
+      return;
+    }
+    this.writeToSettingsFile('lastUpdated', new Date(now).toISOString());
   }
 
   /**

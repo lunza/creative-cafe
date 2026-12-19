@@ -14,19 +14,8 @@ export interface SystemCommandCallbacks {
 }
 
 let callbacksRef: SystemCommandCallbacks = {};
-
-export function setSystemCommandCallbacks(callbacks: SystemCommandCallbacks) {
-  callbacksRef = callbacks;
-}
-
 /** 所有系统指令名（不含 / 前缀） */
 const SYSTEM_COMMAND_NAMES = ['世界书', '角色卡', '编写', '审核', '帮助'] as const;
-
-/** 获取所有系统指令名列表 */
-export function getSystemCommandNames(): string[] {
-  return [...SYSTEM_COMMAND_NAMES];
-}
-
 /** 判断消息内容是否匹配系统指令 */
 export function isSystemCommand(content: string): boolean {
   if (!content.startsWith('/')) return false;

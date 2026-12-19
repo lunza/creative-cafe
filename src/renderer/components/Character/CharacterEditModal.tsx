@@ -15,6 +15,7 @@ import AssetManagerModal from './CharacterDialogueChat/AssetManagerModal';
 import CharacterStateConfigPanel, { AFFINITY_STATE_DEF } from './CharacterStateConfigPanel';
 import type { CharacterStateDef } from '@shared/characterState/types';
 import type { AIEngine } from '../../types/setting';
+import { useUIStore } from '../../stores/uiStore';
 
 /**
  * [2026-12-02] 「角色信息」「对话与指令」页签各字段的填写说明（标题旁小问号悬浮展示）。
@@ -745,8 +746,19 @@ const CharacterEditModal: React.FC<CharacterEditModalProps> = ({
                       borderTop: '1px solid rgba(255,255,255,0.08)',
                       display: 'flex',
                       justifyContent: 'flex-end',
+                      alignItems: 'center',
+                      gap: 8,
                     }}
                   >
+                    <Tooltip title="跳转到「质检中心」按角色卡单独运行审计（将离开当前编辑页，未保存的修改会丢失）">
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() => useUIStore.getState().setActiveTab('quality-center')}
+                      >
+                        在质检中心打开
+                      </Button>
+                    </Tooltip>
                     <Tooltip
                       title={
                         editingItem?.path

@@ -96,7 +96,7 @@ export interface CharacterStateDef {
 
 /** 运行时状态（per-chatId 持久化的当前数值快照） */
 export interface RuntimeState {
-  /** 对话会话标识（characterCardName || characterCardId，与消息存储 chatId 同源） */
+  /** 对话会话标识（deriveChatId(characterCardId)，与消息存储 chatId 同源） */
   chatId: string;
   /** 各状态当前值：{ [stateKey]: value }，value ∈ [-100, 100] */
   values: Record<string, number>;

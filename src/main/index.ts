@@ -4,8 +4,7 @@ import path from 'path';
 // 数据服务模块（./ipc 及其传递依赖）必须在 whenReady 内动态 import——模块级单例
 // （CategoryDictionaryService / ThumbnailService / storageManager 等）在构造时即锁定
 // userData 派生路径，若 setPath 晚于它们被 import，路径会分裂到旧 APPDATA 与新 appData 两处。
-import { getDataRoot, isDevRuntime } from './utils/appPath';
-import { migrateUserDataOnce } from './services/dataMigrationService';
+import { getDataRoot, isDevRuntime, getPortableRoot } from './utils/appPath';
 
 // [2026-11-10] 启动性能埋点：以主进程模块求值时刻为 0 点输出各阶段耗时。
 // 与渲染层 [perf] 日志同前缀，主进程会把渲染层的 [perf] 行转发到同一份日志里。
@@ -17,18 +16,12 @@ function mainPerf(name: string): void {
 }
 mainPerf('module-loaded');
 
-// ========== [Spec: migrate-user-data-to-project-root] dev 模式：一次性迁移 + userData 单点重定向 ==========
-// 必须在模块顶层执行（先于任何数据服务模块被 import）。迁移失败则回退旧目录，系统不中断。
-// [2026-10-24] 判定由 `!app.isPackaged` 改为 `isDevRuntime()`：Electron 33 在 `electron .`
-// 启动时 `app.isPackaged` 实测为 true，会让本段静默跳过 → 数据根落到空的 %APPDATA% → 资源加载不出来。
-if (isDevRuntime()) {
-  const mig = migrateUserDataOnce();
-  if (!mig.fallback) {
-    app.setPath('userData', getDataRoot());
-    console.log(`[App] userData redirected (dev): ${getDataRoot()}`);
-  } else {
-    console.warn(`[App] userData migration failed, keeping legacy APPDATA userData: ${mig.reason}`);
-  }
+// ========== dev 模式 / 便携绿色版：userData 单点重定向到可写数据根 ==========
+// 必须在模块顶层执行（先于任何数据服务模块被 import），否则模块级单例构造时会锁定旧路径。
+// 便携版（electron-builder portable）由 PORTABLE_EXECUTABLE_DIR 标识，数据落在 exe 同目录 appData。
+if (isDevRuntime() || getPortableRoot()) {
+  app.setPath('userData', getDataRoot());
+  console.log(`[App] userData redirected (${getPortableRoot() ? 'portable' : 'dev'}): ${getDataRoot()}`);
 }
 
 // ========== 全局异常处理器（防止未捕获的 Promise rejection / 同步异常导致主进程崩溃） ==========
@@ -61,10 +54,6 @@ let abortAllActiveRequests: () => void = () => {};
 let abortAllAIRequests: () => number = () => 0;
 let startLanApiServer: () => void = () => {};
 let stopLanApiServer: () => void = () => {};
-
-export function sendLogToRenderer(message: string, type: 'error' | 'warn' | 'info' | 'debug' = 'info') {
-  console.log(`[${type.toUpperCase()}] ${message}`);
-}
 
 /**
  * [2026-11-10] 创建窗口。loadContent=false 时只建窗（白底）不加载页面，
@@ -156,8 +145,8 @@ app.whenReady().then(async () => {
   // 而不是先盯着桌面等主进程把整条 IPC/服务依赖图加载完。页面内容在 IPC 就绪后立刻装入。
   createWindow(false);
   mainPerf('window-created-early');
-  // [Spec: migrate-user-data-to-project-root] 数据服务模块必须在此动态 import：
-  // setPath 已在模块顶层完成（先于一切数据服务 import），此时所有 userData 派生路径正确。
+  // 数据服务模块必须在此动态 import：setPath 已在模块顶层完成（先于一切数据服务 import），
+  // 此时所有 userData 派生路径正确。
   const [ipc, writingHandlers, aiHandlers, lanServer] = await Promise.all([
     import('./ipc'),
     import('./ipc/handlers/writingHandlers'),
@@ -169,6 +158,21 @@ app.whenReady().then(async () => {
   startLanApiServer = lanServer.startLanApiServer;
   stopLanApiServer = lanServer.stopLanApiServer;
   mainPerf('module-graph-imported');
+
+  // [2026-12-18] B-01：会话标识迁移（旧 chatId=角色名 → 角色卡 ID 哈希，杜绝同名角色串档）。
+  // 必须在 IPC 就绪前 await，避免渲染进程在迁移进行中读到旧键的记忆 / 状态。
+  try {
+    const { migrateChatIdentity } = await import('./services/chatIdentityMigration');
+    const mig = await migrateChatIdentity();
+    if (mig.migrated > 0 || mig.errors.length > 0) {
+      console.log(
+        `[App] ChatIdentity migration: scanned=${mig.scanned}, migrated=${mig.migrated}, skipped=${mig.skipped}, errors=${mig.errors.length}`
+      );
+      if (mig.errors.length > 0) console.warn('[App] ChatIdentity migration errors:', mig.errors.join('; '));
+    }
+  } catch (error) {
+    console.error('[App] ChatIdentity migration failed:', error);
+  }
 
   ipc.setupIpcHandlers();
   mainPerf('ipc-ready');
@@ -271,6 +275,13 @@ app.on('before-quit', (event) => {
     } catch (error) {
       console.error('[App] Failed to persist vector data before quit:', error);
     } finally {
+      // [2026-12-17] 退出前同步刷新异步缓冲的日志，避免尾部日志丢失
+      try {
+        const { flushAllLogsSync } = await import('./services/logger');
+        flushAllLogsSync();
+      } catch {
+        // 日志刷新失败不阻断退出
+      }
       hasPersisted = true;
       console.log('[App] Persist complete, quitting...');
       app.quit();

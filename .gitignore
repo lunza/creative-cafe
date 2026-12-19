@@ -10,26 +10,25 @@ node_modules/
 android-client/node_modules/
 android-client/.bundle/
 android-client/.metro-health-check*
+# 项目内自带 Python 运行时（绿色版随包分发，不入库）
+/.venv/
 
 # ---------- 2. 构建产物 ----------
 /dist/
 /build/
-/release/
 dist-ssr/
 *.apk
 *.tsbuildinfo
 
-# ---------- 3. 运行时数据区（活跃数据根，代码引用，禁止入库）----------
+# ---------- 3. 运行时数据区（唯一数据根 appData，禁止入库）----------
 /appData/
-/database/
-/models/
-/data/
-/knowledge_base/
 /settings/
-sillytavern-source/
 
-# ---------- 4. 运行日志 ----------
-/logs/
+# ---------- 3b. 历史参考资料（由原根目录迁入 docs/legacy）----------
+/docs/legacy/knowledge_base/
+/docs/legacy/sillytavern-source/
+
+# ---------- 4. 运行日志（已统一收口到 appData/logs）----------
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -45,7 +44,7 @@ lerna-debug.log*
 !.vscode/extensions.json
 .idea/
 
-# ---------- 6. 临时文件（运行时临时产物只准放 tmp/）----------
+# ---------- 6. 临时/运行时区（tmp/、.runtime/）----------
 /tmp/
 !tmp/.gitkeep
 .tmp-*
@@ -89,3 +88,6 @@ scripts/test-output/
 # 注意：yarn.lock / pnpm-lock.yaml 本项目不使用，忽略以防误提交
 yarn.lock
 pnpm-lock.yaml
+
+# ---------- 11. 升级脚本的本地改动备份（update.bat / update.sh 生成）----------
+/.backups/

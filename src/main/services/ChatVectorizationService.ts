@@ -243,7 +243,7 @@ export class ChatVectorizationService {
    *   - 内置 minScore 阈值过滤，避免低相似度片段污染上下文
    *   - 失败时返回空数组（不抛异常），保证对话主流程不被阻塞
    *
-   * @param chatId 会话标识（hooks.ts 传入 characterInfo.characterCardName || characterCardId，与 vectorizeChat 的 characterId 同源）
+   * @param chatId 会话标识（hooks.ts 传入 deriveChatId(characterCardId)，与叙事记忆 / 角色状态同源）
    * @param queryText 检索文本（一般为最近一条用户消息）
    * @param topK 返回条数上限，默认 3
    * @param minScore 相似度阈值，默认 0.6（spec 约定）

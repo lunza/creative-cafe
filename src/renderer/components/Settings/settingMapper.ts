@@ -59,6 +59,7 @@ export interface EngineFormValues {
   model_name?: string;
   model_series?: string;
   thinking_mode?: string;
+  reasoning_effort?: string;
   api_key_transmission?: string;
   agentModeOverride?: string;
   max_tokens?: unknown;
@@ -118,6 +119,8 @@ export function mapEngineFormValues(
       values.thinking_mode as Parameters<typeof resolveThinkingMode>[0],
       values.model_series
     ),
+    // [2026-12-18] 思考强度（仅 DeepSeek 本地/代理生效；缺省 auto）
+    reasoning_effort: (values.reasoning_effort as AIEngineSetting['reasoning_effort']) || 'auto',
     api_key_transmission: values.api_key_transmission || 'header',
     agentModeOverride: values.agentModeOverride || 'auto',
     max_tokens: toOptionalNumber(values.max_tokens) ?? DEFAULT_ENGINE_PARAMS.maxTokens,
@@ -224,6 +227,7 @@ export function buildEngineFormValuesFromSetting(setting: AppSetting): Record<st
     model_name: engine?.model_name || '',
     model_series: engine?.model_series,
     thinking_mode: engine?.thinking_mode || 'auto',
+    reasoning_effort: engine?.reasoning_effort || 'auto',
     api_key_transmission: engine?.api_key_transmission || 'header',
     agentModeOverride: engine?.agentModeOverride || 'auto',
     max_tokens:
@@ -275,6 +279,7 @@ export const MAIN_FORM_DIRTY_FIELDS: readonly string[] = [
   'model_name',
   'model_series',
   'thinking_mode',
+  'reasoning_effort',
   'api_key_transmission',
   'agentModeOverride',
   'max_tokens',

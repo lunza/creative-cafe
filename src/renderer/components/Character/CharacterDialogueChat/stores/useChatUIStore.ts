@@ -38,13 +38,7 @@ export interface ChatUIStoreState {
   polishFlashKey: number;
   incrementPolishFlashKey: () => void;
 
-  // ===== 表格整理瞬态（原 hook useState） =====
-  /** 记忆表格整理中（自动整理） */
-  isOrganizing: boolean;
-  setIsOrganizing: (organizing: boolean) => void;
-  /** 记忆表格整理中（手动整理按钮） */
-  manualOrganizing: boolean;
-  setManualOrganizing: (organizing: boolean) => void;
+  // [2026-12-18] D-09：记忆表格下线后的遗留整理态（isOrganizing / manualOrganizing）已移除
 
   // ===== AI 用户回复 / 润色瞬态（原 hook useState） =====
   isGeneratingUserReply: boolean;
@@ -95,8 +89,6 @@ const initialUIState = {
   isGeneratingImage: false,
   generatedReplyText: '',
   polishFlashKey: 0,
-  isOrganizing: false,
-  manualOrganizing: false,
   isGeneratingUserReply: false,
   isPolishingInput: false,
   isCompressing: false,
@@ -123,8 +115,6 @@ export const useChatUIStore = create<ChatUIStoreState>((set) => ({
   setIsGeneratingImage: (isGeneratingImage) => set({ isGeneratingImage }),
   setGeneratedReplyText: (generatedReplyText) => set({ generatedReplyText }),
   incrementPolishFlashKey: () => set((s) => ({ polishFlashKey: s.polishFlashKey + 1 })),
-  setIsOrganizing: (isOrganizing) => set({ isOrganizing }),
-  setManualOrganizing: (manualOrganizing) => set({ manualOrganizing }),
   setIsGeneratingUserReply: (isGeneratingUserReply) => set({ isGeneratingUserReply }),
   setIsPolishingInput: (isPolishingInput) => set({ isPolishingInput }),
   setIsCompressing: (isCompressing) => set({ isCompressing }),

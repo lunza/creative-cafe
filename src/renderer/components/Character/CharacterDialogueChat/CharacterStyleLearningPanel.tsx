@@ -5,7 +5,8 @@
  * 对话模式差异：学习素材是**当前对话历史中的 AI 回复**而非上传文本文件，
  * 产物按角色卡一份持久化（一角色一份最新风格档案，可覆盖重学）。
  *
- * 挂载位置：AssetManagerModal「风格学习」Tab（第 6 个 Tab）。
+ * 挂载位置：风格中心「对话风格」页签（唯一入口；素材管理弹窗不再重复提供）。
+ * 学习产物会被对话链路（桌面端 + LAN 移动端）注入 system prompt 生效。
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Spin, Tag, Empty, message, Popconfirm, Alert, Descriptions, Collapse } from 'antd';

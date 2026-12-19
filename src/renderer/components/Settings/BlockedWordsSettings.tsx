@@ -47,6 +47,7 @@ import {
   HUMAN_STYLE_MIN_SAMPLE_BUDGET_CHARS,
 } from '@shared/types/humanStyle';
 import HumanStyleCalibrationModal from './HumanStyleCalibrationModal';
+import { useUIStore } from '../../stores/uiStore';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -709,6 +710,7 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
             开始总结
           </Button>
           <Button onClick={() => openCalibration('samples')}>查看样本</Button>
+          <Button onClick={() => useUIStore.getState().setActiveTab('style-center')}>在风格中心打开</Button>
           <Popconfirm
             title="确认清除全部人类表达样本？"
             onConfirm={handleClearHumanStyleSamples}

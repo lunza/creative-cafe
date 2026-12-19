@@ -34,14 +34,6 @@ export interface RepositoryBackendEntry {
   source: string;
   sourceId: string;
 }
-
-/**
- * 反向索引条目：id → 所在的 sourceKey
- */
-export interface IdReverseIndexEntry {
-  sourceKey: string;
-}
-
 export type BackendFactory = (source: string, sourceId: string) => IVectorBackend & {
   initialize(options?: { source?: string; sourceId?: string }): Promise<void>;
   initialized: boolean;

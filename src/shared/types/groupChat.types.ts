@@ -65,11 +65,9 @@ export interface GroupChatRoleParams {
   responseHintChars?: number;
 }
 
-/** 分角色记忆表配置 */
+/** 群聊叙事记忆配置（全局 / 分角色共用；记忆表格已下线） */
 export interface GroupChatRoleMemory {
   enabled: boolean;
-  templateId?: string;
-  templateName?: string;
   autoOrganize: boolean;
   organizeMode: 'sync' | 'async';
 }
@@ -534,12 +532,6 @@ export function createDefaultTrpgConfig(): GroupChatTrpgConfig {
     rolePermissions: {},
   };
 }
-
-/** 判断席位是否为法官 */
-export function isJudgeRole(role: GroupChatRole | null | undefined): boolean {
-  return !!role && role.kind === 'judge';
-}
-
 /** 取会话中的法官席位（按 judgeRoleId 优先，其次 kind='judge'） */
 export function findJudgeRole(session: GroupChatSession): GroupChatRole | undefined {
   const judgeRoleId = session.config.trpg?.judgeRoleId;
@@ -595,9 +587,22 @@ export function groupChatStateId(sessionId: string, roleId: string): string {
   return `group:${sessionId}:${roleId}`;
 }
 
-/** 全局记忆表的隔离 chatId */
+/** 全局叙事记忆的隔离 chatId */
 export function groupChatGlobalMemoryId(sessionId: string): string {
   return `group:${sessionId}:global`;
+}
+
+/**
+ * 解析该角色本轮使用的群聊叙事记忆 chatId：
+ * 分角色记忆开启时优先用席位隔离 id，否则回落全局记忆；都关闭返回 null。
+ */
+export function resolveGroupChatMemoryId(
+  role: { id: string; memory?: GroupChatRoleMemory },
+  session: { id: string; config: { memory?: GroupChatRoleMemory } }
+): string | null {
+  if (role.memory?.enabled) return groupChatStateId(session.id, role.id);
+  if (session.config.memory?.enabled) return groupChatGlobalMemoryId(session.id);
+  return null;
 }
 
 // ==================== 旧会话归一化（schema v1 → v2 迁移） ====================

@@ -23,6 +23,7 @@ import { fetchChatCompletionAggregated } from './ai/chatCompletionStream';
 import { createLogger } from './logger';
 // [2026-11-29] 端点 URL 单一真源：修复「地址已含 /v1 时拼成 /v1/v1/chat/completions → 404」
 import { buildChatCompletionsUrl } from '../../shared/utils/apiUrl';
+import { resolveReasoningEffort } from '../../shared/modelParameterPresets';
 
 // ai-service 日志：记录每一次 AI 引擎请求的完整入参/出参/精简统计。
 // 与 ai-handler（ai:request 代理路径）日志格式统一，便于对照排查参数/管线问题。
@@ -51,13 +52,6 @@ export interface CallOptions {
   maxRetries?: number;
   abortSignal?: AbortSignal;
 }
-
-export interface ChatResponse {
-  content: string;
-  model: string;
-  finishReason?: string;
-}
-
 export interface StreamResponse {
   content: string;
   generationTime: number;
@@ -97,17 +91,6 @@ export interface ToolDefinition {
     parameters?: Record<string, any>;
   };
 }
-
-/**
- * 模型能力探测请求配置（供 probeVisionCapability / probeToolCallingCapability / probeAllCapabilities 使用）
- */
-export interface ProbeConfig {
-  baseUrl: string;
-  apiKey: string;
-  apiKeyTransmission: string;
-  modelName: string;
-}
-
 // Re-export 以保持向后兼容（其他模块从 AIService 导入 StreamChunkCallback 仍可工作）
 export type { StreamChunkCallback } from './ai/SSEStreamParser';
 
@@ -271,6 +254,18 @@ export class AIService {
       ...(requestBody.chat_template_kwargs as Record<string, unknown> | undefined),
       enable_thinking: wantsThinking,
     };
+    // [2026-12-18] 思考强度：DeepSeek V4 模板仅在 reasoning_effort=high/max 时注入长思考指令
+    if (wantsThinking === true) {
+      const reasoningEffort = resolveReasoningEffort(
+        config.model,
+        config.baseUrl,
+        config.reasoningEffort,
+        config.modelSeries
+      );
+      if (reasoningEffort) {
+        requestBody.reasoning_effort = reasoningEffort;
+      }
+    }
   }
 
   /**

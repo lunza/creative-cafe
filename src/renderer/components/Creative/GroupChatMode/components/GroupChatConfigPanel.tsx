@@ -36,11 +36,6 @@ import { useGroupChatUIStore, type GroupChatConfigTab } from '../stores/useGroup
 
 const { TextArea } = Input;
 
-interface TemplateOption {
-  id: string;
-  name: string;
-}
-
 interface KnowledgeOption {
   id: string;
   title: string;
@@ -194,31 +189,21 @@ export const GroupChatConfigPanel: React.FC<GroupChatConfigPanelProps> = ({ sess
     });
   };
 
-  const [templates, setTemplates] = useState<TemplateOption[]>([]);
   const [knowledgeOptions, setKnowledgeOptions] = useState<KnowledgeOption[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const [templateList, knowledgeResult] = await Promise.all([
-          window.electronAPI.memory.getAllTemplates(),
-          window.electronAPI.knowledge.list({}, 1, 200),
-        ]);
+        const knowledgeResult = await window.electronAPI.knowledge.list({}, 1, 200);
         if (cancelled) return;
-        setTemplates(
-          (Array.isArray(templateList) ? templateList : []).map((item: any) => ({
-            id: String(item.id || item.templateId || ''),
-            name: String(item.name || item.id || '未命名模板'),
-          }))
-        );
         setKnowledgeOptions(
           (knowledgeResult.success && Array.isArray(knowledgeResult.items) ? knowledgeResult.items : []).map(
             (item: any) => ({ id: String(item.id), title: String(item.title || item.fileName || item.id) })
           )
         );
       } catch (error) {
-        console.warn('[group-chat] 加载模板/知识库列表失败:', error);
+        console.warn('[group-chat] 加载知识库列表失败:', error);
       }
     })();
     return () => {
@@ -663,7 +648,7 @@ export const GroupChatConfigPanel: React.FC<GroupChatConfigPanelProps> = ({ sess
 
       {configTab === 'memory' && (
         <>
-          <Section title="全局记忆表" hint="所有角色共享；关闭时不注入">
+          <Section title="全局叙事记忆" hint="所有角色共享；关闭时不注入。开启后每轮回复会写入 <memoryEdit> 叙事记忆。">
             <Field label="启用">
               <Switch
                 checked={session.config.memory.enabled}
@@ -676,34 +661,12 @@ export const GroupChatConfigPanel: React.FC<GroupChatConfigPanelProps> = ({ sess
                 }
               />
             </Field>
-            <Field label="模板">
-              <Select
-                allowClear
-                placeholder="选择记忆表格模板"
-                value={session.config.memory.templateId}
-                options={templates.map((template) => ({ value: template.id, label: template.name }))}
-                onChange={(value) =>
-                  updateConfig((current) => ({
-                    ...current,
-                    config: {
-                      ...current.config,
-                      memory: {
-                        ...current.config.memory,
-                        templateId: value,
-                        templateName: templates.find((template) => template.id === value)?.name,
-                      },
-                    },
-                    updatedAt: Date.now(),
-                  }))
-                }
-              />
-            </Field>
             <Field label="chatId">
               <Input value={groupChatGlobalMemoryId(session.id)} readOnly />
             </Field>
           </Section>
 
-          <Section title="分角色记忆表" hint="按席位隔离，不与其他角色串用">
+          <Section title="分角色叙事记忆" hint="按席位隔离，不与其他角色串用；开启后优先于全局记忆">
             {session.cast.map((role) => (
               <div key={role.id} className="gc-memory-role">
                 <div className="gc-memory-role-head">
@@ -715,18 +678,7 @@ export const GroupChatConfigPanel: React.FC<GroupChatConfigPanelProps> = ({ sess
                   />
                 </div>
                 {role.memory.enabled && (
-                  <Select
-                    allowClear
-                    placeholder="选择该角色的记忆模板"
-                    value={role.memory.templateId}
-                    options={templates.map((template) => ({ value: template.id, label: template.name }))}
-                    onChange={(value) =>
-                      patchRole(role.id, (current) => ({
-                        ...current,
-                        memory: { ...current.memory, templateId: value },
-                      }))
-                    }
-                  />
+                  <Input value={groupChatStateId(session.id, role.id)} readOnly />
                 )}
               </div>
             ))}

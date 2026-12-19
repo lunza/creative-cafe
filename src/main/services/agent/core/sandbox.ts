@@ -82,20 +82,6 @@ export interface ToolPermission {
   database?: boolean;
   subprocess?: boolean;
 }
-
-/**
- * 默认权限：全部禁用（最小权限原则）。
- *
- * 工具需显式声明所需权限，未声明的权限默认不可用。
- * 内置工具（如 searchWorldbook）通过 database:true 访问 SQLite。
- */
-export const DEFAULT_PERMISSION: ToolPermission = {
-  filesystem: false,
-  network: false,
-  database: false,
-  subprocess: false,
-};
-
 // ==================== 沙盒执行 ====================
 
 /**
@@ -219,7 +205,7 @@ function defaultLog(
  *  - 失败文本说明下一步该试什么，不 dead-end
  *  - 不暴露内部堆栈（安全 + 模型不需要）
  */
-export function formatToolError(error: AgentError): string {
+function formatToolError(error: AgentError): string {
   const reason = error.category === 'timeout'
     ? '工具执行超时。请尝试更简单的参数，或拆分为多个小步骤。'
     : error.category === 'validation'

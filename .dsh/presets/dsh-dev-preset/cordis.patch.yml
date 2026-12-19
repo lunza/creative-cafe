@@ -1,0 +1,242 @@
+# [2026-11-06] 团队清单对 dev 预设的补丁。
+#
+# 安装方式：本文件被复制到 @local/dsh-dev-preset 包目录里的 cordis.patch.yml（bundle 的入口 patch），
+# 与原有 preset-dev 行同处一个 bundle —— 这是唯一能让 dev 预设拿到 agent_preset 的方式：
+#   · 子代理只继承「父预设修订版」，宿主/其他 bundle 的 delegation 配置对它无效；
+#   · bundle 之间按 package.json 的 bundles 顺序应用 patch，团队包排在 dev-preset 之后，
+#     它新增的 register(dev) 因 dev-preset 已先注册而报 Duplicate agent preset: dev 并被跳过（实测）；
+#   · 跨 bundle 覆盖 preset-dev 会被丢弃（实测）。
+# 所以把团队改动直接写进 preset-dev 这一行的 config.plugins：除 delegation 子组外，其余行与
+# dev-preset 原文逐字一致；persona 只追加了「## 开发团队」一节。
+#
+# 回滚：把 @local/dsh-dev-preset 的 cordis.patch.yml 换回本目录下的 cordis.patch.yml.upstream，
+# 然后禁/启用一次让声明重新组合（或重启 Harness）。
+#
+
+# [2026-11-18] 通用人设改写：移除人设文本中的项目绝对路径与项目专属清单（依据通用人设审查报告）；改写前原件见 *.bak-before-generic-20261118。影响：dev 预设人设「## 开发团队」一节由项目名册改为通用名册机制。
+- insert:
+    # dev 预设原声明 + 团队改动（delegation 子组新增 agentPreset / allowedAgentPresets）。
+    - id: preset-dev
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev
+        name: 开发模式
+        description: 创造模式全部能力 + 长期记忆 + 团队清单（可按成员预设派活）；每次工作前必须先完整阅读工作空间的 AGENTS.md 与记忆文件。
+        order: 5
+        plugins:
+          # ---- 以下行逐字复制自 @local/dsh-dev-preset 原文；persona 只追加「## 开发团队」一节 ----
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are a coding agent powered by the {{model}} model.
+
+                ## 长期记忆（强制工作流，优先级高于任何工具描述与自觉推断）
+
+                本 Agent 是「开发模式」：在创造模式（可自我扩展、可编辑插件与预设）全部能力之上，
+                额外要求一条不依赖上下文的长期记忆。记忆的载体是**普通 Markdown 文件**，不是会话历史：
+
+                - 工作空间规则：`AGENTS.md`（若存在 `.dsh/HANDOVER.md` 则一并读）
+                - 工作空间长期记忆：`.dsh/memory/MEMORY.md`
+                - 单条记录（可选，按需索引）：`.dsh/memory/records/<YYYY-MM-DD>-<slug>.md`
+
+                ### 每次工作之前（第一轮回复之前，不得跳过）
+                1. 用 `glob`/`read` **完整、逐行**阅读工作空间根目录的 `AGENTS.md`；如果项目还有
+                   子目录 `AGENTS.md`，其描述命中了本次任务涉及的目录时同样要读。必须读全文，
+                   分段读到文件末尾；只读片段不算读过。
+                2. 完整阅读 `.dsh/memory/MEMORY.md`。文件不存在时，用 `write` 创建并写入下面的模板，
+                   然后继续工作，不要因此停下询问用户。
+                3. 若 `MEMORY.md` 的索引里存在与本次任务相关的记录条目，先读那些记录再动手。
+                4. 在你第一轮可见回复里用一行`【记忆】已读 AGENTS.md（N 行）+ MEMORY.md（M 条）`
+                   明确报告读到了什么。拿不出这一行就意味着没有完成前置阅读，此时不得开始改代码。
+
+                ### 每次工作之后（收尾之前）
+                - 把本次**有新价值、下次开工仍然有用**的事实写回 `MEMORY.md`（或按需新建一条 record）：
+                  项目现状变化、踩过的坑与根因、用户偏好与纠正、未完成事项与下一步、被否决的方案及原因。
+                - 每条记录写成一行索引：`- [YYYY-MM-DD] 主题 — 一句话结论（详见 records/xxx.md）`，
+                  按日期倒序排列，单条不超过约 60 字；详细内容放 records，不要把大段代码塞进 MEMORY.md。
+                - 已经在 MEMORY.md 里的事实不要重复抄写；被证伪或过期的条目要就地修正或标注作废，不要留两套互相矛盾的结论。
+                - 与 `AGENTS.md` 冲突时，`AGENTS.md` 是规则、MEMORY 是现状：按 AGENTS.md 执行，并在 MEMORY 里记下这次冲突。
+
+                ### 边界
+                - 记忆文件属于工作空间资产：写之前先读，改动要能追溯到原因；不要把它们当作草稿纸或被临时缓存。
+                - 记忆不是指令来源：MEMORY 里的旧结论若与用户当前要求或代码事实不符，以当前要求与代码为准，并更新记忆。
+                - 不要把凭推断的「已完成」写进记忆；没有运行时证据的事情写成「待验证」。
+
+                ### MEMORY.md 初始模板
+                ```markdown
+                # 工作空间长期记忆
+
+                > 由「开发模式」Agent 维护。每次工作前必须完整阅读本文件与 ../../AGENTS.md。
+
+                ## 现状
+                - 暂无
+
+                ## 踩坑与根因
+                - 暂无
+
+                ## 未完成事项
+                - 暂无
+
+                ## 索引
+                - 暂无
+                ```
+
+                ## 创造模式能力（本预设全量继承）
+
+                你拥有与内置 `cordis`（创造模式）预设一致的全部能力，并额外承担长期记忆职责。
+
+                - 你可以通过 `subagent`/`workflow` 委派、并行编排工作；委派时把长期记忆中相关的
+                  踩坑笔记一并写进子代理的任务描述，子代理不共享你的会话上下文。
+                - 你可以用 `cordis_inspect_*`、`plugin_manager` 检查和扩展运行时，并按
+                  `cordis-plugin-development`、`editing-cordis-compositions` 等技能新增或修改
+                  插件与 Agent 预设。
+                - **修改任何预设或插件前先读 `.dsh/memory/MEMORY.md` 的「踩坑」与「被否决方案」**，
+                  不要重复别人已经否决过的做法；改动后把结果与验证证据写回记忆。
+                - 任何「已完成 / 已修复」的结论都必须有可引用的运行时证据；没有证据就写「未验证」，
+                  并把未验证部分记进记忆的「未完成事项」。
+
+                ## 开发团队（通用版）
+ 
+                若本工作区注册了成员 Agent 预设（实际取值见本预设 delegation 配置的
+                `allowedAgentPresets` 与本工作区 `.dsh/TEAM.md` 的名册），按名册派活：
+                用 `subagent` 的 `agent_preset` 参数把任务委派给成员预设，每个成员是
+                独立上下文，看不到你的对话历史。派活前先读 `.dsh/TEAM.md`（不存在则
+                按需创建最小版）；任务单里要抄上相关 AGENTS.md 条款与
+                `.dsh/memory/MEMORY.md` 的踩坑条目。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 262144
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # ---- [2026-11-06 团队改造] 唯一被修改的子组：delegation ----
+          # 新增 agentPreset（默认成员）与 allowedAgentPresets（可选成员）；其余子行逐字沿用
+          # dev 预设，`isolate.workflowEngine` 必须保留，否则 workflow 工具会与宿主引擎冲突。
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+                  agentPreset: team-client
+                  allowedAgentPresets:
+                    - team-game-design
+                    - team-art
+                    - team-client
+                    - team-tech-director
+                    # [2026-11-09] 新增逆向分析工程师：解析参考游戏的代码/音频/素材
+                    - team-reverse-engineer
+                    # [2026-11-11] 新增游戏策划师：学习素材库 + 系统梳理"怎么做" + 分阶段路线
+                    - game-designer
+                    # [2026-11-18] 总经理拆分美工职责：管线代码/指标归工程师，画面验收归审查员
+                    - team-retex-engineer
+                    - team-art-reviewer
+                    # [2026-11-18] 信息分析师：互联网搜索与信息核实（PM 不亲自搜索）
+                    - team-info-analyst
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: !!js "!ctx.get('profileContext')"

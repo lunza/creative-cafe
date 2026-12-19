@@ -131,30 +131,3 @@ export function createDedupeCache(options: DedupeCacheOptions): DedupeCache {
   };
 }
 
-// ==================== 进程级全局缓存（防热路径重复加载） ====================
-
-/**
- * 进程级全局单例缓存注册表。
- * 防止同一 symbol 对应的 DedupeCache 在模块多次加载时被重复创建。
- * 注：ES2020 WeakMap 不支持 symbol 键，改用 Map（symbol 通常为 Symbol.for() 全局符号，数量有限，无内存泄漏风险）。
- */
-const globalDedupeRegistry = new Map<symbol, DedupeCache>();
-
-/**
- * 获取进程全局 DedupeCache 单例。
- * 同一 symbol 始终返回同一实例（热路径防重复创建）。
- *
- * @param key 全局唯一标识（用 Symbol.for() 创建跨模块共享的 symbol）
- * @param options 首次创建时的配置（已存在则忽略）
- */
-export function resolveGlobalDedupeCache(
-  key: symbol,
-  options: DedupeCacheOptions
-): DedupeCache {
-  let instance = globalDedupeRegistry.get(key);
-  if (!instance) {
-    instance = createDedupeCache(options);
-    globalDedupeRegistry.set(key, instance);
-  }
-  return instance;
-}

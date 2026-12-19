@@ -2,10 +2,7 @@ import { ipcMain } from 'electron';
 import { chatStorageService, ChatMessage, TestChatData } from '../../services/ChatStorageService';
 import { chatVectorizationService } from '../../services/ChatVectorizationService';
 import { chatVersionService } from '../../services/ChatVersionService';
-import { tableSnapshotService } from '../../services/TableSnapshotService';
 import { versionLinkerService } from '../../services/VersionLinkerService';
-// Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格快照读改道 SQLite
-import { memoryTableStore } from '../../services/memory/MemoryTableStore';
 import type { CharacterTraitItem } from '../../../shared/types/characterTrait.types';
 // [2026-10-29] Spec: build-human-style-sample-calibration / Task 6（对话保存时采集人类表达样本）
 import { humanStyleService } from '../../services/humanStyle/humanStyleService';
@@ -57,25 +54,10 @@ async function saveCharacterTestChat(
   });
 
   // 【Spec: enhance-conversation-image-auditability / Task 1】
-  // 创建联动版本：复用 createVersion 已生成的聊天版本文件，仅创建表格快照并写入版本索引。
-  // Spec: add-state-version-rollback-and-tag-effect-abstraction / Task 7 —— 表格快照读改道 SQLite
+  // 创建联动版本：复用 createVersion 已生成的聊天版本文件，写入版本索引。
   try {
-    let tableData: any;
-    const loadedTable = memoryTableStore.load(characterCardName);
-    if (loadedTable) {
-      tableData = {
-        sheets: loadedTable.sheets || [],
-        headers: loadedTable.headers || {},
-        data: loadedTable.data || {},
-      };
-    } else {
-      // 表格不存在（新对话尚未创建表格），跳过表格快照数据
-      tableData = undefined;
-    }
-
     await versionLinkerService.createLinkedVersion(characterCardName, {
       messages,
-      tableData,
       triggerType: 'auto',
       source: 'system',
       description: 'Auto-saved linked version',
@@ -237,18 +219,5 @@ export function registerCharacterChatHandlers(): void {
 
   ipcMain.handle('chatVersion:verifyConsistency', async (_event, characterCardName: string) => {
     return await versionLinkerService.verifyConsistency(characterCardName);
-  });
-
-  ipcMain.handle('chatVersion:getTableSnapshot', async (_event, characterCardName: string, versionLinkId: string) => {
-    const linked = await versionLinkerService.getLinkedVersion(characterCardName, versionLinkId);
-    return linked.tableSnapshot;
-  });
-
-  ipcMain.handle('chatVersion:getTableSnapshots', async (_event, characterCardName: string) => {
-    return await tableSnapshotService.getSnapshots(characterCardName);
-  });
-
-  ipcMain.handle('chatVersion:getSnapshotContent', async (_event, filePath: string) => {
-    return await tableSnapshotService.getSnapshotContent(filePath);
   });
 }

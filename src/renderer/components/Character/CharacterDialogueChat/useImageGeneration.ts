@@ -5,10 +5,10 @@
  * 及其配套：generationId 幂等保护（H5）、traitPromptProgress 订阅（H4 unsubscribe 模式）、
  * 阶段耗时统计（M2）、首次/重新生成入口。tsx 退化为纯编排层（M1 验收：单文件 < 400 行）。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { message } from 'antd';
 import { CharacterInfo, ChatMessage, ImageHistoryItem } from './CharacterDialogueChat.types';
-import { buildAssetPromptTemplate, EMOTION_PROMPT_MAP } from './PromptBuilder';
+import { EMOTION_PROMPT_MAP } from './PromptBuilder';
 import { buildSdOptionsFromConfig } from './buildSdOptions';
 import { trackPhaseEnter, trackPhaseFinish } from './imagePhaseTracker';
 import { useCharacterTraitStore } from '../../../stores/characterTraitStore';
@@ -26,11 +26,12 @@ import {
   ai as aiService,
   sd as sdService,
   asset as assetService,
-  type TraitPromptPhase,
+  file as fileService,
 } from '../../../services/characterChatService';
 // 【Phase 3 / L2 - conversation-mode-optimization-report】共享工具：特征去重 + Base64 图片处理
 import { dedupeTraitsByText, mergeTraitsUnique } from '@shared/utils/traitDedup';
 import { toPngDataUrl } from '@shared/utils/imageUtils';
+import { truncateConversationContext } from '@shared/utils/conversationContext';
 import { loadSdWebuiConfig } from '@shared/utils/sdConfigLoader';
 import { enqueueSdRequest } from '@shared/utils/sdRequestQueue';
 // [2026-10-23] Qwen-Image 2.1 自然语言路径（Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75）
@@ -38,12 +39,17 @@ import { enqueueSdRequest } from '@shared/utils/sdRequestQueue';
 // 不复用任何标签拼装规则（NFR-3）。
 import { isNaturalLanguageEngine, normalizeImageEngine, type ImageEngineType } from './imageEngine';
 import {
-  buildQwenAssetPrompt,
-  buildQwenNegativePrompt,
-  buildQwenConversationScene,
-} from './qwenPromptBuilder';
+  buildConversationPrompts,
+  SDXL_DEFAULT_NEGATIVE_PROMPT,
+  type ConversationPromptsInput,
+} from './conversationImagePrompt';
+import { useTraitPromptProgressSubscription } from './useTraitPromptProgressSubscription';
 // [2026-10-24] 角色个性提取（与素材弹窗共用同一实现，切换角色卡自动生效）
 import { extractPersonaCues } from './qwenPersonaCues';
+
+// 【P1-3 拆分】提示词构建已迁至 conversationImagePrompt.ts；此处再导出保持公共 API 不变
+export { buildConversationPrompts, SDXL_DEFAULT_NEGATIVE_PROMPT };
+export type { ConversationPromptsInput };
 
 interface UseImageGenerationDeps {
   characterInfo: CharacterInfo;
@@ -51,80 +57,6 @@ interface UseImageGenerationDeps {
   stateWithVersionInfo: { messages: ChatMessage[] };
   characterConfig: any;
   updateImageAttachment: (messageId: string, updater: (prev: any) => any) => Promise<void>;
-}
-
-export interface ConversationPromptsInput {
-  // [2026-11-13] 扩为四值（Spec: integrate-minimax-h3-and-anima-image-models Task 4.3）：
-  // 分支判断走 isNaturalLanguageEngine（Qwen ∪ MiniMax 共用自然语言构建），sdxl/anima 走标签模板
-  engine: ImageEngineType;
-  characterName?: string;
-  /**
-   * 角色特征。
-   *
-   * [2026-10-23] 新增可选 `categoryId`：Qwen 路径需要按分类分段
-   * （衣物/饰品/动作/表情/背景分别成句，外观类在启用参考图时整体忽略）。
-   * 不传也不会丢内容 —— `groupQwenTraits` 会把无分类项归入外观组兜底。
-   */
-  traits: Array<{ text: string; weight?: number; categoryId?: string }>;
-  /** [2026-10-23] 角色外观描述（自然语言原文）；Qwen 路径优先使用它而非逐条翻译标签 */
-  appearanceDescription?: string;
-  emotionKey?: string;
-  conversationContext: string;
-  /** LLM 改写出的画面描述；空串表示降级 */
-  rewrittenScene?: string;
-  /**
-   * [2026-10-24] 角色个性 / 气质短语（来自角色卡的 personality / 正文，≤90 字）。
-   *
-   * 对话内自动出图走的是 `general` 场景，此前完全不携带角色性格，
-   * 出图只是「某个长相的人在说话」。现在与素材弹窗共用 `extractPersonaCues` 的结果，
-   * 由 `buildQwenAssetPrompt` 作为最后一句注入。空串/未传时构建器整段省略。
-   */
-  personaClause?: string;
-  sdNegativePrompt?: string;
-  customNegativePrompt?: string;
-}
-
-/** SDXL 默认负面提示词（与改造前逐字一致，AC-8） */
-export const SDXL_DEFAULT_NEGATIVE_PROMPT =
-  'deformed, ugly, bad_anatomy, bad_hands, missing_fingers, extra_digits, low_quality, worst_quality, normal_quality, jpeg_artifacts, blurry, watermark';
-
-/**
- * [2026-10-23] 按引擎构建对话出图的正/负提示词（纯函数，便于单测）。
- *
- * Spec: qwen-image-2-1-qwen-image-2-1-ui-qwen-image-2-1-0973fa75（Task 8 / AC-5 / NFR-3）
- * - sdxl：沿用 general 标签模板（含 {traits} 占位符，由主进程替换）+ SDXL 默认负面 tag 串。
- *   行为与改造前完全相同。
- * - qwen：完整中文描述（意图 + 外貌 + 情绪 + 情境），负面为中文否定句。
- *   两条路径互不共享构建函数，避免「标签换皮」。
- */
-export function buildConversationPrompts(input: ConversationPromptsInput): {
-  prompt: string;
-  negativePrompt: string;
-} {
-  if (!isNaturalLanguageEngine(input.engine)) {
-    return {
-      prompt: buildAssetPromptTemplate('general', undefined),
-      negativePrompt: input.sdNegativePrompt || SDXL_DEFAULT_NEGATIVE_PROMPT,
-    };
-  }
-  return {
-    prompt: buildQwenAssetPrompt('general', {
-      characterName: input.characterName,
-      traits: input.traits,
-      // [2026-10-23] 优先使用外观描述（自然语言），标签仅作补充
-      appearanceDescription: input.appearanceDescription,
-      emotionKey: input.emotionKey,
-      // [2026-10-24] 角色个性注入（与素材弹窗同一提取器，换角色卡自动生效）
-      personaClause: input.personaClause,
-      extraDescription: buildQwenConversationScene({
-        conversationContext: input.conversationContext,
-        emotionKey: input.emotionKey,
-        characterName: input.characterName || '',
-        rewrittenScene: input.rewrittenScene,
-      }),
-    }),
-    negativePrompt: buildQwenNegativePrompt(undefined, input.customNegativePrompt),
-  };
 }
 
 export function useImageGeneration({
@@ -163,10 +95,11 @@ export function useImageGeneration({
     // 防止并发/迟到的生成请求互相覆盖 isGeneratingImage / generatingMessageIdRef（S3）。
     const generationId = ++imageGenerationIdRef.current;
     setIsGeneratingImage(true);
-    // [2026-10-23] 引擎在流程最开始读取一次：本次生成的后续所有分支都以它为准，
-    // 避免「读到一半设置被改」导致同一张图前后走两套提示词范式。
-    // [2026-11-13] 直存四值引擎（历史快照与横幅记录真实引擎名）；范式分支走 isNaturalLanguageEngine
-    const engineAtStart = normalizeImageEngine((await loadSdWebuiConfig()).modelType);
+    // [2026-10-23] 配置在流程最开始读取一次形成快照：本次生成的状态探测、提示词范式与
+    // SD options（含 modelType/模型名/采样参数）全部使用同一快照，避免中途切换引擎/配置
+    // 导致同一张图前后走两套提示词范式或引擎错配。
+    const sdConfigSnapshot = await loadSdWebuiConfig();
+    const engineAtStart = normalizeImageEngine(sdConfigSnapshot.modelType);
     setImageEngine(engineAtStart);
 
     // 获取父消息和情绪快照（Spec: Task 9.6 情绪继承 — 生成时 imageAttachment.emotion = 父消息.emotion || 'default'）
@@ -211,9 +144,11 @@ export function useImageGeneration({
       // === 阶段 1: 标签生成（phase 已是 tag-generating，IPC 事件会推送 tag-auditing）===
       // 1. 构建对话上下文 prompt
       const currentMessages = stateWithVersionInfo.messages.filter(m => m.status === 'sent');
-      const conversationContext = currentMessages
-        .map(m => `${m.role === 'user' ? '用户' : characterInfo.characterCardName}: ${m.content}`)
-        .join('\n\n');
+      const conversationContext = truncateConversationContext(
+        currentMessages
+          .map(m => `${m.role === 'user' ? '用户' : characterInfo.characterCardName}: ${m.content}`)
+          .join('\n\n'),
+      );
 
       if (!conversationContext.trim()) {
         message.warning('对话上下文为空，无法生成图片');
@@ -512,9 +447,8 @@ export function useImageGeneration({
       await updateImageAttachment(messageId, (prev) => prev ? { ...prev, phase: 'image-generating' } : prev);
       trackPhaseEnter('image-generating'); // 【Phase 2 / M2】进入图片生成阶段计时
 
-      // 6. 加载 SD 配置
-      // 【Phase 3 / L3 - conversation-mode-optimization-report】改用 shared/utils/sdConfigLoader
-      const sdConfig = await loadSdWebuiConfig();
+      // 6. 使用流程开始时读取的 SD 配置快照（不再二次读取，避免中途切换配置造成错配）
+      const sdConfig = sdConfigSnapshot;
 
       const endpoint = sdConfig.endpoint || '';
       if (!endpoint) {
@@ -616,7 +550,7 @@ export function useImageGeneration({
       let avatarDataUri = '';
       if (engineSupportsReferences && refPrefs.enabled && refPrefs.useAvatar && characterInfo.avatarPath) {
         try {
-          const read = await window.electronAPI.file.readAsBase64(characterInfo.avatarPath);
+          const read = await fileService.readAsBase64(characterInfo.avatarPath);
           if (read?.success && read.data) avatarDataUri = read.data;
         } catch (e) {
           console.warn('[executeImageGeneration] 读取角色卡图片失败，参考图将不含角色卡图片:', e);
@@ -681,8 +615,9 @@ export function useImageGeneration({
         const dataUrl = toPngDataUrl(sdResult.imageBase64);
 
         // 保存图片到磁盘（复用原 addImageMessage 中的 asset:save 逻辑，Spec: fix-conversation-image-generation-bugs / Bug 4）
-        const assetId = `conv_${Date.now()}`;
-        let savedAssetId = assetId;
+        // [2026-12-17] assetId 加随机后缀避免同毫秒/并发碰撞；保存失败不再把整条 dataURL 写入聊天记录
+        const assetId = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        const savedAssetId = assetId;
         try {
           const saveResult = await assetService.save({
             characterCardId: characterInfo.characterCardId,
@@ -691,11 +626,16 @@ export function useImageGeneration({
             imageBase64: dataUrl,
           });
           if (!saveResult?.success) {
-            // 保存失败，回退用 dataUrl 作为 assetId（仅当前会话可用，无法持久化历史）
-            savedAssetId = dataUrl;
+            throw new Error(saveResult?.error || '保存素材失败');
           }
         } catch (e) {
-          savedAssetId = dataUrl;
+          const msg = e instanceof Error ? e.message : String(e);
+          console.error('[executeImageGeneration] 保存生成图片失败:', e);
+          await updateImageAttachment(messageId, (prev) => prev ? {
+            ...prev, status: 'error', phase: 'error', errorMessage: `图片保存失败：${msg}`
+          } : prev);
+          message.error(`图片保存失败：${msg}`);
+          return;
         }
 
         // 更新 imageAttachment：追加 history，更新 currentIndex 和 currentAssetId，status='idle'（Task 9.3 / 9.4）
@@ -786,38 +726,8 @@ export function useImageGeneration({
     await executeImageGeneration(messageId, true);
   }, [isGeneratingImage, executeImageGeneration]);
 
-  // 订阅 AI 标签提示词生成阶段进度事件（Spec: enhance-conversation-image-bubble / Task 9.7）
-  // 主进程在 generateTraitPrompts 期间推送 phase 变更（tag-generating → tag-auditing），
-  // 渲染进程据此更新对应消息 imageAttachment.phase，驱动占位区域阶段进度条切换。
-  // 【Phase 1 / H4】标准订阅模式：preload 的 onTraitPromptProgress 返回 unsubscribe 函数
-  // （精确 removeListener），cleanup 中直接调用。
-  // 【Phase 2 / M8】phase 更新 200ms 节流（trailing）：窗口内仅保留最新 phase。
-  useEffect(() => {
-    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingPhase: TraitPromptPhase | null = null;
-    const unsubscribe = aiService.subscribeTraitPromptProgress((data) => {
-      const msgId = generatingMessageIdRef.current;
-      if (!msgId || !data.phase) return;
-      pendingPhase = data.phase;
-      if (throttleTimer) return;
-      throttleTimer = setTimeout(() => {
-        throttleTimer = null;
-        const phase = pendingPhase; // 闭包内用 const 捕获，保证收窄类型
-        pendingPhase = null;
-        if (phase) {
-          updateImageAttachment(msgId, (prev) => prev ? { ...prev, phase } : prev);
-          trackPhaseEnter(phase); // 【Phase 2 / M2】阶段切换计时
-        }
-      }, 200);
-    });
-    return () => {
-      unsubscribe();
-      if (throttleTimer) {
-        clearTimeout(throttleTimer);
-        throttleTimer = null;
-      }
-    };
-  }, [updateImageAttachment]);
+  // 订阅 AI 标签提示词生成阶段进度事件（【P1-3】拆至 useTraitPromptProgressSubscription.ts）
+  useTraitPromptProgressSubscription(generatingMessageIdRef, updateImageAttachment);
 
   return {
     isGeneratingImage,

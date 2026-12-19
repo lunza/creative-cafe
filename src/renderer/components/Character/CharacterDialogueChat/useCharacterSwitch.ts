@@ -2,6 +2,8 @@ import { useCallback } from 'react';
 import { message } from 'antd';
 import { useLogStore } from '../../../stores/logStore';
 import { CharacterInfo } from './CharacterDialogueChat.types';
+// [2026-12-18] O-10：角色卡读取 / 头像 base64 走服务封装
+import { character as characterService, file as fileService } from '../../../services/characterChatService';
 
 interface Character {
   name: string;
@@ -26,7 +28,7 @@ export function useCharacterSwitch() {
   const switchCharacter = useCallback(async (character: Character): Promise<SwitchCharacterResult | null> => {
     addLog(`[CharacterSwitch] 切换角色卡: ${character.name}`);
     try {
-      const content = await window.electronAPI.character.read(character.path);
+      const content = await characterService.read(character.path);
       const characterName = content.data?.name || character.name;
       const characterCardContent = content.data?.description || '';
 
@@ -50,7 +52,7 @@ export function useCharacterSwitch() {
       const isImageFile = character.path.endsWith('.png') || character.path.endsWith('.jpg') || character.path.endsWith('.jpeg') || character.path.endsWith('.webp');
       if (isImageFile) {
         try {
-          const result = await window.electronAPI.file.readAsBase64(character.path);
+          const result = await fileService.readAsBase64(character.path);
           if (result?.success && result.data) {
             avatarPath = result.data;
           }

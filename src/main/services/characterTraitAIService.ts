@@ -17,7 +17,7 @@
  *
  * 与 characterTraitService 的关系：
  *  - 本服务只负责「生成」特征 tag，不负责持久化
- *  - 持久化由 characterTraitService.saveTraits 负责，前端拿到 traits 后自行调用
+ *  - 持久化由 characterTraitService.saveTraitData 负责，前端拿到 traits 后自行调用
  *  - 解耦使本服务可独立测试与复用（例如未来可接入批量生成）
  *
  * 错误处理约定（SubTask 12.4）：

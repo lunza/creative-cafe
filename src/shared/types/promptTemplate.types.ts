@@ -6,6 +6,7 @@ export type PromptModuleId =
   | 'character-card.generate'
   | 'character-card.translate'
   | 'character-card.polish'
+  | 'character-card.assistant'
   | 'world-book.translate'
   | 'world-book.polish-keyword'
   | 'world-book.polish-comment'
@@ -24,7 +25,6 @@ export type PromptModuleId =
   | 'world-book.generate-from-characters'
   | 'creative-chat.dialogue'
   | 'creative-chat.continuation'
-  | 'creative-chat.async-table-instructions'
   | 'creative-chat.context-regions';
 
 // Variable definition within a prompt template

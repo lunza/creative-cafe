@@ -282,19 +282,14 @@ export class DocumentProcessorService {
         for (const entry of registryEntries) {
           console.log(`[DocumentProcessorService] deleteDocument: deleting from sourceType=${entry.sourceType}, sourceId=${entry.sourceId}`);
 
-          // 【重点标记·bug修复】删除前缀必须与**实际写入时的 id 格式**一致。
-          // 知识库文档分块的 id 是 `kb_doc:{documentId}:{index}`（见 KnowledgeBaseDocumentService
-          // 的 `kb_doc:${docId}:${i}`），而原实现用 `doc:${sourceId}:` —— 前缀完全不匹配，
-          // 一条向量都删不掉；remainingCount 恒 > 0，注册表条目也被保留，用户看到"删不掉"。
-          // 现按来源类型分别构造正确前缀，并同时清理 `doc:` 旧格式（历史遗留）。
+          // 删除前缀必须与实际写入时的 id 格式一致：
+          // 知识库文档分块 id 为 `kb_doc:{documentId}:{index}`，世界书为 `wb_{vectorFileId}_`。
           const prefixes: string[] = [];
           if (entry.sourceType === 'worldbook') {
             prefixes.push(`wb_${entry.vectorFileId}_`);
           } else {
-            // 知识库：kb_doc:{docId}: 为主；doc:{docId}: 兼容早期写入格式
             const docId = entry.sourceId;
             prefixes.push(`kb_doc:${docId}:`);
-            prefixes.push(`doc:${docId}:`);
           }
 
           for (const prefix of prefixes) {
@@ -307,8 +302,7 @@ export class DocumentProcessorService {
           }
           
           // Step 2.5: 更新注册表中的向量计数并清理文件
-          const remainingCount = await vectorStoreService.countByPrefix(`kb_doc:${entry.sourceId}:`)
-            + await vectorStoreService.countByPrefix(`doc:${entry.sourceId}:`);
+          const remainingCount = await vectorStoreService.countByPrefix(`kb_doc:${entry.sourceId}:`);
           if (remainingCount === 0) {
             console.log(`[DocumentProcessorService] deleteDocument: removing registry entry ${entry.id} and deleting vecstore files`);
             
@@ -333,8 +327,7 @@ export class DocumentProcessorService {
       } else {
         // 注册表中没有条目，回退到全局删除
         console.log(`[DocumentProcessorService] deleteDocument: no registry entries, falling back to global delete`);
-        // 尝试两种前缀
-        const deleted1 = await vectorStoreService.deleteByPrefix(`doc:${docId}:`);
+        const deleted1 = await vectorStoreService.deleteByPrefix(`kb_doc:${docId}:`);
         const deleted2 = await vectorStoreService.deleteByPrefix(`wb_${docId}_`);
         totalDeleted = deleted1 + deleted2;
         console.log(`[DocumentProcessorService] deleteDocument: deleted ${totalDeleted} vectors from all stores`);

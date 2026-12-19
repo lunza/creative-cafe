@@ -73,7 +73,7 @@ export { AIConfigProvider, aiConfigProvider } from './ai/AIConfigProvider';
  *
  * SubTask 9.6: organizeTable 内 `chapter.status = 'organized' as any` 已在
  *   TableOrganizeService 中改为不可变更新 + ChapterStatus.ORGANIZED。
- * SubTask 9.7: 跨层依赖（tableTemplateService / tableEditParser / addLog）
+ * SubTask 9.7: 跨层依赖（writingTemplateRegistry / tableEditParser / addLog）
  *   已隔离到 TableOrganizeService / TableEditCommandExecutor 内部，
  *   Facade 不再直接 import 这三者。剩余迁移至 Task 13 统一处理。
  */

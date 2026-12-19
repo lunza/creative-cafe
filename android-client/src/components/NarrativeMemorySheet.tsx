@@ -113,7 +113,7 @@ export function NarrativeMemorySheet({ visible, onDismiss, baseUrl, characterId 
 
             {data?.memoryMode && data.memoryMode !== 'narrative' && (
               <RNText style={styles.modeHint}>
-                当前记忆模式为「{data.memoryMode === 'table' ? '记忆表格' : '关闭'}」，叙事记忆不再更新；可在电脑端角色配置中切换为「叙事记忆」。
+                当前记忆模式为「关闭」，叙事记忆不再更新；可在电脑端角色配置中切换为「叙事记忆」。
               </RNText>
             )}
 

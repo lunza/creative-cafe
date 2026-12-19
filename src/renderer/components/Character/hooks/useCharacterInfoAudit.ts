@@ -72,8 +72,13 @@ export interface UseCharacterInfoAuditOptions {
   characterName?: string;
   /** 当前「角色信息」字段（每次渲染同步到 ref，供 start/apply 读取最新值） */
   fields: AuditFields;
-  /** 应用建议：只写回表单字段 */
-  onApply: (next: AuditFields) => void;
+  /** 应用建议：写回表单字段（或由宿主页持久化；可返回 Promise 让状态等到写入完成） */
+  onApply: (next: AuditFields) => void | Promise<void>;
+  /**
+   * [2026-12-16] 应用成功提示的后缀。默认提示编辑弹窗「记得点击保存」；
+   * 质检中心直接写回角色卡时传空串，避免误导。
+   */
+  applySuccessSuffix?: string;
   addLog?: (msg: string, level?: 'info' | 'error' | 'warn' | 'debug') => void;
 }
 
@@ -109,13 +114,8 @@ const PHASE_LABEL: Record<AuditProgress['phase'], string> = {
   done: '完成',
   cancelled: '已取消',
 };
-
-export function getAuditPhaseLabel(phase: AuditProgress['phase']): string {
-  return PHASE_LABEL[phase] || phase;
-}
-
 export function useCharacterInfoAudit(options: UseCharacterInfoAuditOptions): CharacterInfoAuditController {
-  const { characterCardId, characterName, fields, onApply, addLog } = options;
+  const { characterCardId, characterName, fields, onApply, addLog, applySuccessSuffix = '（记得点击保存）' } = options;
 
   const [isOpen, setIsOpen] = useState(false);
   const [stage, setStage] = useState<AuditStage>('idle');
@@ -240,6 +240,9 @@ export function useCharacterInfoAudit(options: UseCharacterInfoAuditOptions): Ch
   }, []);
 
   const close = useCallback(() => {
+    // [2026-12-16] 清空当前 runId，避免关闭/切换角色后旧任务的进度事件继续污染状态
+    runIdRef.current = null;
+    setRunId(null);
     setIsOpen(false);
     resetState();
   }, [resetState]);
@@ -335,7 +338,7 @@ export function useCharacterInfoAudit(options: UseCharacterInfoAuditOptions): Ch
     }
 
     setStage('applying');
-    onApply(after);
+    await onApply(after);
 
     const decisionPayload = suggestions
       .filter((s) => decisions[s.id] && decisions[s.id].status !== 'pending')
@@ -374,8 +377,8 @@ export function useCharacterInfoAudit(options: UseCharacterInfoAuditOptions): Ch
       );
       message.success(
         strategy === 'ai-merge'
-          ? `已由 AI 融合 ${accepted.length} 条建议到角色信息（记得点击保存）`
-          : `已应用 ${accepted.length} 条建议到角色信息（记得点击保存）`,
+          ? `已由 AI 融合 ${accepted.length} 条建议到角色信息${applySuccessSuffix}`
+          : `已应用 ${accepted.length} 条建议到角色信息${applySuccessSuffix}`,
       );
     } catch (err) {
       console.error('[CharacterInfoAudit] logApply failed:', err);
@@ -383,7 +386,7 @@ export function useCharacterInfoAudit(options: UseCharacterInfoAuditOptions): Ch
       setLogWarning('审计日志写入失败，本次操作不可回溯');
       setStage('done');
     }
-  }, [acceptedCount, suggestions, decisions, onApply, addLog, characterCardId, characterName]);
+  }, [acceptedCount, suggestions, decisions, onApply, addLog, characterCardId, characterName, applySuccessSuffix]);
 
   return {
     isOpen,

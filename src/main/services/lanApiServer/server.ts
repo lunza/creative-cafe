@@ -21,8 +21,41 @@ import { characterService } from '../characterService';
 import { characterFavoritesService } from '../characterFavoritesService';
 import { expressionService } from '../expressionService';
 import { chatStorageService } from '../ChatStorageService';
+import { deriveChatId } from '../../../shared/utils/chatIdentity';
 import { getStorageService } from '../storageService';
 import { runDialogueTurn } from './dialogue';
+import { initFirstRound } from './firstRound';
+import {
+  getStateSnapshot,
+  applyManualState,
+  resetState,
+  generateUserReply,
+  polishInput,
+  exportChatContent,
+} from './extras';
+import {
+  getChatTokenUsage,
+  compressChatContext,
+  editChatMessage,
+  listChatVersions,
+  createChatSnapshot,
+  restoreChatVersion,
+  deleteChatVersion,
+  runDialogueQualityCheck,
+  getDialogueQualityHistory,
+  clearDialogueQualityHistory,
+  fixDialogueQualityIssue,
+  getCharacterStyle,
+  learnCharacterStyle,
+  deleteCharacterStyle,
+  getCharacterAssetsInfo,
+} from './advanced';
+import {
+  buildSelfDrivePrompt,
+  normalizeSelfDriveHours,
+} from '../../../renderer/components/Character/CharacterDialogueChat/selfDrivePrompts';
+import { getCharacterStateService } from '../characterStateService';
+import { AFFINITY_STATE_DEF } from '../../../shared/characterState/presets';
 import { listPersonaRecords, findPersonaById } from './personas';
 import {
   CardValidationError,
@@ -37,7 +70,6 @@ import {
   writeWorldBookRelations,
 } from './characterWrite';
 import { worldBookService } from '../worldBookService';
-import { chatLogService } from '../memory/chatLogService';
 import { generateConversationImage, readConversationAssetPng } from './imageGeneration';
 import { vectorRegistryService } from '../VectorRegistryService';
 import {
@@ -256,18 +288,56 @@ async function handleGetChatHistory(res: http.ServerResponse, characterId: strin
     return;
   }
   const saved = await chatStorageService.getTestChat(filePath, filePath);
-  let messages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
+  const messages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
 
-  // 无历史且角色卡有 first_mes：合成问候消息（与桌面端首次打开行为一致；不持久化，
-  // 首轮对话保存时由 dialogue 管线一并写入）
-  if (messages.length === 0) {
-    const card = await characterService.readCharacter(filePath);
-    const firstMes = card?.data?.first_mes;
-    if (firstMes && String(firstMes).trim()) {
-      messages = [{ id: 'greeting', role: 'assistant', content: String(firstMes), timestamp: Date.now() }];
+  // [2026-12-19 v2.5.0] 对齐桌面端首轮流程：空对话不再临时合成 first_mes 问候，
+  // 改由 POST /api/chats/:id/first-round（选择人设 → 初始化状态 → 正式写入开场白）。
+  sendJson(res, 200, {
+    messages,
+    updatedAt: saved?.updatedAt,
+    needsFirstRoundInit: messages.length === 0,
+  });
+}
+
+/** 把 AI 消息正文压成一句摘要（剥离 think / HTML / Markdown 标记，截断 40 字） */
+function summarizeMessageForRecent(content: string): string {
+  const body = String(content || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[`*#>\-_~]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!body) return '（暂无内容）';
+  return body.length > 40 ? `${body.slice(0, 40)}…` : body;
+}
+
+/**
+ * GET /api/chats/:id/summary
+ * 最近会话摘要（列表页"继续上次对话"用）：只返回最后一条 AI 消息摘要与更新时间，
+ * 避免移动端把聊天内容持久化到本地（[2026-12-18] B-02）。
+ */
+async function handleGetChatSummary(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const messages = Array.isArray(saved?.messages) ? saved!.messages : [];
+  let lastAssistant = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'assistant' && String(m.content || '').trim()) {
+      lastAssistant = String(m.content);
+      break;
     }
   }
-  sendJson(res, 200, { messages, updatedAt: saved?.updatedAt });
+  sendJson(res, 200, {
+    success: true,
+    summary: summarizeMessageForRecent(lastAssistant),
+    updatedAt: saved?.updatedAt ?? 0,
+  });
 }
 
 async function handleClearChat(res: http.ServerResponse, characterId: string): Promise<void> {
@@ -278,25 +348,488 @@ async function handleClearChat(res: http.ServerResponse, characterId: string): P
   }
 
   // [2026-12-07] 清空对话需同步清空对话范围记忆（用户报障：记忆表格没有跟随清空）。
-  // 必须在删除聊天文件前读取 characterCardName（记忆 chatId 与桌面端同源）。
+  // [2026-12-18] B-01：chatId 与桌面端同源 —— 由角色卡 id（filePath）派生，不再依赖角色显示名。
   const savedChat = await chatStorageService.getTestChat(filePath, filePath);
-  const chatId = savedChat?.characterCardName
-    || (await characterService.readCharacter(filePath))?.data?.name
-    || characterId;
+  const chatId = deriveChatId(savedChat?.characterCardId || filePath, savedChat?.characterCardName);
 
   await chatStorageService.deleteTestChat(filePath, filePath);
 
-  let memoryCleared: { tableCleared: boolean; narrativeCleared: boolean; errors: string[] } | null = null;
+  let memoryCleared: { narrativeCleared: boolean; errors: string[] } | null = null;
   try {
     memoryCleared = clearConversationMemory(chatId);
     console.log(
-      `[LanApi] Clear chat memory: chatId=${chatId}, table=${memoryCleared.tableCleared}, narrative=${memoryCleared.narrativeCleared}`
+      `[LanApi] Clear chat memory: chatId=${chatId}, narrative=${memoryCleared.narrativeCleared}`
     );
   } catch (error) {
     console.warn('[LanApi] 清空对话记忆失败（忽略，不阻断清空）:', error);
   }
 
-  sendJson(res, 200, { success: true, ...(memoryCleared ? { memoryCleared } : {}) });
+  // [2026-12-19 v2.5.0] 对齐桌面端 clearChat：清空后同步把角色状态重置为角色卡默认值，
+  // 随后由首轮初始化（选人设）重新匹配/写入初始数值。
+  let stateReset = false;
+  try {
+    const cardDefs = await characterService.getCharacterState(filePath);
+    const resetDefs = Array.isArray(cardDefs) && cardDefs.length > 0 ? cardDefs : [AFFINITY_STATE_DEF];
+    await getCharacterStateService().reset(chatId, resetDefs);
+    stateReset = true;
+  } catch (error) {
+    console.warn('[LanApi] 清空对话重置角色状态失败（忽略，不阻断清空）:', error);
+  }
+
+  sendJson(res, 200, {
+    success: true,
+    stateReset,
+    needsFirstRoundInit: true,
+    ...(memoryCleared ? { memoryCleared } : {}),
+  });
+}
+
+/**
+ * POST /api/chats/:id/first-round（[2026-12-19 v2.5.0] 移动端首轮初始化，对齐桌面端）
+ *
+ * 请求体：{ personaId?: string | null }（null = 通用设定）
+ * 动作：写回所选人设 → AI 定义初始值（出厂默认时）→ 人设匹配 → 状态落库 → first_mes/AI 开场白落库 + 开场记忆。
+ */
+async function handleFirstRoundInit(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+    return;
+  }
+  const personaId = typeof body?.personaId === 'string' && body.personaId.trim() ? body.personaId.trim() : null;
+  try {
+    const result = await initFirstRound(filePath, personaId);
+    console.log(
+      `[LanApi] 首轮初始化: character=${characterId}, persona=${personaId ?? 'generic'}, kind=${result.kind}, source=${result.greetingSource}, warnings=${result.warnings.length}`
+    );
+    sendJson(res, 200, result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error('[LanApi] 首轮初始化失败:', message);
+    sendError(res, 500, { code: 'FIRST_ROUND_FAILED', message });
+  }
+}
+
+// ==================== [2026-12-19 v2.6.0] 移动端对话模式对齐桌面端：状态 / 代写 / 润色 / 导出 ====================
+
+async function handleGetState(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await getStateSnapshot(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'STATE_READ_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handlePutState(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    return sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+  }
+  try {
+    const snapshot = await applyManualState(filePath, body?.values);
+    console.log(`[LanApi] 角色状态手动调整: character=${characterId}, values=${JSON.stringify(snapshot.runtime.values)}`);
+    sendJson(res, 200, snapshot);
+  } catch (error) {
+    sendError(res, 500, { code: 'STATE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleResetState(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await resetState(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'STATE_RESET_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleUserReply(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    return sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+  }
+  try {
+    const result = await generateUserReply(filePath, { instruction: body?.instruction, person: body?.person });
+    sendJson(res, 200, { success: true, ...result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn('[LanApi] AI 代写失败:', message);
+    sendError(res, 500, { code: 'USER_REPLY_FAILED', message });
+  }
+}
+
+async function handlePolish(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    return sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+  }
+  try {
+    const result = await polishInput(filePath, { text: body?.text, person: body?.person });
+    sendJson(res, 200, { success: true, ...result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn('[LanApi] 润色失败:', message);
+    sendError(res, 500, { code: 'POLISH_FAILED', message });
+  }
+}
+
+async function handleExportChat(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const format = url.searchParams.get('format') === 'json' ? 'json' : 'md';
+    sendJson(res, 200, await exportChatContent(filePath, format));
+  } catch (error) {
+    sendError(res, 500, { code: 'EXPORT_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+// ==================== [2026-12-19 v2.7.0] 全量对齐桌面端对话模式：续写 / 自驱 / Token / 压缩 / 编辑 / 版本 / 质检 / 风格 / 素材 ====================
+
+async function handleContinueChat(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch { /* 空 body 按默认处理 */ }
+  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const messages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
+  const requestedId = typeof body?.messageId === 'string' ? body.messageId : '';
+  const target = requestedId
+    ? messages.find(m => m?.id === requestedId)
+    : [...messages].reverse().find(m => m?.role === 'assistant');
+  if (!target) return sendError(res, 400, { code: 'NO_ASSISTANT_MESSAGE', message: '没有可续写的角色回复' });
+  if (target.role !== 'assistant') return sendError(res, 400, { code: 'NOT_ASSISTANT_MESSAGE', message: '仅支持续写角色回复' });
+
+  initSse(res);
+  const aborted = () => res.destroyed || !res.writable;
+  const heartbeat = setInterval(() => {
+    if (aborted()) { clearInterval(heartbeat); return; }
+    res.write(': ping\n\n');
+  }, 15000);
+  const stopController = new AbortController();
+  let settled = false;
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    if (!settled && !res.writableEnded) {
+      try { stopController.abort(); } catch { /* 已中止 */ }
+    }
+  });
+  await runDialogueTurn(filePath, '', {
+    onChunk: delta => { if (!aborted()) sseEvent(res, 'chunk', { delta }); },
+    onReasoning: delta => { if (!aborted()) sseEvent(res, 'reasoning', { delta }); },
+    onEmotion: emotion => { if (!aborted()) sseEvent(res, 'emotion', { emotion }); },
+    onOptions: options => { if (!aborted()) sseEvent(res, 'options', { options }); },
+    onDone: result => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (!aborted()) { sseEvent(res, 'done', result); res.end(); }
+    },
+    onError: err => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (!aborted()) { sseEvent(res, 'error', err); res.end(); }
+    },
+  }, stopController.signal, {
+    taskKind: 'continue',
+    targetMessageId: String(target.id),
+    existingContent: String(target.content || ''),
+  });
+}
+
+async function handleSelfDrive(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch { /* 空 body 按默认处理 */ }
+  const hours = normalizeSelfDriveHours(body?.hours ?? 6);
+  const fromStoryTime = typeof body?.fromStoryTime === 'string' && body.fromStoryTime.trim()
+    ? body.fromStoryTime.trim()
+    : undefined;
+  const segTotalRaw = Math.floor(Number(body?.segmentTotal));
+  const segmentTotal = Number.isFinite(segTotalRaw) && segTotalRaw > 1 ? Math.min(4, segTotalRaw) : 1;
+  const segIndexRaw = Math.floor(Number(body?.segmentIndex));
+  const segmentIndex = segmentTotal > 1
+    ? Math.max(1, Math.min(segmentTotal, Number.isFinite(segIndexRaw) ? segIndexRaw : 1))
+    : undefined;
+
+  const card = await characterService.readCharacter(filePath);
+  const charName = String(card?.data?.name || path.basename(filePath, path.extname(filePath)));
+  const cfg = await sessionConfigStore.load(filePath);
+  const persona = cfg.selectedPersonaId ? await findPersonaById(cfg.selectedPersonaId) : null;
+  const userName = persona?.name?.trim() || 'User';
+  const instruction = buildSelfDrivePrompt(
+    charName,
+    userName,
+    { hours, ...(fromStoryTime ? { fromStoryTime } : {}) },
+    segmentTotal > 1 && segmentIndex ? { index: segmentIndex, total: segmentTotal, hours } : undefined
+  );
+
+  initSse(res);
+  const aborted = () => res.destroyed || !res.writable;
+  const heartbeat = setInterval(() => {
+    if (aborted()) { clearInterval(heartbeat); return; }
+    res.write(': ping\n\n');
+  }, 15000);
+  const stopController = new AbortController();
+  let settled = false;
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    if (!settled && !res.writableEnded) {
+      try { stopController.abort(); } catch { /* 已中止 */ }
+    }
+  });
+  await runDialogueTurn(filePath, '', {
+    onChunk: delta => { if (!aborted()) sseEvent(res, 'chunk', { delta }); },
+    onReasoning: delta => { if (!aborted()) sseEvent(res, 'reasoning', { delta }); },
+    onEmotion: emotion => { if (!aborted()) sseEvent(res, 'emotion', { emotion }); },
+    onOptions: options => { if (!aborted()) sseEvent(res, 'options', { options }); },
+    onDone: result => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (!aborted()) { sseEvent(res, 'done', result); res.end(); }
+    },
+    onError: err => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (!aborted()) { sseEvent(res, 'error', err); res.end(); }
+    },
+  }, stopController.signal, {
+    taskKind: 'self_drive',
+    selfDriveInstruction: instruction,
+    selfDriveMeta: {
+      hours,
+      ...(fromStoryTime ? { fromStoryTime } : {}),
+      ...(segmentIndex ? { segmentIndex } : {}),
+      ...(segmentTotal > 1 ? { segmentTotal } : {}),
+    },
+  });
+}
+
+async function handleGetTokenUsage(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await getChatTokenUsage(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'TOKEN_USAGE_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleCompressContext(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await compressChatContext(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'COMPRESS_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleEditMessage(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string,
+  messageId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    return sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+  }
+  try {
+    sendJson(res, 200, await editChatMessage(filePath, messageId, body?.content));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    sendError(res, message === '消息不存在' ? 404 : 400, { code: 'EDIT_MESSAGE_FAILED', message });
+  }
+}
+
+async function handleListVersions(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, { versions: await listChatVersions(filePath) });
+  } catch (error) {
+    sendError(res, 500, { code: 'VERSIONS_READ_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleCreateVersion(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch { /* 空 body */ }
+  try {
+    sendJson(res, 200, await createChatSnapshot(filePath, body?.remark));
+  } catch (error) {
+    sendError(res, 500, { code: 'VERSION_CREATE_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleRestoreVersion(
+  res: http.ServerResponse,
+  characterId: string,
+  versionId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await restoreChatVersion(filePath, versionId));
+  } catch (error) {
+    sendError(res, 400, { code: 'VERSION_RESTORE_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleDeleteVersion(
+  res: http.ServerResponse,
+  characterId: string,
+  versionId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await deleteChatVersion(filePath, versionId));
+  } catch (error) {
+    sendError(res, 400, { code: 'VERSION_DELETE_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleQualityCheck(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await runDialogueQualityCheck(filePath));
+  } catch (error) {
+    sendError(res, 400, { code: 'QUALITY_CHECK_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleQualityHistory(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  sendJson(res, 200, getDialogueQualityHistory(filePath));
+}
+
+async function handleClearQualityHistory(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  sendJson(res, 200, clearDialogueQualityHistory(filePath));
+}
+
+async function handleQualityFix(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    return sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+  }
+  try {
+    sendJson(res, 200, await fixDialogueQualityIssue(filePath, { issue: body?.issue, targetMessageId: body?.targetMessageId }));
+  } catch (error) {
+    sendError(res, 400, { code: 'QUALITY_FIX_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleGetStyle(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  sendJson(res, 200, getCharacterStyle(filePath));
+}
+
+async function handleLearnStyle(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await learnCharacterStyle(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'STYLE_LEARN_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleDeleteStyle(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  sendJson(res, 200, deleteCharacterStyle(filePath));
+}
+
+async function handleAssetsInfo(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) return sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+  try {
+    sendJson(res, 200, await getCharacterAssetsInfo(filePath));
+  } catch (error) {
+    sendError(res, 500, { code: 'ASSETS_INFO_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 /**
@@ -371,7 +904,7 @@ async function handleRollbackChat(
     const config = await sessionConfigStore.load(filePath);
     if (resolveMemoryMode(config) === 'narrative') {
       const cutoffTurn = computeNarrativeCutoffTurn(updatedMessages, updatedMessages.length);
-      const chatId = savedChat?.characterCardName || characterId;
+      const chatId = deriveChatId(savedChat?.characterCardId || filePath, savedChat?.characterCardName);
       memoryRollback = narrativeMemoryStore.rollbackToTurn(chatId, cutoffTurn);
       console.log(
         `[LanApi] 叙事记忆回退: chatId=${chatId}, cutoffTurn=${cutoffTurn}, events-${memoryRollback.deletedEvents}, facts~${memoryRollback.restoredFacts}/-${memoryRollback.removedFacts}, arcs-${memoryRollback.deletedArcs}`
@@ -434,7 +967,6 @@ async function handleSendMessage(req: http.IncomingMessage, res: http.ServerResp
     onChunk: delta => { if (!aborted()) sseEvent(res, 'chunk', { delta }); },
     onReasoning: delta => { if (!aborted()) sseEvent(res, 'reasoning', { delta }); },
     onEmotion: emotion => { if (!aborted()) sseEvent(res, 'emotion', { emotion }); },
-    onTable: table => { if (!aborted()) sseEvent(res, 'table', table); },
     onOptions: options => { if (!aborted()) sseEvent(res, 'options', { options }); },
     onDone: result => {
       settled = true;
@@ -503,11 +1035,7 @@ async function handlePutSessionConfig(
     // customParameters 整体替换（客户端保存时始终提交完整参数对象）
     ...(normalized.customParameters !== undefined ? { customParameters: normalized.customParameters } : {}),
     ...(normalized.boundKnowledgeBaseIds !== undefined ? { boundKnowledgeBaseIds: normalized.boundKnowledgeBaseIds } : {}),
-    ...(normalized.memoryTableEnabled !== undefined ? { memoryTableEnabled: normalized.memoryTableEnabled } : {}),
-    // [Spec: improve-mobile-chat-memory-parity] 记忆模式写入时同步旧表格开关，保证桌面端旧逻辑一致
-    ...(normalized.memoryMode !== undefined
-      ? { memoryMode: normalized.memoryMode, memoryTableEnabled: normalized.memoryMode === 'table' }
-      : {}),
+    ...(normalized.memoryMode !== undefined ? { memoryMode: normalized.memoryMode } : {}),
     ...(normalized.memoryTableAutoOrganize !== undefined ? { memoryTableAutoOrganize: normalized.memoryTableAutoOrganize } : {}),
     ...(normalized.memoryWriteLevel !== undefined ? { memoryWriteLevel: normalized.memoryWriteLevel } : {}),
     ...(normalized.memoryCompactEveryTurns !== undefined ? { memoryCompactEveryTurns: normalized.memoryCompactEveryTurns } : {}),
@@ -597,41 +1125,12 @@ async function handleGetPersonaAvatar(res: http.ServerResponse, personaId: strin
   }
 }
 
-/** GET /api/chats/:id/memory-table（Spec: fix-android-chat-feature-parity / Task 4） */
-async function handleGetMemoryTable(res: http.ServerResponse, characterId: string): Promise<void> {
-  const filePath = await resolveCharacterPath(characterId);
-  if (!filePath) {
-    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
-    return;
-  }
-  const config = await sessionConfigStore.load(filePath);
-  if (!config.memoryTableEnabled) {
-    sendJson(res, 200, { enabled: false, sheets: [], headers: {}, data: {}, sheetDescriptions: {} });
-    return;
-  }
-  try {
-    const card = await characterService.readCharacter(filePath);
-    const charName = card?.data?.name || path.basename(filePath, path.extname(filePath));
-    const table = chatLogService.getTableData(charName);
-    sendJson(res, 200, {
-      enabled: true,
-      sheets: table?.sheets || [],
-      headers: table?.headers || {},
-      data: table?.data || {},
-      sheetDescriptions: table?.sheetDescriptions || {},
-    });
-  } catch (error) {
-    // 表格文件不存在/损坏：返回启用态空结构（客户端展示空态）
-    sendJson(res, 200, { enabled: true, sheets: [], headers: {}, data: {}, sheetDescriptions: {} });
-  }
-}
-
 // ==================== 叙事记忆（Spec: improve-mobile-chat-memory-parity） ====================
 
 /**
  * GET /api/chats/:id/memory-narrative
  * 只读预览：返回当前会话的事件时间线 / 摘要 / 事实档案 / 统计。
- * 记忆键（chatId）与桌面端一致：角色卡名，回退角色卡 id。
+ * 记忆键（chatId）与桌面端一致：由角色卡 id 派生（deriveChatId）。
  */
 async function handleGetMemoryNarrative(res: http.ServerResponse, characterId: string): Promise<void> {
   const filePath = await resolveCharacterPath(characterId);
@@ -641,7 +1140,7 @@ async function handleGetMemoryNarrative(res: http.ServerResponse, characterId: s
   }
 
   const saved = await chatStorageService.getTestChat(filePath, filePath);
-  const chatId = saved?.characterCardName || characterId;
+  const chatId = deriveChatId(saved?.characterCardId || filePath, saved?.characterCardName);
   const config = await sessionConfigStore.load(filePath);
   const memoryMode = resolveMemoryMode(config);
 
@@ -1024,12 +1523,40 @@ async function dispatch(req: http.IncomingMessage, res: http.ServerResponse): Pr
     if (segments[1] === 'chats') {
       const characterId = segments[2];
       if (segments.length === 3 && method === 'GET') return await handleGetChatHistory(res, characterId);
+      // 最近会话摘要（[2026-12-18] B-02：移动端最近会话不落本地存储，改为实时拉取）
+      if (segments.length === 4 && segments[3] === 'summary' && method === 'GET') return await handleGetChatSummary(res, characterId);
       if (segments.length === 4 && segments[3] === 'clear' && method === 'POST') return await handleClearChat(res, characterId);
+      // [2026-12-19 v2.5.0] 首轮初始化（对齐桌面端：选人设 → 初始状态 → 开场白）
+      if (segments.length === 4 && segments[3] === 'first-round' && method === 'POST') return await handleFirstRoundInit(req, res, characterId);
+      // [2026-12-19 v2.6.0] 对话模式对齐桌面端：角色状态 / AI 代写 / 润色 / 导出
+      if (segments.length === 4 && segments[3] === 'state' && method === 'GET') return await handleGetState(res, characterId);
+      if (segments.length === 4 && segments[3] === 'state' && method === 'PUT') return await handlePutState(req, res, characterId);
+      if (segments.length === 5 && segments[3] === 'state' && segments[4] === 'reset' && method === 'POST') return await handleResetState(res, characterId);
+      if (segments.length === 4 && segments[3] === 'user-reply' && method === 'POST') return await handleUserReply(req, res, characterId);
+      if (segments.length === 4 && segments[3] === 'polish' && method === 'POST') return await handlePolish(req, res, characterId);
+      if (segments.length === 4 && segments[3] === 'export' && method === 'GET') return await handleExportChat(req, res, characterId);
+      // [2026-12-19 v2.7.0] 对话模式全量对齐：续写/自驱/Token/压缩/编辑/版本/质检/风格/素材
+      if (segments.length === 4 && segments[3] === 'continue' && method === 'POST') return await handleContinueChat(req, res, characterId);
+      if (segments.length === 4 && segments[3] === 'self-drive' && method === 'POST') return await handleSelfDrive(req, res, characterId);
+      if (segments.length === 4 && segments[3] === 'token-usage' && method === 'GET') return await handleGetTokenUsage(res, characterId);
+      if (segments.length === 4 && segments[3] === 'compress' && method === 'POST') return await handleCompressContext(res, characterId);
+      if (segments.length === 5 && segments[3] === 'messages' && method === 'PUT') return await handleEditMessage(req, res, characterId, segments[4]);
+      if (segments.length === 4 && segments[3] === 'versions' && method === 'GET') return await handleListVersions(res, characterId);
+      if (segments.length === 4 && segments[3] === 'versions' && method === 'POST') return await handleCreateVersion(req, res, characterId);
+      if (segments.length === 6 && segments[3] === 'versions' && segments[5] === 'restore' && method === 'POST') return await handleRestoreVersion(res, characterId, segments[4]);
+      if (segments.length === 5 && segments[3] === 'versions' && method === 'DELETE') return await handleDeleteVersion(res, characterId, segments[4]);
+      if (segments.length === 4 && segments[3] === 'quality-check' && method === 'POST') return await handleQualityCheck(res, characterId);
+      if (segments.length === 4 && segments[3] === 'quality-history' && method === 'GET') return await handleQualityHistory(res, characterId);
+      if (segments.length === 4 && segments[3] === 'quality-history' && method === 'DELETE') return await handleClearQualityHistory(res, characterId);
+      if (segments.length === 4 && segments[3] === 'quality-fix' && method === 'POST') return await handleQualityFix(req, res, characterId);
+      if (segments.length === 4 && segments[3] === 'style' && method === 'GET') return await handleGetStyle(res, characterId);
+      if (segments.length === 5 && segments[3] === 'style' && segments[4] === 'learn' && method === 'POST') return await handleLearnStyle(res, characterId);
+      if (segments.length === 4 && segments[3] === 'style' && method === 'DELETE') return await handleDeleteStyle(res, characterId);
+      if (segments.length === 4 && segments[3] === 'assets-info' && method === 'GET') return await handleAssetsInfo(res, characterId);
       if (segments.length === 4 && segments[3] === 'rollback' && method === 'POST') return await handleRollbackChat(req, res, characterId);
       if (segments.length === 4 && segments[3] === 'messages' && method === 'POST') return await handleSendMessage(req, res, characterId);
       if (segments.length === 4 && segments[3] === 'session-config' && method === 'GET') return await handleGetSessionConfig(res, characterId);
       if (segments.length === 4 && segments[3] === 'session-config' && method === 'PUT') return await handlePutSessionConfig(req, res, characterId);
-      if (segments.length === 4 && segments[3] === 'memory-table' && method === 'GET') return await handleGetMemoryTable(res, characterId);
       if (segments.length === 4 && segments[3] === 'memory-narrative' && method === 'GET') return await handleGetMemoryNarrative(res, characterId);
       // /api/chats/:characterId/messages/:messageId/image（图片生成）
       if (segments.length === 6 && segments[3] === 'messages' && segments[5] === 'image' && method === 'POST') {

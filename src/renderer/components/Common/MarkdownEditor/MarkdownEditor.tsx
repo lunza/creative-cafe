@@ -97,9 +97,7 @@ const MarkdownEditorComponent = (
   const [contentKey, setContentKey] = useState(0);
   const [internalContent, setInternalContent] = useState(() => {
     const initialContent = value !== undefined ? value : '';
-    const safeContent = safeParseContent(initialContent);
-    console.log('[MarkdownEditor] Initializing internalContent', { initialLength: initialContent.length, safeLength: safeContent.length });
-    return safeContent;
+    return safeParseContent(initialContent);
   });
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -108,16 +106,8 @@ const MarkdownEditorComponent = (
   const [isSaving, setIsSaving] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [isReady, setIsReady] = useState(false);
-  const initCountRef = useRef(0);
-  const instanceIdRef = useRef(Math.random().toString(36).substring(2, 8));
 
   useEffect(() => {
-    console.log(`[MarkdownEditor #${instanceIdRef.current}] useEffect: isReady set to true`, {
-      storageKey,
-      callStack: new Error().stack?.split('\n').slice(1, 5).join('\n')
-    });
-    initCountRef.current += 1;
-    console.log(`[MarkdownEditor #${instanceIdRef.current}] initCount:`, initCountRef.current);
     setIsReady(true);
   }, []);
 
@@ -192,19 +182,6 @@ const MarkdownEditorComponent = (
     }
   }, [value, addLog]);
 
-  const renderCountRef = useRef(0);
-  renderCountRef.current += 1;
-  
-  console.log(`[MarkdownEditor] Render #${renderCountRef.current}`, {
-    storageKey,
-    valueLength: value?.length || 0,
-    value: value?.substring(0, 20),
-    internalContentLength: internalContent.length,
-    contentKey,
-    enableSave,
-    enableAITools
-  });
-
   // ==================== 核心函数（提前定义）====================
 
   // 获取编辑器当前内容
@@ -228,7 +205,6 @@ const MarkdownEditorComponent = (
   // 设置编辑器内容
   const setMarkdown = useCallback((newContent: string): void => {
     const safeContent = safeParseContent(newContent);
-    console.log('[MarkdownEditor] setMarkdown called', { contentLength: safeContent.length, source: newContent.substring(0, 50) });
     addLog('MarkdownEditor: 设置编辑器内容', 'debug', {
       category: 'system',
       context: { contentLength: safeContent.length }
@@ -242,7 +218,6 @@ const MarkdownEditorComponent = (
         setInternalContent(safeContent);
         setHasUnsavedChanges(true);
         onChangeRef.current?.(safeContent);
-        console.log('[MarkdownEditor] setMarkdown completed via Milkdown API');
         return;
       } catch (e) {
         // 如果 API 更新失败，回退到重建编辑器
@@ -258,7 +233,6 @@ const MarkdownEditorComponent = (
     setContentKey(prev => prev + 1);
     setHasUnsavedChanges(true);
     onChangeRef.current?.(safeContent);
-    console.log('[MarkdownEditor] setMarkdown completed via rebuild');
   }, [addLog]);
 
   const getEditorElement = useCallback((): HTMLElement | null => {
@@ -269,7 +243,6 @@ const MarkdownEditorComponent = (
 
   // 从本地存储加载内容
   const loadFromStorage = useCallback(async () => {
-    console.log('[MarkdownEditor] loadFromStorage called', { enableSave, storageKey });
     if (!enableSave) {
       setIsLoading(false);
       return;
@@ -287,13 +260,10 @@ const MarkdownEditorComponent = (
           category: 'system',
           context: { storageKey, contentLength: savedContent.length }
         });
-        console.log('[MarkdownEditor] Loaded content from storage, calling setInternalContent');
         setInternalContent(savedContent);
         setContentKey(prev => prev + 1);
         setHasUnsavedChanges(false);
-        console.log('[MarkdownEditor] Calling onLoad callback');
         onLoadRef.current?.(savedContent);
-        console.log('[MarkdownEditor] onLoad callback completed');
       } else {
         addLog('MarkdownEditor: 本地存储中没有找到内容，初始化为空', 'debug', {
           category: 'system',
@@ -443,8 +413,6 @@ const MarkdownEditorComponent = (
     };
   }, [internalContent, placeholder]);
 
-  console.log('[MarkdownEditor] editorConfig changed', { contentLength: internalContent.length, contentKey });
-
   // ==================== 暴露给外部的接口 ====================
 
   useImperativeHandle(ref, () => ({
@@ -502,11 +470,6 @@ const MarkdownEditorComponent = (
     
     hasInitializedRef.current = true;
     
-    console.log('[MarkdownEditor] useEffect: init triggered', { 
-      enableSave, 
-      valueIsUndefined: value === undefined,
-      storageKey
-    });
     // 设置由 App 启动时全局加载（见 App.tsx），此处不再重复 fetchSetting
     if (enableSave && value === undefined) {
       loadFromStorage();
@@ -523,19 +486,11 @@ const MarkdownEditorComponent = (
   // 修复：添加 isReady 依赖确保 DOM 已挂载后再初始化
   useEffect(() => {
     if (!isReady) {
-      console.log('[MarkdownEditor] Component not ready yet, skipping initialization');
       return;
     }
 
-    console.log('[MarkdownEditor] useEffect: 初始化/更新编辑器 triggered', {
-      theme,
-      contentKey,
-      hasRootRef: !!rootRef.current,
-      editorConfigContentLength: editorConfig.defaultValue?.length || 0
-    });
-
-    if (!rootRef.current) {
-      console.log('[MarkdownEditor] rootRef.current is null, skipping initialization');
+    const root = rootRef.current;
+    if (!root) {
       return;
     }
 
@@ -544,19 +499,23 @@ const MarkdownEditorComponent = (
       context: { theme, contentKey }
     });
 
+    // [2026-12-17] 性能治理：effect 清理后到达的异步创建结果必须销毁，避免孤儿 Milkdown 实例泄漏
+    let cancelled = false;
+    let blurHandler: (() => void) | null = null;
+    let blurTarget: HTMLElement | null = null;
+
     // 销毁旧实例
     destroyEditorInstance(crepeRef.current);
-    rootRef.current.innerHTML = '';
-    applyThemeStyles(rootRef.current, theme);
-
-    console.log('[MarkdownEditor] Creating editor instance...');
+    crepeRef.current = null;
+    root.innerHTML = '';
+    applyThemeStyles(root, theme);
 
     // 创建新实例
-    createEditorInstance(rootRef.current, editorConfig).then((crepe) => {
-      console.log('[MarkdownEditor] Editor instance created successfully');
+    createEditorInstance(root, editorConfig, () => cancelled).then((crepe) => {
+      if (cancelled || !crepe) return;
       crepeRef.current = crepe;
 
-      const editorElement = getMilkdownElement(rootRef.current);
+      const editorElement = getMilkdownElement(root);
       if (editorElement) {
         applyThemeStyles(editorElement, theme);
       }
@@ -564,35 +523,25 @@ const MarkdownEditorComponent = (
       // 监听 markdown 更新事件，实时同步内容
       crepe.on((listener) => {
         listener.markdownUpdated((_ctx, markdown) => {
+          if (cancelled) return;
           const prevContent = contentRef.current;
           // 先更新 ref，避免状态更新的延迟
           contentRef.current = markdown;
-          
+
           // 只有当内容真正改变时才执行操作
           // 使用 prevContent (ref) 而非 internalContent (stale closure) 进行比较
           if (prevContent !== markdown) {
             // 1. 触发 onChange 回调
             onChangeRef.current?.(markdown);
-            
-            // 2. 延迟更新 hasUnsavedChanges 状态
-            setTimeout(() => {
-              setHasUnsavedChanges(true);
-            }, 0);
-            
-            // 3. 延迟记录日志，避免影响输入性能
-            setTimeout(() => {
-              addLog('MarkdownEditor: 检测到编辑器内容变更（markdownUpdated 事件）', 'debug', {
-                category: 'system',
-                context: { contentLength: markdown.length, content: markdown.substring(0, 50) + '...' }
-              });
-            }, 0);
+            // 2. 更新 hasUnsavedChanges 状态
+            setHasUnsavedChanges(true);
           }
         });
       });
 
       // 当编辑器失去焦点时更新 internalContent 状态，确保状态一致性
       if (editorElement) {
-        editorElement.addEventListener('blur', () => {
+        blurHandler = () => {
           const currentContent = contentRef.current;
           if (currentContent && currentContent !== internalContent) {
             addLog('MarkdownEditor: 编辑器失去焦点，同步内容到内部状态', 'debug', {
@@ -602,12 +551,12 @@ const MarkdownEditorComponent = (
             // 更新 internalContent 状态，但不触发 contentKey 变化，避免编辑器重新渲染
             setInternalContent(currentContent);
           }
-          addLog('MarkdownEditor: 编辑器失去焦点', 'debug', {
-            category: 'system'
-          });
-        });
+        };
+        blurTarget = editorElement;
+        editorElement.addEventListener('blur', blurHandler);
       }
     }).catch((error) => {
+      if (cancelled) return;
       console.error('MarkdownEditor: 创建编辑器实例失败', error);
       addLog('MarkdownEditor: 创建编辑器实例失败', 'error', {
         category: 'system',
@@ -616,7 +565,12 @@ const MarkdownEditorComponent = (
     });
 
     return () => {
+      cancelled = true;
+      if (blurTarget && blurHandler) {
+        blurTarget.removeEventListener('blur', blurHandler);
+      }
       destroyEditorInstance(crepeRef.current);
+      crepeRef.current = null;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme, contentKey, placeholder, isReady]);

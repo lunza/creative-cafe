@@ -18,12 +18,13 @@ import {
   BookOutlined,
   UserOutlined,
   ToolOutlined,
-  RocketOutlined,
   ThunderboltOutlined,
   DatabaseOutlined,
   FileTextOutlined,
   MessageOutlined,
-  RobotOutlined
+  RobotOutlined,
+  StarOutlined,
+  SafetyCertificateOutlined
 } from '@ant-design/icons';
 
 // ---------------------------------------------------------------------------
@@ -37,7 +38,6 @@ const loadAvatarManager = () => import('./components/Avatar/AvatarManager');
 const loadCharacterManager = () => import('./components/Character/CharacterManager');
 const loadSettings = () => import('./components/Settings/Settings');
 const loadMemoryChatManager = () => import('./components/MemoryChat/MemoryChatManager');
-const loadCreativeManager = () => import('./components/Creative/CreativeManager');
 const loadDocumentVectorPage = () => import('./components/Test/DocumentVectorPage');
 // 命名导出需要通过 .then(m => ({ default: m.X })) 适配 React.lazy 的 default 导入约定
 const loadKnowledgeBaseManager = () =>
@@ -46,6 +46,8 @@ const loadCreationCenter = () =>
   import('./components/Chat/CreationCenter').then(m => ({ default: m.CreationCenter }));
 const loadPromptManagement = () => import('./components/PromptManagement/PromptManagement');
 const loadAgentCenter = () => import('./components/AgentCenter/AgentCenter');
+const loadStyleCenter = () => import('./components/StyleCenter/StyleCenter');
+const loadQualityCenter = () => import('./components/QualityCenter/QualityCenter');
 
 const Dashboard = React.lazy(loadDashboard);
 const WorldBookManager = React.lazy(loadWorldBookManager);
@@ -53,12 +55,13 @@ const AvatarManager = React.lazy(loadAvatarManager);
 const CharacterManager = React.lazy(loadCharacterManager);
 const Settings = React.lazy(loadSettings);
 const MemoryChatManager = React.lazy(loadMemoryChatManager);
-const CreativeManager = React.lazy(loadCreativeManager);
 const DocumentVectorPage = React.lazy(loadDocumentVectorPage);
 const KnowledgeBaseManager = React.lazy(loadKnowledgeBaseManager);
 const CreationCenter = React.lazy(loadCreationCenter);
 const PromptManagement = React.lazy(loadPromptManagement);
 const AgentCenter = React.lazy(loadAgentCenter);
+const StyleCenter = React.lazy(loadStyleCenter);
+const QualityCenter = React.lazy(loadQualityCenter);
 
 /**
  * 空闲预取顺序（按实际使用频次排序）：首屏（dashboard）已加载，故不列入。
@@ -73,8 +76,9 @@ export const routePreloaders: Array<() => Promise<unknown>> = [
   loadMemoryChatManager,
   loadKnowledgeBaseManager,
   loadPromptManagement,
-  loadCreativeManager,
   loadAgentCenter,
+  loadStyleCenter,
+  loadQualityCenter,
   loadDocumentVectorPage
 ];
 
@@ -111,13 +115,6 @@ export const routeConfigs: RouteConfig[] = [
     component: CreationCenter
   },
   {
-    key: 'creative',
-    label: '创意管理',
-    icon: RocketOutlined,
-    component: CreativeManager,
-    hidden: true
-  },
-  {
     key: 'worldbook',
     label: '世界书',
     icon: BookOutlined,
@@ -137,9 +134,21 @@ export const routeConfigs: RouteConfig[] = [
   },
   {
     key: 'memory',
-    label: '记忆管理',
+    label: '记忆中心',
     icon: DatabaseOutlined,
     component: MemoryChatManager
+  },
+  {
+    key: 'style-center',
+    label: '风格中心',
+    icon: StarOutlined,
+    component: StyleCenter
+  },
+  {
+    key: 'quality-center',
+    label: '质检中心',
+    icon: SafetyCertificateOutlined,
+    component: QualityCenter
   },
   {
     key: 'knowledge',

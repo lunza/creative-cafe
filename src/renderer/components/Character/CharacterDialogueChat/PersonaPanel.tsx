@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { Tooltip } from 'antd';
 import { UserOutlined } from '@ant-design/icons';
 import { UserPersona } from './CharacterDialogueChat.types';
+// [2026-12-18] O-10：读取头像 base64 收敛到服务封装，不再裸调 window.electronAPI
+import { file as fileService } from '../../../services/characterChatService';
 import '../../../styles/shared/ConfigPanel.css';
 
 interface PersonaPanelProps {
@@ -26,7 +28,7 @@ const PersonaPanel: React.FC<PersonaPanelProps> = ({
         if (persona.avatarPath) {
           try {
             const normalizedPath = persona.avatarPath.replace(/\//g, '\\');
-            const result = await window.electronAPI.file.readAsBase64(normalizedPath);
+            const result = await fileService.readAsBase64(normalizedPath);
             if (result.success && result.data) {
               urls[persona.id] = result.data;
             }

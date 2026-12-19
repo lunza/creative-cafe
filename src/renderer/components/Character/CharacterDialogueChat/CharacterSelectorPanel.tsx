@@ -3,6 +3,8 @@ import { Input } from 'antd';
 import { UserOutlined, HeartFilled, SearchOutlined } from '@ant-design/icons';
 // 【Phase 3 / L3 - conversation-mode-optimization-report】头像加载流程改用共享工具
 import { loadCharacterAvatar } from '@shared/utils/avatarLoader';
+// [2026-12-18] 角色卡允许重名：重名项在列表与搜索中通过文件名 / 父目录区分
+import { buildCharacterLabelMap, getCharacterRawName } from '../../../utils/characterSelectOptions';
 import './CharacterSelectorPanel.css';
 
 interface Character {
@@ -40,14 +42,20 @@ const CharacterSelectorPanel: React.FC<CharacterSelectorPanelProps> = ({
   const [avatarError, setAvatarError] = useState<Record<string, boolean>>({});
   const [searchKeyword, setSearchKeyword] = useState('');
 
+  // 重名角色卡显示名映射（唯一名称保持原样；重名追加文件名 / 父目录）
+  const characterLabelMap = React.useMemo(() => buildCharacterLabelMap(characters), [characters]);
+
   const filteredCharacters = React.useMemo(() => {
     const keyword = searchKeyword.trim().toLowerCase();
     if (!keyword) return characters;
+    const terms = keyword.split(/\s+/).filter(Boolean);
     return characters.filter((c) => {
-      const name = (c.characterName || c.name || '').toLowerCase();
-      return name.includes(keyword);
+      const label = (characterLabelMap.get(String(c.path || '')) || getCharacterRawName(c)).toLowerCase();
+      const path = String(c.path || '').toLowerCase();
+      const haystack = `${label} ${path}`;
+      return terms.every((term) => haystack.includes(term));
     });
-  }, [characters, searchKeyword]);
+  }, [characters, searchKeyword, characterLabelMap]);
 
   const sortedCharacters = React.useMemo(() => {
     if (favoritePaths.length === 0) {
@@ -164,7 +172,7 @@ const CharacterSelectorPanel: React.FC<CharacterSelectorPanelProps> = ({
         )}
         {sortedCharacters.map((character, index) => {
           const isSelected = character.path === selectedCharacterPath;
-          const displayName = character.characterName || character.name;
+          const displayName = characterLabelMap.get(String(character.path || '')) || getCharacterRawName(character);
           const firstChar = displayName.charAt(0).toUpperCase();
           const isFavorite = favoritePaths.includes(character.path);
 

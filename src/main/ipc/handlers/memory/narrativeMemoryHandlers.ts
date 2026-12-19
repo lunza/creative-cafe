@@ -13,14 +13,12 @@
  *  - clear        清空该会话叙事记忆
  *  - snapshot     导出快照（卷回/备份）
  *  - restore      恢复快照
- *  - migrateFromTable 旧表格一次性迁移
  */
 import { ipcMain } from 'electron';
 import { narrativeMemoryStore } from '../../../services/memory/NarrativeMemoryStore';
 import { buildMemoryContext, resolveMemoryBudget } from '../../../services/memory/memoryContextBuilder';
 import { ingestNarrativeMemory } from '../../../services/memory/narrativeIngest';
 import type { MemoryWriteLevel } from '../../../services/memory/memoryWriteParser';
-import { migrateTableToNarrative } from '../../../services/memory/narrativeMigration';
 import { addLog } from '../../../services/memory/logger';
 
 function normalizeLevel(level: unknown): MemoryWriteLevel {
@@ -67,7 +65,7 @@ export function registerNarrativeMemoryHandlers(): void {
       turn: number,
       text: string,
       level?: MemoryWriteLevel,
-      options?: { compactEveryTurns?: number }
+      options?: { compactEveryTurns?: number; maxContextTokens?: number }
     ) => {
       try {
         const result = ingestNarrativeMemory(
@@ -75,7 +73,9 @@ export function registerNarrativeMemoryHandlers(): void {
           turn,
           text,
           normalizeLevel(level),
-          options?.compactEveryTurns ?? 10
+          options?.compactEveryTurns ?? 10,
+          undefined,
+          { maxContextTokens: options?.maxContextTokens }
         );
         if (!result.success) {
           addLog(
@@ -92,7 +92,7 @@ export function registerNarrativeMemoryHandlers(): void {
         }
 
         addLog(
-          `[NarrativeMemory] 写入完成: chatId=${chatId}, turn=${turn}, events+${result.insertedEvents}/skip${result.skipped}, facts+${result.upsertedFacts}, compacted=${result.compacted ? `${result.compacted.fromSeq}-${result.compacted.toSeq}` : 'no'}, total=${result.stats.events}`,
+          `[NarrativeMemory] 写入完成: chatId=${chatId}, turn=${turn}, events+${result.insertedEvents}/skip${result.skipped}, facts+${result.upsertedFacts}, compacted=${result.compacted ? `${result.compacted.fromSeq}-${result.compacted.toSeq}` : 'no'}, autoCompacted=${result.autoCompacted ?? 0}, total=${result.stats.events}`,
           'info'
         );
         return {
@@ -216,11 +216,62 @@ export function registerNarrativeMemoryHandlers(): void {
     }
   });
 
-  ipcMain.handle('memory:narrative:migrateFromTable', async (_e, chatId: string) => {
+  // ===== 面板手动维护：事实档案增改删 + 手动压缩旧事件 =====
+
+  ipcMain.handle(
+    'memory:narrative:saveFact',
+    async (_e, chatId: string, fact: { entity: string; field: string; value: string }) => {
+      try {
+        const ok = narrativeMemoryStore.saveFact(chatId, {
+          entity: fact?.entity ?? '',
+          field: fact?.field ?? '',
+          value: fact?.value ?? '',
+        });
+        if (!ok) return { success: false, error: '实体、字段与值均不能为空' };
+        return { success: true, stats: narrativeMemoryStore.stats(chatId) };
+      } catch (e) {
+        return { success: false, error: (e as Error).message };
+      }
+    }
+  );
+
+  ipcMain.handle('memory:narrative:deleteFact', async (_e, chatId: string, entity: string, field: string) => {
     try {
-      return { success: true, ...migrateTableToNarrative(chatId) };
+      const ok = narrativeMemoryStore.deleteFact(chatId, entity, field);
+      if (!ok) return { success: false, error: '事实不存在' };
+      return { success: true, stats: narrativeMemoryStore.stats(chatId) };
     } catch (e) {
       return { success: false, error: (e as Error).message };
     }
   });
+
+  /**
+   * 手动压缩旧事件成摘要：
+   *  - 默认压缩最旧的一批未摘要事件（batch 默认 20）；
+   *  - 传 mode='if-needed' 时按 everyTurns 规则触发。
+   */
+  ipcMain.handle(
+    'memory:narrative:compact',
+    async (
+      _e,
+      chatId: string,
+      opts?: { batch?: number; mode?: 'oldest' | 'if-needed'; everyTurns?: number }
+    ) => {
+      try {
+        const batch = Math.max(1, Math.min(200, Math.floor(Number(opts?.batch) || 20)));
+        const arc =
+          opts?.mode === 'if-needed'
+            ? narrativeMemoryStore.compactIfNeeded(chatId, Math.max(2, Math.floor(Number(opts?.everyTurns) || 10)))
+            : narrativeMemoryStore.compactOldest(chatId, batch);
+        return {
+          success: true,
+          compacted: Boolean(arc),
+          arc,
+          stats: narrativeMemoryStore.stats(chatId),
+        };
+      } catch (e) {
+        return { success: false, compacted: false, arc: null, error: (e as Error).message };
+      }
+    }
+  );
 }

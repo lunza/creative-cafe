@@ -1,31 +1,27 @@
 /**
- * 角色记忆设置读写（Spec: improve-mobile-chat-memory-parity）
+ * 角色记忆设置读写（Spec: improve-mobile-chat-memory-parity）。
  *
- * 背景：桌面端把「记忆模式 / 自动记录 / 写入档位 / 摘要间隔」保存在角色卡同目录的
+ * 记忆表格已下线：只支持 'narrative' | 'off'。
+ * 桌面端把「记忆模式 / 自动记录 / 写入档位 / 摘要间隔」保存在角色卡同目录的
  * 同名 `.json`（characterConfig:save，路径规则见 characterHandlers.getConfigFilePath）。
  * 移动端是瘦客户端，记忆设置必须以 PC 这份文件为唯一真源，不能另存一份。
- *
- * 本模块只读写记忆相关键，其余字段（人设、参数、知识库绑定等）原样保留，
- * 避免破坏桌面端配置文件结构。
  */
 
 import fs from 'fs/promises';
 import path from 'path';
 
-export type MemoryMode = 'narrative' | 'table' | 'off';
+export type MemoryMode = 'narrative' | 'off';
 export type MemoryWriteLevel = 'lite' | 'structured';
 
 export interface CharacterMemorySettings {
   memoryMode?: MemoryMode;
-  /** 旧表格开关（兼容字段，memoryMode 缺失时用于回落） */
-  memoryTableEnabled?: boolean;
   /** 自动记录（叙事模式下每轮让模型输出 <memoryEdit>） */
   memoryTableAutoOrganize?: boolean;
   memoryWriteLevel?: MemoryWriteLevel;
   memoryCompactEveryTurns?: number;
 }
 
-const MEMORY_MODES: ReadonlySet<string> = new Set(['narrative', 'table', 'off']);
+const MEMORY_MODES: ReadonlySet<string> = new Set(['narrative', 'off']);
 const MEMORY_WRITE_LEVELS: ReadonlySet<string> = new Set(['lite', 'structured']);
 
 /** 角色卡路径 → 角色配置文件路径（与桌面端规则一致：同目录同名 .json） */
@@ -46,6 +42,7 @@ function isMemoryWriteLevel(value: unknown): value is MemoryWriteLevel {
 /**
  * 读取角色配置文件中的记忆设置。
  * 文件不存在/损坏/路径非绝对路径时返回空对象（调用方回落 LAN 配置或默认值）。
+ * 仅接受 narrative / off 两种取值，其余值忽略。
  */
 export async function readCharacterMemorySettings(cardFilePath: string): Promise<CharacterMemorySettings> {
   if (!path.isAbsolute(cardFilePath)) return {};
@@ -56,7 +53,6 @@ export async function readCharacterMemorySettings(cardFilePath: string): Promise
 
     const out: CharacterMemorySettings = {};
     if (isMemoryMode(parsed.memoryMode)) out.memoryMode = parsed.memoryMode;
-    if (typeof parsed.memoryTableEnabled === 'boolean') out.memoryTableEnabled = parsed.memoryTableEnabled;
     if (typeof parsed.memoryTableAutoOrganize === 'boolean') {
       out.memoryTableAutoOrganize = parsed.memoryTableAutoOrganize;
     }
@@ -74,7 +70,6 @@ export async function readCharacterMemorySettings(cardFilePath: string): Promise
 
 /**
  * 写回角色配置文件的记忆设置（读-改-写，保留其余字段；原子替换）。
- * 写 memoryMode 时同步旧字段 memoryTableEnabled，保证桌面端旧逻辑一致。
  */
 export async function writeCharacterMemorySettings(
   cardFilePath: string,
@@ -97,9 +92,6 @@ export async function writeCharacterMemorySettings(
   const next: Record<string, unknown> = { ...current };
   if (patch.memoryMode !== undefined) {
     next.memoryMode = patch.memoryMode;
-    next.memoryTableEnabled = patch.memoryMode === 'table';
-  } else if (patch.memoryTableEnabled !== undefined) {
-    next.memoryTableEnabled = patch.memoryTableEnabled;
   }
   if (patch.memoryTableAutoOrganize !== undefined) {
     next.memoryTableAutoOrganize = patch.memoryTableAutoOrganize;
@@ -117,13 +109,9 @@ export async function writeCharacterMemorySettings(
   await fs.rename(tmp, file);
 }
 
-/** 解析有效记忆模式：显式 memoryMode 优先，否则按旧表格开关回落 */
-export function resolveMemoryMode(config: {
-  memoryMode?: MemoryMode;
-  memoryTableEnabled?: boolean;
-}): MemoryMode {
-  if (config.memoryMode) return config.memoryMode;
-  return config.memoryTableEnabled ? 'table' : 'off';
+/** 解析有效记忆模式：显式 narrative 才启用，其余一律视为关闭 */
+export function resolveMemoryMode(config: { memoryMode?: MemoryMode }): MemoryMode {
+  return config.memoryMode === 'narrative' ? 'narrative' : 'off';
 }
 
 /**

@@ -23,11 +23,7 @@ import {
   SillyTavernChatMetadata,
   ChatLogContext,
 } from './logger';
-import {
-  getAssociatedTemplate,
-  getSessionProcessedStatus,
-  getOrganizingProgress,
-} from './associationRepository';
+
 
 // ========== 会话元数据缓存（mtime-based）==========
 // SubTask 27.1: 以文件 mtime+size 为缓存键，避免每次 getChatSessions 都全量读取所有 JSONL。
@@ -191,16 +187,8 @@ export async function getChatSessions(ctx: ChatLogContext): Promise<ChatSession[
               seenChatFilePaths.add(path.join(characterPath, chatFile));
               const session = await getChatSession(ctx, chatId);
               if (session) {
-                const templateId = getAssociatedTemplate(ctx, chatId);
-                session.templateId = templateId ?? undefined;
-                session.isTemplateAssociated = !!templateId;
-                session.isProcessed = getSessionProcessedStatus(ctx, chatId);
-                const progress = getOrganizingProgress(ctx, chatId);
-                if (progress) {
-                  session.organizingProgress = progress;
-                }
                 sessions.push(session);
-                addLog(`添加聊天会话: ${session.name} (${session.characterName})${templateId ? ` - 已关联模板` : ''}${session.isProcessed ? ' - 已整理' : ''}${progress ? ` - 整理进度 ${progress.processedCount}/${progress.totalMessages}` : ''}`, 'debug');
+                addLog(`添加聊天会话: ${session.name} (${session.characterName})`, 'debug');
               }
             }
           }

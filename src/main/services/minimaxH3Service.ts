@@ -120,6 +120,42 @@ export function resolveComfySeed(raw?: number | null): number {
   return Math.min(Math.floor(raw), Number.MAX_SAFE_INTEGER);
 }
 
+/** 错误细节清洗截断：避免超长 JSON/HTML 被持久化进聊天记录 */
+function sanitizeErrorDetail(text: string, maxLen = 300): string {
+  const cleaned = String(text || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
+/** 单张参考图字节上限（避免异常大图一次性读入/上传） */
+const MAX_REFERENCE_IMAGE_BYTES = 25 * 1024 * 1024;
+
+/** 按图片魔数识别 MIME 与扩展名（上传文件名/Blob 类型需与实际内容一致） */
+function detectImageMime(bytes: Buffer): { mime: string; ext: string } {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { mime: 'image/png', ext: 'png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.slice(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.slice(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', ext: 'webp' };
+  }
+  if (bytes.length >= 6 && bytes.slice(0, 4).toString('ascii') === 'GIF8') {
+    return { mime: 'image/gif', ext: 'gif' };
+  }
+  return { mime: 'image/png', ext: 'png' };
+}
+
 /** 剥除 data URI 前缀，返回纯 base64（与 qwen21ReferenceBuilder.stripDataUriPrefix 同语义） */
 function stripDataUriPrefix(input: string): string {
   const text = (input || '').trim();
@@ -147,6 +183,14 @@ class MiniMaxH3Service {
    * 这两类前缀是 isTransientNetworkError 的判定依据（重试闸门）。
    */
   private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('protocol');
+      }
+    } catch {
+      throw new Error(`MiniMax 后端地址格式无效（需以 http:// 或 https:// 开头）：${url}`);
+    }
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -197,11 +241,20 @@ class MiniMaxH3Service {
       throw new Error('MiniMax 参考图上传失败：图片内容为空');
     }
     const bytes = Buffer.from(b64, 'base64');
+    if (bytes.length === 0) {
+      throw new Error('MiniMax 参考图上传失败：base64 解码后为空');
+    }
+    if (bytes.length > MAX_REFERENCE_IMAGE_BYTES) {
+      throw new Error(
+        `MiniMax 参考图过大（${(bytes.length / 1024 / 1024).toFixed(1)}MB，上限 ${MAX_REFERENCE_IMAGE_BYTES / 1024 / 1024}MB）`,
+      );
+    }
+    const { mime, ext } = detectImageMime(bytes);
     // 文件名带时间戳+随机后缀，避免多张同内容图互相覆盖（overwrite=true 时同名即覆盖）
-    const filename = `creative_cafe_${Date.now()}_${randomBytes(4).toString('hex')}.png`;
+    const filename = `creative_cafe_${Date.now()}_${randomBytes(4).toString('hex')}.${ext}`;
 
     const form = new FormData();
-    form.append('image', new Blob([new Uint8Array(bytes)], { type: 'image/png' }), filename);
+    form.append('image', new Blob([new Uint8Array(bytes)], { type: mime }), filename);
     form.append('type', 'input');
     form.append('overwrite', 'true');
     form.append('subfolder', '');
@@ -209,7 +262,8 @@ class MiniMaxH3Service {
     const response = await this.fetchWithTimeout(`${base}/upload/image`, { method: 'POST', body: form }, UPLOAD_TIMEOUT_MS);
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
-      throw new Error(`MiniMax 参考图上传失败（HTTP ${response.status} ${response.statusText}）${errorText ? `：${errorText}` : ''}`);
+      const detail = sanitizeErrorDetail(errorText);
+      throw new Error(`MiniMax 参考图上传失败（HTTP ${response.status} ${response.statusText}）${detail ? `：${detail}` : ''}`);
     }
     const info = (await response.json()) as { name?: string; subfolder?: string };
     if (!info?.name) {
@@ -249,7 +303,7 @@ class MiniMaxH3Service {
           } catch {
             /* 非 JSON 响应体：保留原文 */
           }
-          throw new Error(`ComfyUI 拒绝该任务（HTTP ${response.status}）：${readable || response.statusText}`);
+          throw new Error(`ComfyUI 拒绝该任务（HTTP ${response.status}）：${sanitizeErrorDetail(readable || response.statusText)}`);
         }
         const data = (await response.json()) as { prompt_id?: string };
         if (!data?.prompt_id) {
@@ -292,14 +346,15 @@ class MiniMaxH3Service {
       );
       if (!response.ok) {
         const errorText = await response.text().catch(() => '');
-        throw new Error(`MiniMax history 查询失败（HTTP ${response.status}）${errorText ? `：${errorText}` : ''}`);
+        const detail = sanitizeErrorDetail(errorText);
+        throw new Error(`MiniMax history 查询失败（HTTP ${response.status}）${detail ? `：${detail}` : ''}`);
       }
       const history = (await response.json()) as Record<string, any>;
       const entry = history?.[promptId];
       if (entry) {
         const status = entry.status ?? {};
         if (status.status_str === 'error') {
-          const detail = JSON.stringify(status.messages ?? status ?? {}, null, 0);
+          const detail = sanitizeErrorDetail(JSON.stringify(status.messages ?? status ?? {}, null, 0));
           throw new Error(`MiniMax 出图失败：${detail}`);
         }
         return entry;

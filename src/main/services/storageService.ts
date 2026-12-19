@@ -401,13 +401,12 @@ class StorageService {
 
   // ========== 分类方法（保持向后兼容） ==========
 
-  // 直接从 settings.json 文件读取设置（兼容旧数据格式）
-  // 统一走 readSettingsFile：损坏自动恢复（备份坏文件 + 重写空对象）+ schema 迁移（H-4/H-12）
+  // 直接从 settings.json 文件读取设置
+  // 统一走 readSettingsFile：损坏自动恢复（备份坏文件 + 重写空对象，H-4/H-12）
   getSettings(): any {
     try {
       const settingsPath = path.join(this.storageManager['baseDataPath'], 'settings.json');
-      // 统一读取入口内部已完成「损坏恢复 + schema 迁移」（H-4/H-12），
-      // 迁移/恢复产生变更时 needsWriteBack=true，此处原子回写。
+      // 统一读取入口内部已完成损坏恢复，恢复产生变更时 needsWriteBack=true，此处原子回写。
       const read = readSettingsFile(settingsPath, (msg, type, context) => this.sendLog(msg, type, context));
       if (read.needsWriteBack && read.data !== null) {
         atomicWriteJsonSync(settingsPath, read.data);
@@ -512,7 +511,7 @@ class StorageService {
     return sanitized;
   }
 
-  // 直接写入 settings.json 文件（兼容旧数据格式）
+  // 直接写入 settings.json 文件
   // 【H-2 消除双写】不再自行 writeFileSync，统一收敛到 StorageManager.writeToSettingsFile
   // 这一唯一同步原子写路径。原「本方法整文件覆盖 + set('settings') read-modify-write 二次覆盖」
   // 的双写是 lost-update 竞态的根源；收敛为单写后，Node 单线程事件循环保证写操作不交错。
@@ -535,7 +534,7 @@ class StorageService {
   /**
    * 异步读取 settings.json（spec §4.2 P3）。
    *
-   * 与同步 getSettings 行为一致：统一走 readSettingsFile（损坏恢复 + schema 迁移，H-4/H-12），
+   * 与同步 getSettings 行为一致：统一走 readSettingsFile（损坏恢复，H-4/H-12），
    * 文件不存在时回退到 StorageManager。
    *
    * 【重点标记 - L-4/ST-7】原实现名为异步实际同步——内部调用同步 readSettingsFile

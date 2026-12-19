@@ -189,18 +189,3 @@ export const VectorScopeSelector: React.FC<VectorScopeSelectorProps> = ({
     </div>
   );
 };
-
-export const VectorScopeTag: React.FC<{ scopeId: string }> = ({ scopeId }) => {
-  const availableScopes = useVectorStore(s => s.availableScopes);
-  const scope = availableScopes.find(s => s.id === scopeId);
-
-  if (!scope) {
-    return <Tag color="default">未知范围</Tag>;
-  }
-
-  return (
-    <Tooltip title={`${scope.sourceType}: ${scope.sourceName} (${scope.vectorCount} 条)`}>
-      <Tag color="purple">{scope.sourceName}</Tag>
-    </Tooltip>
-  );
-};

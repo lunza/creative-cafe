@@ -46,6 +46,7 @@ export const MODULE_GROUPS: ModuleGroup[] = [
       { moduleId: 'character-card.generate', name: '生成', description: '角色卡字段内容生成' },
       { moduleId: 'character-card.translate', name: '翻译', description: '角色卡内容翻译为中文' },
       { moduleId: 'character-card.polish', name: '润色', description: '角色卡内容文本润色' },
+      { moduleId: 'character-card.assistant', name: '智能助手', description: '角色卡编辑智能助手的系统提示词' },
     ],
   },
   {
@@ -74,8 +75,7 @@ export const MODULE_GROUPS: ModuleGroup[] = [
     modules: [
       { moduleId: 'creative-chat.dialogue', name: '对话模式指令', description: '角色扮演对话的核心系统提示词' },
       { moduleId: 'creative-chat.continuation', name: '续写模式指令', description: '内容续写的核心系统提示词' },
-      { moduleId: 'creative-chat.async-table-instructions', name: '异步表格整理指令', description: '记忆表格异步整理的详细指令' },
-      { moduleId: 'creative-chat.context-regions', name: '上下文区域分隔', description: '向量背景/记忆表格/异步指令的区域包装模板' },
+      { moduleId: 'creative-chat.context-regions', name: '上下文区域分隔', description: '向量背景/叙事记忆的区域包装模板' },
     ],
   },
 ];

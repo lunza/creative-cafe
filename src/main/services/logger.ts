@@ -5,6 +5,11 @@ import { getModuleLogDir } from './logPathService';
 /**
  * 统一的主进程日志服务
  * 提供 createLogger 工厂函数，按模块生成带有控制台输出与文件落盘能力的日志实例
+ *
+ * [2026-12-17] 性能治理：日志落盘由「逐行 statSync + appendFileSync」改为「内存缓冲 + 异步批量追加」。
+ * 原实现每写一行日志都在主进程事件循环上做同步磁盘 I/O，日志文件随使用时长增大后
+ * 单行写入成本上升，阻塞 IPC（页面加载/切换）响应；改为 200ms 节流批量写入，
+ * 文件大小检查改为本地计数（仅首次/轮转时 statSync），退出前由 flushAllLogsSync 同步兜底。
  */
 
 export interface Logger {
@@ -19,6 +24,9 @@ export type LogLevel = 'error' | 'warn' | 'info' | 'debug';
 // 日志文件相关配置
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 const MAX_FILES = 5; // 每个模块最多保留的日志文件数量
+// 缓冲刷盘间隔与立即刷盘阈值
+const FLUSH_INTERVAL_MS = 200;
+const FLUSH_BUFFER_BYTES = 64 * 1024;
 
 let currentLogLevel: LogLevel = 'info';
 
@@ -31,6 +39,22 @@ const LOG_LEVEL_PRIORITY: Record<string, number> = {
 
 export function setLogLevel(level: LogLevel): void {
   currentLogLevel = level;
+}
+
+// 已创建日志实例的同步刷盘函数集合，供进程退出前统一 flush
+const syncFlushers = new Set<() => void>();
+
+/**
+ * 进程退出前同步刷新所有日志实例的待写缓冲，避免异步批量写入丢失尾部日志。
+ */
+export function flushAllLogsSync(): void {
+  for (const flush of syncFlushers) {
+    try {
+      flush();
+    } catch (e) {
+      console.error('Failed to flush logs:', e);
+    }
+  }
 }
 
 // 将数字补齐为 2 位字符串
@@ -64,6 +88,13 @@ function getReadableTimestamp(date: Date): string {
 export function createLogger(moduleName: string): Logger {
   // 当前日志实例正在写入的文件路径，首次写入或轮转时创建
   let currentLogPath: string | null = null;
+  // 当前日志文件大小（上次 statSync 结果 + 本进程已入队/已写入字节数），避免每行 statSync
+  let currentLogSize = 0;
+  // 待写入缓冲与节流状态
+  let buffer: string[] = [];
+  let bufferBytes = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushing = false;
 
   // 根据当前日期生成日志文件路径：moduleName_YYYYMMDD.log（每天一个文件，同一天内持续追加）
   // 若当日文件已存在且达到大小上限，则追加序号（_1、_2…）避免覆盖当日数据
@@ -106,20 +137,17 @@ export function createLogger(moduleName: string): Logger {
     }
   }
 
-  // 确保存在可写的日志文件，必要时执行轮转
+  // 确保存在可写的日志文件，必要时执行轮转（仅首次与轮转时做一次 statSync）
   function ensureLogFile(): string {
     if (currentLogPath) {
-      // 检查当前文件大小，超过上限则轮转
-      try {
-        const stats = fs.statSync(currentLogPath);
-        if (stats.size >= MAX_FILE_SIZE) {
-          currentLogPath = createNewLogFile();
-          cleanupOldLogFiles();
-        }
-      } catch (e) {
-        // 文件可能尚不存在，重新创建
+      if (currentLogSize >= MAX_FILE_SIZE) {
         currentLogPath = createNewLogFile();
         cleanupOldLogFiles();
+        try {
+          currentLogSize = fs.statSync(currentLogPath).size;
+        } catch {
+          currentLogSize = 0;
+        }
       }
       return currentLogPath;
     }
@@ -127,10 +155,81 @@ export function createLogger(moduleName: string): Logger {
     // 首次写入：创建新文件
     currentLogPath = createNewLogFile();
     cleanupOldLogFiles();
+    try {
+      currentLogSize = fs.statSync(currentLogPath).size;
+    } catch {
+      currentLogSize = 0;
+    }
     return currentLogPath;
   }
 
-  // 核心写入逻辑：同时输出到控制台与文件
+  // 异步批量刷盘：把当前缓冲合并后一次性 append，写失败仅记录控制台错误
+  function flushAsync(): void {
+    if (flushing || buffer.length === 0) return;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    const chunks = buffer.join('');
+    const bytes = Buffer.byteLength(chunks, 'utf8');
+    buffer = [];
+    bufferBytes = 0;
+    try {
+      const logPath = ensureLogFile();
+      currentLogSize += bytes;
+      flushing = true;
+      fs.promises.appendFile(logPath, chunks, 'utf8')
+        .catch((e) => {
+          console.error('Failed to write to log file:', e);
+        })
+        .finally(() => {
+          flushing = false;
+          // 写入期间又有新日志入队时继续调度
+          if (buffer.length > 0 && !flushTimer) {
+            scheduleFlush();
+          }
+        });
+    } catch (e) {
+      flushing = false;
+      console.error('Failed to write to log file:', e);
+    }
+  }
+
+  function scheduleFlush(): void {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushAsync();
+    }, FLUSH_INTERVAL_MS);
+    // 不因日志定时器阻止进程退出
+    if (typeof (flushTimer as any).unref === 'function') {
+      (flushTimer as any).unref();
+    }
+  }
+
+  // 同步刷盘：进程退出前兜底，确保缓冲不丢
+  function flushSync(): void {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (buffer.length === 0) return;
+    const chunks = buffer.join('');
+    const bytes = Buffer.byteLength(chunks, 'utf8');
+    buffer = [];
+    bufferBytes = 0;
+    try {
+      const logPath = ensureLogFile();
+      currentLogSize += bytes;
+      fs.appendFileSync(logPath, chunks, 'utf8');
+    } catch (e) {
+      console.error('Failed to write to log file:', e);
+    }
+  }
+
+  syncFlushers.add(flushSync);
+
+  // 核心写入逻辑：同时输出到控制台与内存缓冲（由异步批量刷盘落文件）
   function writeLog(level: string, message: string, details?: string, context?: any): void {
     // 日志级别过滤：仅输出配置级别及以上级别的日志
     const logPriority = LOG_LEVEL_PRIORITY[level] || 0;
@@ -156,9 +255,8 @@ export function createLogger(moduleName: string): Logger {
         break;
     }
 
-    // 文件落盘
+    // 拼装日志行并放入内存缓冲
     try {
-      const logPath = ensureLogFile();
       const timestamp = getReadableTimestamp(new Date());
 
       // 行格式：[YYYY-MM-DD HH:mm:ss] [LEVEL] [moduleName] message
@@ -176,7 +274,14 @@ export function createLogger(moduleName: string): Logger {
       }
 
       // 条目之间以 \n 分隔
-      fs.appendFileSync(logPath, logLine + '\n');
+      const line = logLine + '\n';
+      buffer.push(line);
+      bufferBytes += Buffer.byteLength(line, 'utf8');
+      if (bufferBytes >= FLUSH_BUFFER_BYTES) {
+        flushAsync();
+      } else {
+        scheduleFlush();
+      }
     } catch (e) {
       console.error('Failed to write to log file:', e);
     }

@@ -2,7 +2,7 @@
  * 底部操作表（Spec: refactor-mobile-bedside-chat-ux / Task 5）
  * [2026-10-22] 新增：替代气泡下方 12sp 小按钮行，长按消息或点气泡"⋯"打开。
  *
- * 通用 ActionSheet 同时供对话页"⋯"菜单（记忆表格/阅读外观/清空）复用；
+ * 通用 ActionSheet 同时供对话页"⋯"菜单（阅读外观/清空）复用；
  * 表项高度 ≥52dp，底部安全区留白，禁用项降低透明度但仍显示（便于理解当前不可用）。
  */
 
@@ -121,6 +121,10 @@ interface MessageActionSheetProps {
   onRollback: (messageId: string) => void;
   onGenerateImage: (messageId: string) => void;
   onViewPortrait: () => void;
+  /** [2026-12-19 v2.7.0] 继续生成 / 编辑（对齐桌面端） */
+  onContinue: (messageId: string) => void;
+  canContinue: boolean;
+  onEdit: (message: ChatMessage) => void;
 }
 
 /** 消息操作表：AI（复制/重新生成/查看立绘/生成图片）与用户（复制/卷回）两套项 */
@@ -137,6 +141,9 @@ export function MessageActionSheet({
   onRollback,
   onGenerateImage,
   onViewPortrait,
+  onContinue,
+  canContinue,
+  onEdit,
 }: MessageActionSheetProps) {
   const body = message ? splitThink(message.content).body : '';
   const items: ActionSheetItem[] = message
@@ -147,6 +154,14 @@ export function MessageActionSheet({
             label: '复制',
             icon: 'content-copy',
             onPress: () => onCopy(message.content),
+          },
+          {
+            key: 'edit',
+            label: '编辑消息',
+            icon: 'pencil-outline',
+            hint: '修改后立即保存到电脑端对话记录',
+            disabled: streaming,
+            onPress: () => onEdit(message),
           },
           {
             key: 'rollback',
@@ -170,6 +185,24 @@ export function MessageActionSheet({
             icon: 'refresh',
             disabled: streaming,
             onPress: () => onRegenerate(message.id),
+          },
+          ...(canContinue
+            ? [{
+                key: 'continue',
+                label: '继续生成',
+                icon: 'arrow-right-bold-box-outline',
+                hint: '接着这条回复继续写（不新增用户消息）',
+                disabled: streaming,
+                onPress: () => onContinue(message.id),
+              } as ActionSheetItem]
+            : []),
+          {
+            key: 'edit',
+            label: '编辑消息',
+            icon: 'pencil-outline',
+            hint: '修改后立即保存到电脑端对话记录',
+            disabled: streaming,
+            onPress: () => onEdit(message),
           },
           {
             key: 'portrait',

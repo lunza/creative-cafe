@@ -282,6 +282,69 @@ export function resolveThinkingMode(
   return getModelSeriesPreset(seriesId)?.thinking;
 }
 
+/**
+ * [2026-12-18] 判断模型名是否属于「混合思考系列」（与 AIService.probeThinkingCapability 同源关键词）。
+ *
+ * 用途：当用户把「思考内容处理」设为「折叠展示」、引擎思考模式为「跟随系列/自动」且
+ * 未选择模型系列（thinking_mode 存为 undefined）时，为 DeepSeek / Qwen3 / GLM 等
+ * 混合思考模型自动注入 enable_thinking=true，避免模板默认 thinking=false 导致
+ * 折叠块永远为空。引擎显式设 'off' 时不触发（尊重用户关闭选择）。
+ * 前端与主进程共用（shared 层纯函数）。
+ */
+export function isHybridThinkingModelName(
+  modelName: string | undefined | null,
+  modelSeries?: string | null
+): boolean {
+  const lower = `${String(modelName || '')} ${String(modelSeries || '')}`.toLowerCase();
+  if (!lower.trim()) return false;
+  const keywords = ['thinking', 'reasoning', 'r1', 'o1', 'o3', 'qwq'];
+  const hybridThinkingSeries = [
+    'deepseek',
+    'glm',
+    'qwen3',
+    'kimi',
+    'minimax',
+    'gpt-oss',
+  ];
+  return keywords.some(kw => lower.includes(kw)) || hybridThinkingSeries.some(kw => lower.includes(kw));
+}
+
+/** 思考强度档位（OpenAI 兼容字段 reasoning_effort，llama.cpp 会绑定到模板变量 reasoning_effort / reasoning_strength） */
+export type ReasoningEffortLevel = 'low' | 'medium' | 'high' | 'max';
+
+/**
+ * [2026-12-18] 解析 DeepSeek 模型应发送的 reasoning_effort。
+ *
+ * 背景（v2.4.1 遗留）：DeepSeek V4 / V4-Flash 的官方 llama.cpp 模板只有在请求携带
+ * `reasoning_effort: 'high' | 'max'` 时才会注入长思考指令（reasoning_effort_high /
+ * reasoning_effort_max）；不带该字段时模板照常进入思考，但只做极短思考（约几十字），
+ * 表现为「思考太少了」。V4 支持 {max}，V4-Flash-0731 支持 {high, max}，故默认发 max
+ * 兼容两者；DeepSeek V3.2 / R1 等模板忽略未知变量，无副作用。
+ *
+ * 安全边界：
+ * - 仅对 model_name 含 deepseek 的模型生效（其它严格模板如 Qwen4 会拒绝 'max' 导致 400）；
+ * - 官方 api.deepseek.com 不消费该字段，直接跳过（避免未知参数风险）；
+ * - 引擎显式配置且非 'auto' 时优先使用用户值。
+ *
+ * @param modelName 引擎模型名
+ * @param apiUrl 引擎 API 地址（用于排除官方 API）
+ * @param configured 引擎级 reasoning_effort 配置（'auto'/空 = 使用默认 max）
+ */
+export function resolveReasoningEffort(
+  modelName: string | undefined | null,
+  apiUrl?: string | null,
+  configured?: ReasoningEffortLevel | 'auto' | null,
+  modelSeries?: string | null
+): ReasoningEffortLevel | undefined {
+  // [2026-12-18 v2.4.3] 兼容网关别名：Gateway 引擎 model_name=ProxyModel、model_series=deepseek
+  // 或引擎名含 deepseek 时同样视为 DeepSeek 部署（原实现只认 model_name，导致 reasoning_effort 未发送）。
+  const lower = `${String(modelName || '')} ${String(modelSeries || '')}`.toLowerCase();
+  if (!lower.includes('deepseek')) return undefined;
+  if (String(apiUrl || '').toLowerCase().includes('api.deepseek.com')) return undefined;
+  if (configured && configured !== 'auto') return configured;
+  return 'max';
+}
+
 /** 通用基线参数（各处硬编码兜底值的统一来源） */
 export const GENERIC_MODEL_PARAMS: EngineModelPresetParams =
   getModelSeriesPreset(GENERIC_MODEL_SERIES_ID)!.params;

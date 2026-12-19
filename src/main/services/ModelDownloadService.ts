@@ -1,7 +1,7 @@
 import { ipcMain } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getProjectRoot } from '../utils/appPath';
+import { getModelsDir } from '../utils/appPath';
 
 export class ModelDownloadService {
   private cacheDir: string | null = null;
@@ -9,7 +9,7 @@ export class ModelDownloadService {
 
   private getCacheDir(): string {
     if (!this.cacheDir) {
-      this.cacheDir = path.join(getProjectRoot(), 'models');
+      this.cacheDir = getModelsDir();
     }
     return this.cacheDir;
   }

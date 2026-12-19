@@ -3,7 +3,7 @@
  *
  * 能力：
  * - 历史列表：自动存档 + 手动快照（chatVersion.getVersions），显示序号/时间/消息数
- * - 手动快照：备注 + 一键创建全局快照（createLinkedVersion：聊天版本 + 记忆表格快照联动）
+ * - 手动快照：备注 + 一键创建全局快照（createLinkedVersion：创建聊天版本并写入版本索引）
  * - 恢复：读取版本内容（getVersionContent）→ 整段对话回退到该时间点（UPDATE_MESSAGES）
  * - 删除：移除版本文件
  */

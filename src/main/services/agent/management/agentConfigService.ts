@@ -193,17 +193,6 @@ export class AgentConfigService {
     // 加载已有配置到缓存
     this.loadCache();
 
-    // 迁移：删除旧的三个预置智能体（dialogue-agent/writing-agent/worldbook-agent）
-    const LEGACY_AGENT_IDS = ['dialogue-agent', 'writing-agent', 'worldbook-agent'];
-    for (const legacyId of LEGACY_AGENT_IDS) {
-      if (this.cache.has(legacyId)) {
-        const stmt = backend.prepare('DELETE FROM agent_configs WHERE id = ?');
-        stmt.run(legacyId);
-        this.cache.delete(legacyId);
-        console.log(`[AgentConfigService] Migrated: removed legacy agent "${legacyId}"`);
-      }
-    }
-
     // 注册/更新系统预置智能体（upsert：已存在的记录也会被更新）
     // 【重要】不能简单 skip 已有记录，否则代码中新增的 isSystem/description/skills
     // 等字段变更无法同步到数据库，导致运行时 isSystem=false 等问题

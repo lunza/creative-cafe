@@ -79,7 +79,6 @@ export interface ChatMessage {
  * @property versionSequenceNumber  版本序号
  * @property allVersions            全部版本摘要列表
  * @property versionLinkId          版本链 ID（可选）
- * @property tableSnapshotExists    是否存在表格快照（可选）
  * @property consistencyStatus      一致性状态（可选）
  */
 export interface ChatMessageVersionInfo {
@@ -88,7 +87,6 @@ export interface ChatMessageVersionInfo {
   versionSequenceNumber: number;
   allVersions: ChatVersionSummary[];
   versionLinkId?: string;
-  tableSnapshotExists?: boolean;
   consistencyStatus?: 'matched' | 'mismatched' | 'partial';
 }
 
@@ -101,7 +99,6 @@ export interface ChatMessageVersionInfo {
  * @property timestamp            时间戳（ms）
  * @property messageCount         消息数
  * @property versionLinkId        版本链 ID（可选）
- * @property tableSnapshotExists  是否存在表格快照（可选）
  */
 export interface ChatVersionSummary {
   fileName: string;
@@ -110,7 +107,6 @@ export interface ChatVersionSummary {
   timestamp: number;
   messageCount: number;
   versionLinkId?: string;
-  tableSnapshotExists?: boolean;
 }
 
 /**
@@ -162,23 +158,4 @@ export interface SillyTavernChatMessage {
   swipe_id?: number;
   swipe_info?: any[];
   hash_sheets?: any;
-}
-
-/**
- * ChatVectorizationService 使用的聊天消息
- *
- * 该接口兼容 SillyTavern 格式（name / create_date）与项目原生格式（role / content），
- * 并保留索引签名以容纳未声明字段。仅用于 ChatVectorizationService 内部消费。
- *
- * @property role        消息角色（user / assistant / system）
- * @property content     消息正文
- * @property name        发言者显示名（可选，SillyTavern 格式）
- * @property create_date 创建时间戳（可选，SillyTavern 格式，毫秒数值）
- */
-export interface ChatVectorizationMessage {
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  name?: string;
-  create_date?: number;
-  [key: string]: any;
 }

@@ -36,11 +36,6 @@ const LOCAL_MODEL_DIMENSIONS: Record<string, number> = {
   'onnx-community/Qwen3-Embedding-8B-ONNX': 4096,
 };
 
-// 旧模型名 → 新模型名迁移映射（用户已保存的设置中可能仍含旧名称）
-const MODEL_NAME_MIGRATION: Record<string, string> = {
-  'electroglyph/Qwen3-Embedding-0.6B-ONNX-uint8': 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
-};
-
 // 属性分组配置
 const CONFIG_GROUPS: VectorConfigGroup = {
   common: {
@@ -110,18 +105,15 @@ const VectorConfigPanel = forwardRef<VectorConfigPanelRef, VectorConfigPanelProp
     defaults: DEFAULT_VECTOR_CONFIGS[activeEmbeddingMode === 'local' ? 'local' : 'remote'],
     onDirtyChange,
     buildInitialValues: (saved) => {
-      const migrated = { ...(saved || {}) };
-      if (migrated.localModel && MODEL_NAME_MIGRATION[migrated.localModel]) {
-        migrated.localModel = MODEL_NAME_MIGRATION[migrated.localModel];
-      }
-      const mode = (migrated.embeddingMode as EmbeddingMode) || 'remote';
+      const savedValues = { ...(saved || {}) };
+      const mode = (savedValues.embeddingMode as EmbeddingMode) || 'remote';
       if (mode === 'disabled') {
-        return { embeddingMode: mode, ...migrated };
+        return { embeddingMode: mode, ...savedValues };
       }
       return {
         embeddingMode: mode,
         ...DEFAULT_VECTOR_CONFIGS[mode === 'local' ? 'local' : 'remote'],
-        ...migrated,
+        ...savedValues,
       };
     },
     buildResetValues: () => ({ embeddingMode: 'remote', ...DEFAULT_VECTOR_CONFIGS.remote }),

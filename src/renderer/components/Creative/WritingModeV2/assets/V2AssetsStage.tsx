@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Empty, theme } from 'antd';
+import { Button, Empty, theme } from 'antd';
 import {
   DatabaseOutlined,
   FontSizeOutlined,
@@ -11,6 +11,7 @@ import V2ResourceBindingPanel from './V2ResourceBindingPanel';
 import V2StyleLearningPanel from './V2StyleLearningPanel';
 import V2TemplatePanel from './V2TemplatePanel';
 import V2MangaStage from '../manga/V2MangaStage';
+import { useUIStore } from '../../../../stores/uiStore';
 
 interface V2AssetsStageProps {
   /** 当前项目（素材绑定为项目级；风格学习/模板管理为全局，可为 null） */
@@ -64,7 +65,16 @@ const V2AssetsStage: React.FC<V2AssetsStageProps> = ({ project }) => {
               <Empty description="素材绑定为项目级，请先在「项目列表」选择或新建项目" />
             </div>
           ))}
-        {tab === 'style' && <V2StyleLearningPanel />}
+        {tab === 'style' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+              <Button size="small" onClick={() => useUIStore.getState().setActiveTab('style-center')}>
+                在风格中心打开
+              </Button>
+            </div>
+            <V2StyleLearningPanel />
+          </div>
+        )}
         {tab === 'template' && <V2TemplatePanel />}
         {tab === 'manga' && <V2MangaStage />}
       </div>

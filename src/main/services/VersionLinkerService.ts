@@ -11,12 +11,6 @@ export interface VersionLinkRecord {
     filePath: string;
     messageCount: number;
   };
-  tableSnapshot: {
-    exists: boolean;
-    filePath: string;
-    sheetCount: number;
-    totalRows: number;
-  };
   consistencyStatus: 'matched' | 'mismatched' | 'partial';
 }
 
@@ -29,7 +23,7 @@ export interface VersionIndex {
 export interface ChangeLogEntry {
   timestamp: number;
   versionLinkId: string;
-  action: 'create_chat_version' | 'create_table_snapshot' | 'create_linked_version' | 'edit_version' | 'delete_version' | 'migrate_snapshot' | 'consistency_check';
+  action: 'create_chat_version' | 'create_linked_version' | 'edit_version' | 'delete_version' | 'consistency_check';
   source: 'user' | 'ai' | 'system';
   description: string;
   affectedFiles: string[];
@@ -42,7 +36,6 @@ export interface ConsistencyReport {
   partialCount: number;
   mismatchedCount: number;
   orphanedChatFiles: string[];
-  orphanedTableFiles: string[];
   details: Array<{
     versionLinkId: string;
     status: 'matched' | 'mismatched' | 'partial';
@@ -144,21 +137,17 @@ class VersionLinkerService {
     characterCardName: string,
     options: {
       messages?: any[];
-      tableData?: any;
       metadata?: any;
       triggerType?: 'auto' | 'manual' | 'aiOrganize';
       source?: 'user' | 'ai' | 'system';
       description?: string;
       // 复用已存在的聊天版本文件（由 chatVersionService.createVersion 创建）。
-      // 提供后跳过聊天版本创建，仅创建表格快照并关联到该文件，保持版本ID一致。
+      // 提供后跳过聊天版本创建，仅把该文件关联进版本索引，保持版本ID一致。
       existingChatVersionFilePath?: string;
     } = {}
   ): Promise<VersionLinkRecord> {
     const characterDir = this.getCharacterDir(characterCardName);
     const chatDir = path.join(characterDir, 'versions', 'chat');
-    const tableDir = path.join(characterDir, 'versions', 'table');
-
-    await fs.mkdir(tableDir, { recursive: true });
 
     // 决定 versionLinkId / 聊天版本文件（复用或新建）
     let versionLinkId: string;
@@ -203,42 +192,6 @@ class VersionLinkerService {
       });
     }
 
-    const tableTimestamp = Date.now();
-    const tableFilePath = path.join(tableDir, `${versionLinkId}.json`);
-    const sheets = options.tableData ? Object.keys(options.tableData) : [];
-    const headers: Record<string, string[]> = {};
-    const data: Record<string, any[]> = {};
-    let totalRows = 0;
-
-    for (const sheet of sheets) {
-      const sheetData = options.tableData?.[sheet] || [];
-      data[sheet] = sheetData;
-      headers[sheet] = sheetData.length > 0 ? Object.keys(sheetData[0]) : [];
-      totalRows += sheetData.length;
-    }
-
-    const tableSnapshotData = {
-      versionLinkId,
-      timestamp: tableTimestamp,
-      characterCardName,
-      sheets,
-      headers,
-      data,
-      metadata: {
-        sheetCount: sheets.length,
-        totalRows,
-      },
-    };
-    await fs.writeFile(tableFilePath, JSON.stringify(tableSnapshotData, null, 2), 'utf8');
-
-    await this.addChangeLog(characterCardName, {
-      versionLinkId,
-      action: 'create_table_snapshot',
-      source: options.source || 'user',
-      description: options.description || 'Created table snapshot',
-      affectedFiles: [tableFilePath],
-    });
-
     const index = await this.getVersionIndex(characterCardName);
 
     const linkRecord: VersionLinkRecord = {
@@ -250,13 +203,7 @@ class VersionLinkerService {
         filePath: chatFilePath,
         messageCount,
       },
-      tableSnapshot: {
-        exists: true,
-        filePath: tableFilePath,
-        sheetCount: sheets.length,
-        totalRows,
-      },
-      consistencyStatus: Math.abs(tableTimestamp - chatTimestamp) <= 5000 ? 'matched' : 'partial',
+      consistencyStatus: 'matched',
     };
 
     index.versions.push(linkRecord);
@@ -270,7 +217,7 @@ class VersionLinkerService {
       action: 'create_linked_version',
       source: options.source || 'user',
       description: options.description || 'Created linked version',
-      affectedFiles: [chatFilePath, tableFilePath],
+      affectedFiles: [chatFilePath],
     });
 
     return linkRecord;
@@ -278,7 +225,7 @@ class VersionLinkerService {
 
   /**
    * 版本上限控制：当联动版本数超过 MAX_LINKED_VERSIONS 时，
-   * 按 timestamp 升序删除最旧版本（聊天版本文件 + 表格快照文件 + 索引记录）。
+   * 按 timestamp 升序删除最旧版本（聊天版本文件 + 索引记录）。
    */
   private async enforceVersionLimit(characterCardName: string, index: VersionIndex): Promise<void> {
     if (index.versions.length <= this.MAX_LINKED_VERSIONS) {
@@ -296,18 +243,12 @@ class VersionLinkerService {
       } catch {
         // 文件可能不存在，忽略
       }
-      // 删除表格快照文件
-      try {
-        await fs.unlink(record.tableSnapshot.filePath);
-      } catch {
-        // 文件可能不存在，忽略
-      }
       await this.addChangeLog(characterCardName, {
         versionLinkId: record.versionLinkId,
         action: 'delete_version',
         source: 'system',
         description: `Exceeded MAX_LINKED_VERSIONS (${this.MAX_LINKED_VERSIONS}), removed oldest linked version`,
-        affectedFiles: [record.chatVersion.filePath, record.tableSnapshot.filePath],
+        affectedFiles: [record.chatVersion.filePath],
       });
     }
 
@@ -319,13 +260,11 @@ class VersionLinkerService {
   async getLinkedVersion(
     characterCardName: string,
     versionLinkId: string
-  ): Promise<{ chatVersion: any | null; tableSnapshot: any | null; linkRecord: VersionLinkRecord | null }> {
+  ): Promise<{ chatVersion: any | null; linkRecord: VersionLinkRecord | null }> {
     const characterDir = this.getCharacterDir(characterCardName);
     const chatFilePath = path.join(characterDir, 'versions', 'chat', `${versionLinkId}.json`);
-    const tableFilePath = path.join(characterDir, 'versions', 'table', `${versionLinkId}.json`);
 
     let chatVersion: any | null = null;
-    let tableSnapshot: any | null = null;
 
     try {
       const chatContent = await fs.readFile(chatFilePath, 'utf8');
@@ -333,27 +272,19 @@ class VersionLinkerService {
     } catch {
     }
 
-    try {
-      const tableContent = await fs.readFile(tableFilePath, 'utf8');
-      tableSnapshot = JSON.parse(tableContent);
-    } catch {
-    }
-
     const index = await this.getVersionIndex(characterCardName);
     const linkRecord = index.versions.find(v => v.versionLinkId === versionLinkId) || null;
 
-    return { chatVersion, tableSnapshot, linkRecord };
+    return { chatVersion, linkRecord };
   }
 
   async verifyConsistency(characterCardName: string): Promise<ConsistencyReport> {
     const characterDir = this.getCharacterDir(characterCardName);
     const chatDir = path.join(characterDir, 'versions', 'chat');
-    const tableDir = path.join(characterDir, 'versions', 'table');
 
     const index = await this.getVersionIndex(characterCardName);
 
     const chatFiles = new Set<string>();
-    const tableFiles = new Set<string>();
 
     try {
       await fs.access(chatDir);
@@ -366,30 +297,12 @@ class VersionLinkerService {
     } catch {
     }
 
-    try {
-      await fs.access(tableDir);
-      const files = await fs.readdir(tableDir);
-      for (const file of files) {
-        if (file.endsWith('.json')) {
-          tableFiles.add(file.replace('.json', ''));
-        }
-      }
-    } catch {
-    }
-
     const indexedIds = new Set(index.versions.map(v => v.versionLinkId));
 
     const orphanedChatFiles: string[] = [];
     for (const chatFile of chatFiles) {
       if (!indexedIds.has(chatFile)) {
         orphanedChatFiles.push(path.join(chatDir, `${chatFile}.json`));
-      }
-    }
-
-    const orphanedTableFiles: string[] = [];
-    for (const tableFile of tableFiles) {
-      if (!indexedIds.has(tableFile)) {
-        orphanedTableFiles.push(path.join(tableDir, `${tableFile}.json`));
       }
     }
 
@@ -408,52 +321,13 @@ class VersionLinkerService {
       let status: 'matched' | 'mismatched' | 'partial' = 'matched';
 
       const chatExists = chatFiles.has(record.versionLinkId);
-      const tableExists = tableFiles.has(record.versionLinkId);
 
-      if (!chatExists && !tableExists) {
-        issues.push('Both chat version and table snapshot files are missing');
-        status = 'mismatched';
-      } else if (!chatExists) {
+      if (!chatExists) {
         issues.push('Chat version file is missing');
         status = 'mismatched';
-      } else if (!tableExists) {
-        issues.push('Table snapshot file is missing');
-        status = 'mismatched';
       } else {
-        let chatTimestamp = 0;
-        let tableTimestamp = 0;
-
-        try {
-          const chatContent = await fs.readFile(path.join(chatDir, `${record.versionLinkId}.json`), 'utf8');
-          const chatData = JSON.parse(chatContent);
-          chatTimestamp = chatData.timestamp || 0;
-        } catch {
-          issues.push('Failed to read chat version file');
-        }
-
-        try {
-          const tableContent = await fs.readFile(path.join(tableDir, `${record.versionLinkId}.json`), 'utf8');
-          const tableData = JSON.parse(tableContent);
-          tableTimestamp = tableData.timestamp || 0;
-        } catch {
-          issues.push('Failed to read table snapshot file');
-        }
-
-        if (chatTimestamp > 0 && tableTimestamp > 0) {
-          const diff = Math.abs(tableTimestamp - chatTimestamp);
-          if (diff > 5000) {
-            issues.push(`Timestamp difference (${diff}ms) exceeds 5000ms threshold`);
-            status = 'partial';
-          }
-        }
-
         if (record.chatVersion.messageCount === 0 && issues.length === 0) {
           issues.push('Chat version has 0 messages');
-          status = 'partial';
-        }
-
-        if (record.tableSnapshot.sheetCount === 0 && issues.length === 0) {
-          issues.push('Table snapshot has 0 sheets');
           status = 'partial';
         }
       }
@@ -484,7 +358,6 @@ class VersionLinkerService {
       partialCount,
       mismatchedCount,
       orphanedChatFiles,
-      orphanedTableFiles,
       details,
     };
   }

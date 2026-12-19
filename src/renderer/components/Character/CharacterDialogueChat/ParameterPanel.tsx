@@ -240,7 +240,7 @@ const ParameterPanel: React.FC<ParameterPanelProps> = ({
     };
 
     return (
-      <div key={config.key} className="parameter-item">
+      <div key={config.key} className="parameter-item" data-param-id={config.key}>
         <div className="parameter-header">
           <div className="parameter-label-group">
             <span className="parameter-label">{config.label}</span>
@@ -350,7 +350,7 @@ const ParameterPanel: React.FC<ParameterPanelProps> = ({
 
           {/* 回复长度引导（Spec: fix-ai-response-length-degradation / Task 7） */}
           {/* Slider 写入 customParameters.min_response_chars，PromptBuilder 读取并注入系统提示末尾。 */}
-          <div className="parameter-min-response-chars-section" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
+          <div className="parameter-min-response-chars-section" data-param-id="min_response_chars" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
             <div className="parameter-header">
               <div className="parameter-label-group">
                 <span className="parameter-label" style={{ fontSize: 13 }}>回复长度引导</span>
@@ -374,7 +374,7 @@ const ParameterPanel: React.FC<ParameterPanelProps> = ({
           </div>
 
           {/* 语言要求 */}
-          <div className="parameter-language-section" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
+          <div className="parameter-language-section" data-param-id="language" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
             <div className="parameter-language-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
               <div className="parameter-label-group" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <span className="parameter-label" style={{ fontSize: 13 }}>语言</span>
@@ -397,11 +397,11 @@ const ParameterPanel: React.FC<ParameterPanelProps> = ({
           </div>
 
           {/* Think 标签处理（合并原 strip_think_tags + show_thinking 两开关） */}
-          <div className="parameter-think-tag-mode-section" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
+          <div className="parameter-think-tag-mode-section" data-param-id="think_tag_mode" style={{ paddingTop: 12, borderTop: '1px dashed rgba(255,255,255,0.1)' }}>
             <div className="parameter-think-tag-mode-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
               <div className="parameter-label-group" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <span className="parameter-label" style={{ fontSize: 13 }}>思考内容处理</span>
-                <Tooltip title="控制 AI 回复中 think/thinking/thought 推理标签的处理方式。移除：存储前彻底剥离；仅渲染剥离：存储保留但界面不可见；折叠展示：以可展开折叠块显示 AI 思考过程。">
+                <Tooltip title="控制 AI 回复中 think/thinking/thought 推理标签的处理方式。移除：存储前彻底剥离；仅渲染剥离：存储保留但界面不可见；折叠展示：以可展开折叠块显示 AI 思考过程（DeepSeek 等混合思考模型在引擎「思考模式=跟随系列/自动」时会据此自动开启请求级思考）。">
                   <QuestionCircleOutlined className="parameter-tooltip-icon" />
                 </Tooltip>
               </div>

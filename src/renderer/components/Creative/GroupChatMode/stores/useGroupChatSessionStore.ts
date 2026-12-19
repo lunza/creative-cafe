@@ -234,8 +234,3 @@ export const useGroupChatSessionStore = create<GroupChatSessionStore>((set, get)
     }));
   },
 }));
-
-/** 为引擎提供稳定的会话读写句柄（避免 React 闭包拿到旧会话） */
-export function getGroupChatSessionSnapshot(): GroupChatSession | null {
-  return useGroupChatSessionStore.getState().current;
-}

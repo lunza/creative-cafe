@@ -189,5 +189,3 @@ export class VectorCache {
     return `emb_${Math.abs(hash)}`;
   }
 }
-
-export const vectorCache = new VectorCache();

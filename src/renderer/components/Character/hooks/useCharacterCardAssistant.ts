@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AIEngine } from '../../../types/setting';
 import { sendAssistantAIStreamRequest } from '../../../utils/characterAIUtils';
-import { ASSISTANT_SYSTEM_PROMPT, buildAssistantCharacterContext } from '../../../utils/promptTemplates';
+import { buildAssistantCharacterContext } from '../../../utils/promptTemplates';
 import type { AssistantMessage } from '@shared/types';
 
 export interface UseCharacterCardAssistantArgs {
@@ -220,10 +220,16 @@ export function useCharacterCardAssistant(args: UseCharacterCardAssistantArgs): 
       const recentHistory = baseMessages.slice(-MAX_HISTORY_ROUNDS * 2);
       // 拼接 AI 引擎中配置的全局 system_prompt（与 useWorldBookAIOperations 等模块保持同一惯例）
       const globalSystemPrompt = activeEngine.system_prompt?.trim();
-      const assistantSystemPrompt = `${ASSISTANT_SYSTEM_PROMPT}\n\n${contextBlock}`;
-      const systemPrompt = globalSystemPrompt
-        ? `${globalSystemPrompt}\n\n${assistantSystemPrompt}`
-        : assistantSystemPrompt;
+      // 【P1-2】助手系统提示词统一由提示词模板服务提供，可在提示词管理中编辑；
+      // buildPrompt 已自动前置活跃引擎的全局 system_prompt（同 useCharacterAIOperations），此处不再重复拼接
+      const promptResult = await window.electronAPI.prompt.build('character-card.assistant', {});
+      if (!promptResult.success || !promptResult.data) {
+        throw new Error('获取提示词模板失败: ' + (promptResult.error || '未知错误'));
+      }
+      if (promptResult.data.missingTemplate) {
+        throw new Error('提示词模板缺失（可能数据文件损坏），请在提示词管理模块检查');
+      }
+      const systemPrompt = `${promptResult.data.systemPrompt}\n\n${contextBlock}`;
       const historyMessages = recentHistory.map((m) => ({
         role: m.role as 'user' | 'assistant',
         content: m.content,

@@ -95,11 +95,44 @@ export interface AssetManifest {
 
 class AssetService {
   private assetRootDir: string;
+  private manifestLocks = new Map<string, Promise<void>>();
 
   constructor() {
     this.assetRootDir = path.join(getUserDataPath(), 'data', 'character-assets');
     console.log('[AssetService] Asset root directory:', this.assetRootDir);
     this.ensureRootDirectoryExists();
+  }
+
+  /** 原子写入：先写临时文件再 rename，避免中途崩溃留下半截 PNG / manifest。 */
+  private async atomicWriteFile(filePath: string, data: string | Buffer): Promise<void> {
+    const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await fs.writeFile(tmpPath, data);
+      await fs.rename(tmpPath, filePath);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** 按 manifest 路径串行化「读-改-写」，避免并发保存互相覆盖丢失条目。 */
+  private async withManifestLock<T>(manifestPath: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.manifestLocks.get(manifestPath) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.manifestLocks.set(manifestPath, tail);
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.manifestLocks.get(manifestPath) === tail) {
+        this.manifestLocks.delete(manifestPath);
+      }
+    }
   }
 
   /**
@@ -328,22 +361,23 @@ class AssetService {
       // 剥离可能的 data URI 前缀
       const base64Data = imageBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
       const buffer = Buffer.from(base64Data, 'base64');
-      await fs.writeFile(imagePath, buffer);
+      await this.atomicWriteFile(imagePath, buffer);
       console.log('[AssetService] saveAsset: image written to', imagePath);
 
-      // 更新 manifest
-      const manifest = await this.listAssets(characterCardId, assetType);
-      manifest.assets[assetId] = {
-        id: assetId,
-        type: assetType,
-        ...(slot !== undefined ? { slot } : {}),
-        image: imageFileName,
-        createdAt: new Date().toISOString(),
-      };
-
+      // 更新 manifest（串行读改写 + 原子落盘）
       const manifestPath = path.join(assetTypeDir, 'manifest.json');
-      await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-      console.log('[AssetService] saveAsset: manifest updated for', assetType, assetId);
+      await this.withManifestLock(manifestPath, async () => {
+        const manifest = await this.listAssets(characterCardId, assetType);
+        manifest.assets[assetId] = {
+          id: assetId,
+          type: assetType,
+          ...(slot !== undefined ? { slot } : {}),
+          image: imageFileName,
+          createdAt: new Date().toISOString(),
+        };
+        await this.atomicWriteFile(manifestPath, JSON.stringify(manifest, null, 2));
+        console.log('[AssetService] saveAsset: manifest updated for', assetType, assetId);
+      });
 
       return { success: true, imagePath };
     } catch (error) {
@@ -401,20 +435,22 @@ class AssetService {
         }
       }
 
-      // 更新 manifest
-      const manifest = await this.listAssets(characterCardId, assetType);
-      if (manifest.assets[assetId]) {
-        delete manifest.assets[assetId];
-        // 确保 assetTypeDir 存在（listAssets 不会创建目录，仅 getAssetTypeDir 会）
-        if (!fsSync.existsSync(assetTypeDir)) {
-          await fs.mkdir(assetTypeDir, { recursive: true });
+      // 更新 manifest（串行读改写 + 原子落盘）
+      const manifestPath = path.join(assetTypeDir, 'manifest.json');
+      await this.withManifestLock(manifestPath, async () => {
+        const manifest = await this.listAssets(characterCardId, assetType);
+        if (manifest.assets[assetId]) {
+          delete manifest.assets[assetId];
+          // 确保 assetTypeDir 存在（listAssets 不会创建目录，仅 getAssetTypeDir 会）
+          if (!fsSync.existsSync(assetTypeDir)) {
+            await fs.mkdir(assetTypeDir, { recursive: true });
+          }
+          await this.atomicWriteFile(manifestPath, JSON.stringify(manifest, null, 2));
+          console.log('[AssetService] deleteAsset: manifest updated, removed', assetType, assetId);
+        } else {
+          console.log('[AssetService] deleteAsset: assetId not in manifest, no manifest update', assetId);
         }
-        const manifestPath = path.join(assetTypeDir, 'manifest.json');
-        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-        console.log('[AssetService] deleteAsset: manifest updated, removed', assetType, assetId);
-      } else {
-        console.log('[AssetService] deleteAsset: assetId not in manifest, no manifest update', assetId);
-      }
+      });
 
       return { success: true };
     } catch (error) {

@@ -1,5 +1,5 @@
 /**
- * 【Phase 3 / L1 - conversation-mode-optimization-report】PromptBuilder 拆分——角色上下文与核心提示词（replaceTemplates / parseMesExample / buildCharacterContext / buildPersonaSection / buildPromptCore / injectDialogueFormatInstructions）。
+ * 【Phase 3 / L1 - conversation-mode-optimization-report】PromptBuilder 拆分——角色上下文与核心提示词（replaceTemplates / parseMesExample / buildCharacterContext / buildPersonaSection / buildPromptCore）。
  * 原 PromptBuilder.ts 行段（1-based，逐字搬迁）：L743-L978。
  */
 import { CharacterInfoForPrompt, PromptCoreResult, DEFAULT_USER_NAME } from './promptTypes';
@@ -211,40 +211,5 @@ export function buildPromptCore(
   return { characterContext, personaSection, charName };
 }
 
-/**
- * ⚠️【重点标记】对话格式指令注入器
- *
- * 修复 Bug：系统提示词模板可能来自数据库旧版（mergeNewDefaultTemplates 不更新已有模板），
- * 旧模板写着"不要添加任何额外的标记或说明"，导致 AI 不使用 *动作* 格式，
- * 动作描写渲染样式（message-renderer-action）永远不触发。
- *
- * 此函数在提示词返回前做后处理：
- * 1. 移除"不要添加任何额外的标记或说明"语句
- * 2. 追加格式要求指令（对话用双引号，动作用星号）
- *
- * Spec: reduce-dialogue-ai-flavor-and-repetition / Phase 2
- * 守卫短语从完整旧句放宽为子串"用星号包裹"，覆盖新旧两版格式规则表述，
- * 保证任意模板版本下格式规则至多注入一次。
- */
-export function injectDialogueFormatInstructions(systemPrompt: string): string {
-  let result = systemPrompt;
-
-  // 移除旧版禁止标记语句（覆盖多种变体写法）
-  result = result.replace(
-    /不要添加任何额外的标记或说明[。\n]?/g,
-    ''
-  );
-
-  // 追加格式指令（若已包含则不重复注入）
-  const formatInstruction = `\n【输出格式要求】
-- 角色直接说出的对话内容必须用标准英文双引号（" "）完整包裹
-- 角色的动作、神态、心理活动等非对话描写必须用星号包裹（如 *微微一笑* 或 *她低下头，脸微微泛红*）
-- 对话与动作描写可自然交替，像真实的人在说话一样
-- 星号 *动作描写* 是格式标记，不属于"额外标记或说明"`;
-
-  if (!result.includes('用星号包裹')) {
-    result = result.trimEnd() + '\n' + formatInstruction;
-  }
-
-  return result;
-}
+// [2026-12-18] injectDialogueFormatInstructions 已删除：旧模板升级归一迁移到
+// promptTemplateService.migrateLegacyDialogueTemplate（一次性），编译器不再做运行时正则删句补丁。

@@ -91,18 +91,6 @@ export const DEDICATED_JSON_FILES: Record<string, string> = {
   knowledgeBase: 'knowledge-base.json',
 };
 
-// 旧存储键到新模块的映射
-export const LEGACY_KEY_TO_MODULE: Record<string, { module: StorageModule; file?: string }> = {
-  'settings': { module: StorageModule.CONFIG, file: 'settings.json' },
-  'version': { module: StorageModule.CONFIG, file: 'version.json' },
-  'lastUpdated': { module: StorageModule.CONFIG, file: 'metadata.json' },
-  'worldbooks': { module: StorageModule.WORLD_BOOK, file: 'worldbooks.json' },
-  'characters': { module: StorageModule.CHARACTER, file: 'characters.json' },
-  'creatives': { module: StorageModule.CREATIVE, file: 'creatives.json' },
-  'chats': { module: StorageModule.MEMORY, file: 'chats.json' },
-  'templates': { module: StorageModule.MEMORY, file: 'templates.json' }
-};
-
 // 默认的模块权限（每个模块对自己有完整权限）
 export const DEFAULT_PERMISSIONS: Record<StorageModule, StoragePermission> = {
   [StorageModule.CONFIG]: { module: StorageModule.CONFIG, operations: ['read', 'write', 'delete'] },

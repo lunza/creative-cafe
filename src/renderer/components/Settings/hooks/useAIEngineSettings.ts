@@ -6,7 +6,7 @@ import { useLogStore } from '../../../stores/logStore';
 import { AIEngineSetting, AIEngineCapabilities } from '../../../types/setting';
 // [2026-11-30] 测试连通性探测到的模型元数据（上下文窗口 / 最大输出 token）
 import type { AIModelMetadata } from '../../../../shared/types/aiModelMetadata';
-import { AppSetting } from '../../../settings';
+import { AppSetting } from '../../../../shared/settings';
 // Spec: settings-feature-optimization-report / H-1（日志脱敏：api_key 不落日志）
 import { redactSecrets } from '../../../../shared/utils/redactSecrets';
 // Spec: settings-feature-optimization-report / H-5（默认值单一来源）
@@ -132,6 +132,7 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
       api_key: '',
       model_name: 'qwen3.5-27b-heretic-v3',
       thinking_mode: 'auto',
+      reasoning_effort: 'auto',
       api_mode: 'chat_completion',
       api_key_transmission: 'header',
       max_tokens: DEFAULT_ENGINE_PARAMS.maxTokens,
@@ -154,7 +155,7 @@ export function useAIEngineSettings(): UseAIEngineSettingsResult {
   const handleEditEngine = useCallback((engine: AIEngineSetting) => {
     setEditingEngine(engine);
     // thinking_mode normalize：undefined（旧数据/跟随系列）回填为 'auto'，Segmented 三态不显示空
-    engineForm.setFieldsValue({ ...engine, thinking_mode: engine.thinking_mode || 'auto' });
+    engineForm.setFieldsValue({ ...engine, thinking_mode: engine.thinking_mode || 'auto', reasoning_effort: (engine as any).reasoning_effort || 'auto' });
     setShowEngineModal(true);
   }, [engineForm]);
 

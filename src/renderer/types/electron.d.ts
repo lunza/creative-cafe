@@ -266,44 +266,10 @@ interface ElectronAPI {
     pull: () => Promise<{ success: boolean; message?: string; data?: { compiled: boolean; buildOutput: string[]; changedFiles: string[] }; logs?: string[] }>;
   };
   memory: {
-    // 表格模板管理
-    getAllTemplates: () => Promise<any[]>;
-    getTemplate: (templateId: string) => Promise<any | null>;
-    createTemplate: (template: any) => Promise<any>;
-    updateTemplate: (templateId: string, updates: any) => Promise<any | null>;
-    deleteTemplate: (templateId: string) => Promise<boolean>;
-    createTableFile: (chatId: string, templateId: string) => Promise<string>;
-    readTableFile: (chatId: string) => Promise<Record<string, any[]>>;
-    updateTableFile: (chatId: string, sheetName: string, data: any[]) => Promise<string>;
-    getVersionHistory: (templateId: string) => Promise<string[]>;
-    restoreVersion: (templateId: string, version: string) => Promise<any | null>;
-    getTemplateBindingStatus: () => Promise<Record<string, boolean>>;
-
-    // 聊天记录管理
-    getChatSessions: () => Promise<any[]>;
-    getChatSession: (chatId: string) => Promise<any | null>;
-    getChatMessages: (chatId: string, page: number, pageSize: number) => Promise<{ messages: any[]; total: number; totalPages: number }>;
-    searchChatMessages: (keyword: string, chatId?: string) => Promise<any[]>;
-    filterChatMessages: (chatId: string, filters: any) => Promise<any[]>;
-    processChatWithAI: (chatId: string, templateId: string, config: { apiKey: string; apiUrl: string; modelName: string }) => Promise<any[]>;
-    applyAIResults: (chatId: string, results: any[]) => Promise<string>;
-    deleteChatSession: (chatId: string) => Promise<boolean>;
-    associateTemplate: (chatId: string, templateId: string) => Promise<void>;
-    getAssociatedTemplate: (chatId: string) => Promise<string | null>;
-    processChat: (chatId: string, templateId: string, selectedMessageIds?: string[], config?: { apiKey: string; apiUrl: string; modelName: string; apiMode: string }) => Promise<void>;
-    processChatProgressive: (chatId: string, templateId: string, config?: { apiKey: string; apiUrl: string; modelName: string; apiMode: string }, options?: { continueFromLast?: boolean; minInterval?: number }) => Promise<{ success: boolean; processedCount: number; errorCount: number; errors: string[]; resumed: boolean }>;
-    getOrganizingProgress: (chatId: string) => Promise<{ processedCount: number; totalMessages: number; lastProcessedAt?: string } | null>;
-    clearOrganizingProgress: (chatId: string) => Promise<boolean>;
-    clearTableData: (chatId: string) => Promise<{ success: boolean }>;
-    /** [2026-12-07] 清空对话：同时清空记忆表格与叙事记忆 */
-    clearConversation: (chatId: string) => Promise<{ tableCleared: boolean; narrativeCleared: boolean; errors: string[] }>;
-    copyTemplate: (sourceTemplateId: string, newTemplateName: string) => Promise<any>;
-
-    // 表格数据管理
-    getTableData: (chatId: string) => Promise<any>;
-    saveTableData: (chatId: string, sheetName: string, sheetData: any[]) => Promise<void>;
-
-    // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆（与旧表格通道并存）
+    /** 获取记忆数据目录（记忆中心页展示存储路径） */
+    getMemoryDirectory: () => Promise<string>;
+    /** 清空对话范围叙事记忆 */
+    clearConversation: (chatId: string) => Promise<{ narrativeCleared: boolean; errors: string[] }>;
     narrative: {
       getContext: (
         chatId: string,
@@ -327,7 +293,7 @@ interface ElectronAPI {
         turn: number,
         text: string,
         level?: 'lite' | 'structured',
-        options?: { compactEveryTurns?: number }
+        options?: { compactEveryTurns?: number; maxContextTokens?: number }
       ) => Promise<{
         success: boolean;
         insertedEvents: number;
@@ -360,25 +326,30 @@ interface ElectronAPI {
       ) => Promise<{ success: boolean; events: any[]; error?: string }>;
       updateEvent: (chatId: string, seq: number, summary: string) => Promise<{ success: boolean; error?: string }>;
       deleteEvent: (chatId: string, seq: number) => Promise<{ success: boolean; error?: string }>;
+      saveFact: (
+        chatId: string,
+        fact: { entity: string; field: string; value: string }
+      ) => Promise<{ success: boolean; stats?: any; error?: string }>;
+      deleteFact: (
+        chatId: string,
+        entity: string,
+        field: string
+      ) => Promise<{ success: boolean; stats?: any; error?: string }>;
+      compact: (
+        chatId: string,
+        opts?: { batch?: number; mode?: 'oldest' | 'if-needed'; everyTurns?: number }
+      ) => Promise<{ success: boolean; compacted?: boolean; arc?: any; stats?: any; error?: string }>;
       clear: (chatId: string) => Promise<{ success: boolean; error?: string }>;
       snapshot: (chatId: string) => Promise<{ success: boolean; snapshot?: any; error?: string }>;
       restore: (chatId: string, snapshot: unknown) => Promise<{ success: boolean; stats?: any; error?: string }>;
-      migrateFromTable: (chatId: string) => Promise<{
-        success: boolean;
-        alreadyMigrated?: boolean;
-        facts?: number;
-        events?: number;
-        sheets?: number;
-        warnings?: string[];
-        error?: string;
-      }>;
     };
-
-    // 自动初始化（首次对话时自动绑定模板并创建空表格）
-    autoInitializeSession: (chatId: string) => Promise<{ success: boolean; templateId: string | null }>;
-
-    // 角色卡聊天记录向量化（读取聊天记录并重新向量化）
+    // 角色卡聊天记录管理
+    getCharacterChatRecords: () => Promise<any[]>;
+    getCharacterChatRecord: (fileName: string) => Promise<any | null>;
+    saveCharacterChatRecord: (fileName: string, content: string) => Promise<{ success: boolean; error?: string }>;
+    deleteCharacterChatRecord: (fileName: string, characterCardName: string) => Promise<{ success: boolean; error?: string }>;
     vectorizeCharacterChat: (fileName: string) => Promise<{ success: boolean; messagesVectorized?: number; messagesFailed?: number; error?: string; messageVectorIds?: string[] }>;
+    getCharacterThumbnail: (characterCardName: string) => Promise<string | null>;
   };
   // AI 请求 API
   ai: {
@@ -635,13 +606,6 @@ interface ElectronAPI {
     probeCapabilities: (args: { apiUrl: string; apiKey: string; apiKeyTransmission: string; modelName: string }) =>
       Promise<{ success: boolean; capabilities?: AIEngineCapabilities; metadata?: AIModelMetadata; error?: string }>;
   };
-  // 创意数据 API
-  creative: {
-    load: () => Promise<{ creatives: any[]; currentCreativeId: string | null; currentEditorTarget: { type: 'character' | 'worldbook'; id: string } | null }>;
-    save: (data: { creatives: any[]; currentCreativeId: string | null; currentEditorTarget: { type: 'character' | 'worldbook'; id: string } | null }) => Promise<boolean>;
-    export: () => Promise<string>;
-    import: (jsonData: string) => Promise<{ success: boolean; error?: string }>;
-  };
   // 角色卡对话数据 API
   characterChat: {
     getTestChat: (creativeId: string, characterCardId: string) => Promise<any>;
@@ -878,24 +842,13 @@ interface ElectronAPI {
   // v2 升级：结构化 CharacterTraitItem[] + 分类 + 组合方案，下游仅拼接 enabled=true 项
   // 存储路径：{userData}/data/character-traits/{sha256(characterCardId).slice(0,16)}/traits.json
   characterTrait: {
-    /**
-     * 读取角色卡视觉特征 tag 数组（v1 string[] 兼容）；文件不存在或解析失败时返回 []
-     * @deprecated 改用 loadData 获取完整 v2 数据（含分类/组合/启用状态）
-     */
-    list: (characterCardId: string) => Promise<string[]>;
-    /**
-     * 覆盖保存角色卡视觉特征 tag 数组（v1 string[] 兼容，自动创建目录，原子写入 traits.json）
-     * 合并去重：保留现有已分类 item，对传入 string 中新增的项追加为 uncategorized + enabled=true
-     * @deprecated 改用 saveData 保存完整 v2 数据
-     */
-    save: (args: { characterCardId: string; traits: string[]; appearanceDescription?: string }) => Promise<{ success: boolean; error?: string }>;
     /** 读取角色卡外观描述（中文自然语言）；不存在时返回空串 */
     loadDescription: (characterCardId: string) => Promise<string>;
     /** 清除角色卡特征文件（删除 traits.json，文件不存在视为幂等成功） */
     clear: (characterCardId: string) => Promise<{ success: boolean; error?: string }>;
     /**
      * 读取角色卡完整 v2 数据（Spec: add-trait-category-grouping / Task 3）。
-     * 文件不存在返回空白 v2（traits:[], customCategories:[], combinations:[], activeCombinationId:null）；
+     * 文件不存在返回空白 v2（traits:[], combinations:[], activeCombinationId:null）；
      * v1 数据自动迁移为 v2 后返回；字段缺失由 service 防御性兜底补全。
      */
     loadData: (characterCardId: string) => Promise<CharacterTraitManifestV2>;
@@ -908,7 +861,7 @@ interface ElectronAPI {
 
   // 全局特征分类字典 API（Spec: fix-asset-trait-and-scene-defects / Task 3）
   // 跨角色卡共享的自定义分类字典，持久化到 {userData}/data/trait-categories.json
-  // 取代 CharacterTraitManifestV2.customCategories 作为分类的唯一读取源
+  // 自定义分类的唯一读取源（跨角色卡共享）
   // 系统分类（SYSTEM_TRAIT_CATEGORIES）仍由代码常量提供，不写入此字典
   //
   // 类型声明策略（与 characterTrait 一致）：

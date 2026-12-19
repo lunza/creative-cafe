@@ -174,11 +174,24 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
           : '70%'
     : undefined;
 
+  // [2026-12-18] O-08：预计算 AI 回复序号（原实现每条消息渲染时对全数组 slice/filter，消息多时 O(n²)）
+  const aiSequenceMap = useMemo(() => {
+    const map = new Map<string, number>();
+    let seq = 0;
+    for (const m of stateWithVersionInfo.messages) {
+      if (m.role === 'assistant' && !(m as any).isImageMessage) {
+        seq += 1;
+        map.set(m.id, seq);
+      }
+    }
+    return map;
+  }, [stateWithVersionInfo.messages]);
+
   // 消息气泡渲染函数（复用 ChatMessageList 的 renderMessage 回调）
   const renderMessageBubble = (msg: any, index: number) => {
-    // 计算 AI 回复序号：在当前消息之前所有 role=assistant 且非图片消息的数量 + 1
+    // AI 回复序号：当前消息之前 role=assistant 且非图片消息的数量 + 1（从预计算 Map 读取）
     const aiSequenceNumber = msg.role === 'assistant' && !msg.isImageMessage
-      ? stateWithVersionInfo.messages.slice(0, index).filter(m => m.role === 'assistant' && !m.isImageMessage).length + 1
+      ? (aiSequenceMap.get(msg.id) ?? 0)
       : 0;
     return (
       <ChatMessageBubble
@@ -268,7 +281,7 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
         characterName={characterInfo.characterCardName}
         characterCardContent={characterInfo.characterCardContent}
         messageCount={stateWithVersionInfo.messages.length}
-        onClear={() => chat.clearChat()}
+        onClear={() => chat.confirmClearChat()}
         onClose={isFullscreen ? toggleFullscreen : onClose}
         exportMenu={EXPORT_MENU_ITEMS}
         onExportMenuClick={exportActions.handleExportMenuClick}

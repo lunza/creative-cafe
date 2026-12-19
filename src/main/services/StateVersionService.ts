@@ -187,6 +187,29 @@ export class StateVersionService {
     }
   }
 
+  /** [2026-12-18] 会话标识迁移：旧 chatId 的版本历史改挂到新 chatId（目标已有数据时跳过）。 */
+  async renameChat(oldChatId: string, newChatId: string): Promise<boolean> {
+    const db = await this.ensureDb();
+    if (!db) return false;
+    const oldKey = sanitizeChatId(oldChatId);
+    const newKey = sanitizeChatId(newChatId);
+    if (!oldKey || !newKey || oldKey === newKey) return false;
+    try {
+      const srcRow = prepareStatement(db, 'SELECT COUNT(*) AS c FROM state_versions WHERE chat_id = ?')
+        .get(oldKey) as { c: number } | undefined;
+      if (!srcRow || !srcRow.c) return false;
+      const destRow = prepareStatement(db, 'SELECT COUNT(*) AS c FROM state_versions WHERE chat_id = ?')
+        .get(newKey) as { c: number } | undefined;
+      if (destRow && destRow.c > 0) return false;
+      const stmt = prepareStatement(db, 'UPDATE state_versions SET chat_id = ? WHERE chat_id = ?');
+      runTransaction(db, () => stmt.run(newKey, oldKey));
+      return true;
+    } catch (err) {
+      console.warn(`[StateVersionService] renameChat failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
   close(): void {
     if (this.db) {
       this.db.close();

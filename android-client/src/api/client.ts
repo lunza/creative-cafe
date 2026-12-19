@@ -163,6 +163,17 @@ export async function apiPut<T>(
   });
 }
 
+export async function apiDelete<T>(
+  baseUrl: string,
+  path: string,
+  opts: { timeoutMs?: number } = {}
+): Promise<T> {
+  return requestOnce<T>(baseUrl, path, {
+    method: 'DELETE',
+    timeoutMs: opts.timeoutMs ?? SLOW_TIMEOUT,
+  });
+}
+
 // ==================== 业务接口封装 ====================
 
 import type {
@@ -172,7 +183,6 @@ import type {
   SessionConfig,
   PersonaSummary,
   ImageGenResponse,
-  MemoryTableData,
   NarrativeMemoryData,
 } from '../types';
 
@@ -240,6 +250,385 @@ export function fetchChatHistory(baseUrl: string, characterId: string): Promise<
 
 export function clearChat(baseUrl: string, characterId: string): Promise<void> {
   return apiPost(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/clear`);
+}
+
+/** 首轮初始化结果（[2026-12-19 v2.5.0] 对齐桌面端首轮流程） */
+export interface FirstRoundInitResult {
+  success: boolean;
+  kind: 'conflict' | 'compatible' | 'neutral';
+  values: Record<string, number>;
+  firstMessage: { id: string; role: 'assistant'; content: string; timestamp: number } | null;
+  greetingSource: 'card' | 'generated' | 'none';
+  warnings: string[];
+}
+
+/**
+ * 首轮初始化（对齐桌面端 handleFirstRoundPersonaSelected）：
+ * 选定人设 → AI 定义初始值/人设匹配 → 写入角色初始状态 → 载入或生成开场白（含开场记忆）。
+ * personaId = null 表示使用通用设定。
+ */
+export function initFirstRound(
+  baseUrl: string,
+  characterId: string,
+  personaId: string | null
+): Promise<FirstRoundInitResult> {
+  return apiPost<FirstRoundInitResult>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/first-round`,
+    { personaId },
+    { timeoutMs: 300000 }
+  );
+}
+
+// ==================== [2026-12-19 v2.6.0] 对话模式对齐桌面端：状态 / AI 代写 / 润色 / 导出 ====================
+
+export interface StateStageView {
+  index: number;
+  anchorValue: number;
+  name: string;
+}
+
+export interface StateDefView {
+  key: string;
+  label: string;
+  defaultValue: number;
+  min: number;
+  max: number;
+  stages: StateStageView[];
+}
+
+export interface StateSnapshot {
+  defs: StateDefView[];
+  runtime: {
+    chatId: string;
+    values: Record<string, number>;
+    updatedAt: number;
+    history?: Array<{ timestamp: number; values: Record<string, number> }>;
+  };
+  stages: Record<string, { name: string; behavior: string } | null>;
+}
+
+/** 读取角色状态快照（数值 + 阶段 + 定义） */
+export function fetchCharacterState(baseUrl: string, characterId: string): Promise<StateSnapshot> {
+  return apiGet<StateSnapshot>(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/state`);
+}
+
+/** 手动调整角色状态数值（服务端按状态 min/max 钳制并落库） */
+export function updateCharacterState(
+  baseUrl: string,
+  characterId: string,
+  values: Record<string, number>
+): Promise<StateSnapshot> {
+  return apiPut<StateSnapshot>(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/state`, { values });
+}
+
+/** 重置角色状态为角色卡默认值 */
+export function resetCharacterState(baseUrl: string, characterId: string): Promise<StateSnapshot> {
+  return apiPost<StateSnapshot>(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/state/reset`);
+}
+
+/** AI 代写用户回复（返回文本填入输入框，不自动发送） */
+export function generateUserReply(
+  baseUrl: string,
+  characterId: string,
+  body: { instruction?: string; person?: 'first' | 'second' | 'third' }
+): Promise<{ success: boolean; content: string }> {
+  return apiPost(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/user-reply`, body, { timeoutMs: 120000 });
+}
+
+/** 润色输入框文本 */
+export function polishInput(
+  baseUrl: string,
+  characterId: string,
+  body: { text: string; person?: 'first' | 'second' | 'third' }
+): Promise<{ success: boolean; content: string }> {
+  return apiPost(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/polish`, body, { timeoutMs: 120000 });
+}
+
+/** 导出对话记录（markdown / json 文本） */
+export function exportChat(
+  baseUrl: string,
+  characterId: string,
+  format: 'md' | 'json'
+): Promise<{ format: 'md' | 'json'; filename: string; content: string }> {
+  return apiGet(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/export?format=${format}`);
+}
+
+// ==================== [2026-12-19 v2.7.0] 对话模式全量对齐桌面端 ====================
+
+/** 保存会话配置（对齐桌面端 ConfigPanel：AI 参数 / 记忆 / 知识库绑定 / Token 管理 / 图片生成等） */
+export function updateSessionConfig(
+  baseUrl: string,
+  characterId: string,
+  patch: Partial<SessionConfig>
+): Promise<SessionConfig> {
+  return apiPut<{ config: SessionConfig }>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/session-config`,
+    patch
+  ).then(r => r.config);
+}
+
+export interface KnowledgeScope {
+  id: string;
+  label: string;
+  sourceType?: string;
+  sourceName?: string;
+  vectorCount?: number;
+}
+
+/** 知识库作用域清单（供记忆与知识库绑定选择） */
+export function fetchKnowledgeScopes(baseUrl: string): Promise<KnowledgeScope[]> {
+  return apiGet<{ scopes: KnowledgeScope[] }>(baseUrl, '/api/knowledge-scopes', {
+    timeoutMs: SLOW_TIMEOUT,
+  }).then(r => r.scopes || []);
+}
+
+export interface TokenUsageView {
+  used: number;
+  total: number;
+  remaining: number;
+  percent: number;
+  threshold: number;
+  needsCompact: boolean;
+  messageCount: number;
+  enabled: boolean;
+}
+
+/** Token 使用量（Token 使用条 / 上下文压缩判定） */
+export function fetchTokenUsage(baseUrl: string, characterId: string): Promise<TokenUsageView> {
+  return apiGet<TokenUsageView>(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/token-usage`);
+}
+
+export interface CompressResult {
+  success: boolean;
+  noop?: boolean;
+  message: string;
+  before?: number;
+  after?: number;
+  usedBefore?: number;
+  usedAfter?: number;
+  total?: number;
+  summary?: string;
+}
+
+/** 手动压缩上下文（较早消息 AI 摘要 + 保留最近 10 轮） */
+export function compressContext(baseUrl: string, characterId: string): Promise<CompressResult> {
+  return apiPost<CompressResult>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/compress`,
+    {},
+    { timeoutMs: 180000 }
+  );
+}
+
+/** 编辑消息内容（对齐 PC editMessage） */
+export function editMessage(
+  baseUrl: string,
+  characterId: string,
+  messageId: string,
+  content: string
+): Promise<{ success: boolean; message: ChatMessage }> {
+  return apiPut<{ success: boolean; message: ChatMessage }>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/messages/${encodeURIComponent(messageId)}`,
+    { content }
+  );
+}
+
+export interface ChatVersionView {
+  id: string;
+  sequenceNumber: number;
+  timestamp: number;
+  messageCount: number;
+  description?: string;
+  triggerType?: string;
+}
+
+export function fetchChatVersions(baseUrl: string, characterId: string): Promise<ChatVersionView[]> {
+  return apiGet<{ versions: ChatVersionView[] }>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/versions`,
+    { timeoutMs: SLOW_TIMEOUT }
+  ).then(r => r.versions || []);
+}
+
+export function createChatVersion(
+  baseUrl: string,
+  characterId: string,
+  remark?: string
+): Promise<{ success: boolean; version?: ChatVersionView }> {
+  return apiPost(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/versions`, { remark });
+}
+
+export function restoreChatVersion(
+  baseUrl: string,
+  characterId: string,
+  versionId: string
+): Promise<{ success: boolean; messages: ChatMessage[]; messageCount: number }> {
+  return apiPost(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    {}
+  );
+}
+
+export function deleteChatVersion(
+  baseUrl: string,
+  characterId: string,
+  versionId: string
+): Promise<{ success: boolean }> {
+  return apiDelete(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/versions/${encodeURIComponent(versionId)}`);
+}
+
+// ---- 对话质量检查 ----
+
+export interface DialogueQualityIssue {
+  id: string;
+  dimension: string;
+  severity: string;
+  title: string;
+  description?: string;
+  quote?: string;
+  suggestion?: string;
+  fixable?: boolean;
+  messageIds?: string[];
+}
+
+export interface DialogueQualityReport {
+  overallScore: number;
+  dimensions?: Record<string, number> | Array<{ dimension: string; score: number; comment?: string }>;
+  issues?: DialogueQualityIssue[];
+  summary?: string;
+  [key: string]: unknown;
+}
+
+export interface DialogueQualityHistoryEntry {
+  timestamp?: number;
+  overallScore?: number;
+  score?: number;
+  [key: string]: unknown;
+}
+
+export function runQualityCheck(
+  baseUrl: string,
+  characterId: string
+): Promise<{ success: boolean; report?: DialogueQualityReport; error?: string }> {
+  return apiPost(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/quality-check`,
+    {},
+    { timeoutMs: 180000 }
+  );
+}
+
+export function fetchQualityHistory(
+  baseUrl: string,
+  characterId: string
+): Promise<DialogueQualityHistoryEntry[]> {
+  return apiGet<{ history: DialogueQualityHistoryEntry[] }>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/quality-history`
+  ).then(r => r.history || []);
+}
+
+export function clearQualityHistory(
+  baseUrl: string,
+  characterId: string
+): Promise<{ success: boolean }> {
+  return apiDelete(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/quality-history`);
+}
+
+export function fixQualityIssue(
+  baseUrl: string,
+  characterId: string,
+  issue: DialogueQualityIssue,
+  targetMessageId?: string
+): Promise<{ success: boolean; fixedContent?: string; error?: string }> {
+  return apiPost(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/quality-fix`,
+    { issue, targetMessageId },
+    { timeoutMs: 180000 }
+  );
+}
+
+// ---- 角色风格学习 ----
+
+export interface CharacterStyleProfile {
+  speakingStyle?: string;
+  emotionalExpression?: string;
+  vocabulary?: string[];
+  sentencePatterns?: string[];
+  signaturePhrases?: string[];
+  tabooPatterns?: string[];
+  fullReport?: string;
+  [key: string]: unknown;
+}
+
+export interface CharacterStyleResource {
+  status?: string;
+  error?: string;
+  createdAt?: number;
+  messageCount?: number;
+  profile?: CharacterStyleProfile;
+  [key: string]: unknown;
+}
+
+export function fetchCharacterStyle(
+  baseUrl: string,
+  characterId: string
+): Promise<{ success: boolean; style: CharacterStyleResource | null }> {
+  return apiGet(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/style`);
+}
+
+export function learnCharacterStyle(
+  baseUrl: string,
+  characterId: string
+): Promise<{ success: boolean; resource?: CharacterStyleResource; error?: string }> {
+  return apiPost(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/style/learn`,
+    {},
+    { timeoutMs: 300000 }
+  );
+}
+
+export function deleteCharacterStyle(
+  baseUrl: string,
+  characterId: string
+): Promise<{ success: boolean }> {
+  return apiDelete(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/style`);
+}
+
+// ---- 素材信息（表情 / 特征 / 素材库） ----
+
+export interface CharacterAssetsInfo {
+  emotions: Array<{ key: string; label: string; type: string }>;
+  traits: Array<{ id?: string; text?: string; categoryId?: string; weight?: number; [key: string]: unknown }>;
+  assets: Record<string, Array<{ id: string; createdAt?: string; slot?: string }>>;
+}
+
+export function fetchCharacterAssetsInfo(
+  baseUrl: string,
+  characterId: string
+): Promise<CharacterAssetsInfo> {
+  return apiGet(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/assets-info`);
+}
+
+/**
+ * 最近会话摘要（[2026-12-18] B-02：移动端不再本地持久化聊天内容，
+ * 列表页"继续上次对话"的名称 / 头像 / 摘要全部实时从电脑端拉取）
+ */
+export function fetchRecentChatSummary(
+  baseUrl: string,
+  characterId: string
+): Promise<{ summary: string; updatedAt?: number }> {
+  return apiGet<{ summary: string; updatedAt?: number }>(
+    baseUrl,
+    `/api/chats/${encodeURIComponent(characterId)}/summary`,
+    { timeoutMs: SLOW_TIMEOUT }
+  );
 }
 
 /**
@@ -323,14 +712,6 @@ export function generateImage(
 export function conversationImageUrl(baseUrl: string, characterId: string, assetId: string): string {
   if (assetId.startsWith('data:')) return assetId;
   return `http://${baseUrl}/api/assets/${encodeURIComponent(characterId)}/${encodeURIComponent(assetId)}`;
-}
-
-export function fetchMemoryTable(baseUrl: string, characterId: string): Promise<MemoryTableData> {
-  return apiGet<MemoryTableData>(
-    baseUrl,
-    `/api/chats/${encodeURIComponent(characterId)}/memory-table`,
-    { timeoutMs: SLOW_TIMEOUT }
-  );
 }
 
 /**

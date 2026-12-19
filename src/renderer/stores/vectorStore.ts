@@ -23,6 +23,7 @@ interface TestResult {
   vectorCount?: number;
   error?: string;
   details?: string;
+  model?: string;
 }
 
 interface VectorState {

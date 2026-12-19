@@ -22,50 +22,8 @@ export const COMPACTION_THRESHOLD = 0.7;
 
 /** 保留的近期消息轮数（每轮 = 1 user + 1 assistant = 2 条消息） */
 export const KEEP_RECENT_ROUNDS = 10;
-
-/** 每组摘要的消息数（10 轮 = 20 条消息） */
-export const MESSAGES_PER_SUMMARY_GROUP = 20;
-
 /** 单条消息摘要时的最大字符数（超过则截断） */
-const MAX_MESSAGE_CHARS_FOR_SUMMARY = 2000;
-
-// ==================== 类型定义 ====================
-
-/**
- * 压缩结果。
- *
- * compactContext 函数（在 hooks.ts 中实现）调用辅助函数完成压缩后，
- * 返回此结构供调用方更新状态。
- */
-export interface CompactionResult {
-  /** 压缩后的消息列表（摘要 system 消息 + 近期原文消息） */
-  messages: ChatMessage[];
-  /** 是否实际执行了压缩 */
-  wasCompacted: boolean;
-  /** 原始消息数 */
-  originalCount: number;
-  /** 压缩后消息数 */
-  compactedCount: number;
-  /** 摘要文本（如果有） */
-  summary?: string;
-  /** 保留的近期消息轮数 */
-  keptRounds: number;
-  /** 降级原因（压缩失败时填充） */
-  fallbackReason?: string;
-}
-
-/**
- * compactContext 接口签名（SubTask 9.1）。
- *
- * 实际实现在 hooks.ts 的 compressContext 函数中，
- * 因为需要访问 ChatEngine 进行 AI 调用。
- */
-export type CompactContextFn = (
-  messages: ChatMessage[],
-  maxTokens: number
-) => Promise<CompactionResult>;
-
-// ==================== 辅助函数 ====================
+const MAX_MESSAGE_CHARS_FOR_SUMMARY = 2000;// ==================== 辅助函数 ====================
 
 /**
  * 判断是否需要压缩。
@@ -183,30 +141,5 @@ export function createSummaryMessage(summary: string): ChatMessage {
     content: `[对话摘要]\n${summary}`,
     timestamp: Date.now(),
     status: 'sent',
-  };
-}
-
-/**
- * 构建压缩失败时的降级结果。
- *
- * 压缩失败时不修改消息列表，返回原始消息，wasCompacted=false。
- * ContextTruncator 会在下次请求时自动裁剪。
- *
- * @param messages 原始消息列表
- * @param reason 失败原因
- * @returns 降级结果
- */
-export function buildFallbackResult(
-  messages: ChatMessage[],
-  reason: string
-): CompactionResult {
-  return {
-    messages,
-    wasCompacted: false,
-    originalCount: messages.length,
-    compactedCount: messages.length,
-    keptRounds: 0,
-    summary: undefined,
-    fallbackReason: reason,
   };
 }

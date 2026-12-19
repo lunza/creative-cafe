@@ -129,39 +129,6 @@ export function shouldRefreshSnapshot(
 
   return false;
 }
-
-/**
- * 判断是否需要刷新快照（含完整参数比对）。
- *
- * @param existing 现有快照
- * @param nextFilter 下一次 skillFilter
- * @param nextOverrides 下一次 skillOverrides
- * @returns true 表示需要刷新
- */
-export function shouldRefreshSnapshotFull(
-  existing: SkillSnapshot | undefined,
-  nextFilter?: string[],
-  nextOverrides?: Record<string, boolean>
-): boolean {
-  if (!existing) return true;
-
-  if (existing.promptFormatVersion !== SKILL_PROMPT_FORMAT_VERSION) {
-    return true;
-  }
-
-  if (!matchesSkillFilter(existing.skillFilter, nextFilter)) {
-    return true;
-  }
-
-  const existingOverrides = JSON.stringify(existing.skillOverrides ?? {});
-  const nextOverridesJson = JSON.stringify(nextOverrides ?? {});
-  if (existingOverrides !== nextOverridesJson) {
-    return true;
-  }
-
-  return false;
-}
-
 // ==================== 进程级缓存 ====================
 
 /**

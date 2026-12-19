@@ -78,6 +78,10 @@ export interface AIServiceConfig {
   thinkingMode?: 'on' | 'off' | 'auto';
   /** [2026-10-29] 引擎能力探测结果（supportsThinking 决定是否注入思考参数） */
   capabilities?: { supportsThinking?: boolean };
+  /** [2026-12-18] 思考强度（DeepSeek V4 模板需 reasoning_effort=high/max 才长思考） */
+  reasoningEffort?: 'auto' | 'low' | 'medium' | 'high' | 'max';
+  /** [2026-12-18] 模型系列模板 id（兼容网关别名模型识别 DeepSeek） */
+  modelSeries?: string;
   /**
    * [2026-11-10] 模型真实上下文窗口（token）。
    *
@@ -156,28 +160,19 @@ export class AIConfigProvider {
    * apiKeyTransmission / systemPrompt / modelName）。
    *
    * 行为对齐（Task 13 抽取前各 writing 服务的私有 `getXxx()` 方法）：
-   * - 优先使用激活引擎的字段
-   * - 引擎缺失时回退到 legacy `settings.ai.*` 字段（保留原 fallback 链）
+   * - 使用激活引擎的字段
    * - 不抛错：缺失字段返回 `undefined`，由调用方判断
    * - `apiKeyTransmission` 默认值由调用方通过 `defaultTransmission` 指定，
    *   默认 'body'（与多数 writing 服务对齐）
    */
   getAIConfig(options?: GetAIConfigOptions): AIConfig {
     const defaultTransmission = options?.defaultTransmission ?? 'body';
-    const storageService = getStorageService();
-    const settings = storageService.getSettings();
     const engine = this.getActiveEngine();
 
     if (!engine) {
-      // 无引擎配置：回退到 legacy settings.ai.* 字段（与原 ContentGenerator
-      // 等私有方法行为一致）
       return {
-        // [2026-11-29] 统一规范化：下游一律按「基础地址 + /v1/chat/completions」拼接，
-        // 若用户地址本身已含 /v1（如 http://host/proxy/v1），不剥掉就会拼成 /v1/v1/... → 404
-        baseUrl: normalizeApiBaseUrl(
-          settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl || ''
-        ) || undefined,
-        apiKey: settings?.ai?.apiKey || settings?.ai?.apiToken || settings?.apiKey,
+        baseUrl: undefined,
+        apiKey: undefined,
         apiKeyTransmission: defaultTransmission,
         systemPrompt: '',
         modelName: undefined
@@ -185,10 +180,8 @@ export class AIConfigProvider {
     }
 
     return {
-      baseUrl: normalizeApiBaseUrl(
-        engine.api_url || settings?.ai?.baseUrl || settings?.ai?.apiBaseUrl || settings?.baseUrl || ''
-      ) || undefined,
-      apiKey: engine.api_key || settings?.ai?.apiKey || settings?.ai?.apiToken || settings?.apiKey,
+      baseUrl: normalizeApiBaseUrl(engine.api_url || '') || undefined,
+      apiKey: engine.api_key,
       apiKeyTransmission: engine.api_key_transmission || defaultTransmission,
       systemPrompt: engine.system_prompt || '',
       modelName: engine.model_name
@@ -208,15 +201,11 @@ export class AIConfigProvider {
       throw new Error('未配置 AI 模型名称，请在设置中配置 AI 引擎');
     }
 
-    const settings = getStorageService().getSettings();
-
     return {
       // CR-1 ③：api_url 异质回退对齐默认值单一来源（原回退空串导致下游拿到无意义 URL）
       // [2026-11-29] 规范化后再交给下游（下游统一追加 /v1/chat/completions）
-      baseUrl: normalizeApiBaseUrl(
-        engine?.api_url || settings?.ai?.baseUrl || DEFAULT_ENGINE_PARAMS.apiBaseUrl
-      ),
-      apiKey: engine?.api_key || settings?.ai?.apiKey || '',
+      baseUrl: normalizeApiBaseUrl(engine?.api_url || DEFAULT_ENGINE_PARAMS.apiBaseUrl),
+      apiKey: engine?.api_key || '',
       apiKeyTransmission: engine?.api_key_transmission || 'header',
       model: engine.model_name,
       systemPrompt: engine?.system_prompt || '',
@@ -234,6 +223,8 @@ export class AIConfigProvider {
       // thinking_mode 与 capabilities，导致「引擎开了思考但 agent 路径不带思考参数」
       thinkingMode: engine?.thinking_mode,
       capabilities: engine?.capabilities,
+      reasoningEffort: engine?.reasoning_effort,
+      modelSeries: engine?.model_series,
       // [2026-11-10] 上下文窗口透出：调用方据此推导输入预算（不做任何默认猜测）
       contextWindow: readContextWindow(engine)
     };

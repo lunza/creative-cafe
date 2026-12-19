@@ -3,6 +3,7 @@
  * Spec: optimize-chat-ai-intelligence / Task 3.3 / Task 6.2
  */
 import type { ForbiddenWordsConfig } from '@shared/types/forbiddenWords';
+import type { ModelAdaptationSettings } from '@shared/modelAdaptation/types';
 import type { CharacterStateDef } from '@shared/characterState/types';
 // [2026-10-29] Spec: build-human-style-sample-calibration / Task 1
 import type { HumanStyleConfig } from '@shared/types/humanStyle';
@@ -259,8 +260,8 @@ export interface SDWebuiConfig {
  * AI 引擎设置组
  *
  * 【M-15/S-5 孤儿键批量删除（Phase 3）】原 130+ 字段中 ~95 个 SillyTavern 遗留
- * 采样/提示词/模式字段全仓无消费（仅类型与默认值种子残留），已删除并经
- * settingMigrations v3 迁移钩子从磁盘剥离。现存 31 个字段均有真实消费链路：
+ * 采样/提示词/模式字段全仓无消费（仅类型与默认值种子残留），已删除。
+ * 现存 31 个字段均有真实消费链路：
  * - 请求构造：parameterResolver.resolveEngineParams（temperature/max_tokens/top_p/
  *   top_k/min_p/rep_pen/frequency_penalty/presence_penalty/no_repeat_ngram_size/
  *   dry 采样组）+ ChatEngine/AIService（api 连接与 streaming/system_prompt 等）
@@ -290,6 +291,11 @@ export interface AIEngineSetting {
    * - 缺省：不干预（沿用 enable_chain_of_thought + supportsThinking 旧逻辑）
    */
   thinking_mode?: 'on' | 'off' | 'auto';
+  /**
+   * [2026-12-18] 思考强度（DeepSeek V4 系列模板需 reasoning_effort=high/max 才注入长思考指令）。
+   * 仅对本地/代理 DeepSeek 生效；'auto'/缺省 = 默认 'max'；官方 api.deepseek.com 自动跳过。
+   */
+  reasoning_effort?: 'auto' | 'low' | 'medium' | 'high' | 'max';
   /**
    * 后端能力探测（Spec: optimize-chat-ai-intelligence / Task 3.3）。
    * 缺省时由调用方通过 getDefaultEngineCapabilities() 推断默认值。
@@ -541,6 +547,15 @@ export interface AppSetting {
   dialogueNaturalness?: DialogueNaturalnessConfig;
 
   /**
+   * 单模型自适应适配配置。
+   *
+   * [2026-12-18] Spec: design-multi-model-orchestration-and-rp-prompt-audit
+   * 控制模型画像方言、确定性后置校验与同模型定向修复；
+   * 可选字段：缺失时按 enabled=true / dialectLevel='standard' / autoRepair=true 运行。
+   */
+  modelAdaptation?: ModelAdaptationSettings;
+
+  /**
    * 人类表达基线配置（[2026-10-29] Spec: build-human-style-sample-calibration / Task 1）。
    *
    * 持久化策略：与 dialogueNaturalness 一致，随整体 setting 持久化到 settings.json，
@@ -561,13 +576,6 @@ export interface AppSetting {
    * 可选字段：缺失时行为与旧版完全一致（无全局模板）。
    */
   characterStateTemplate?: CharacterStateDef[];
-
-  /**
-   * settings.json schema 版本号（Spec: settings-feature-optimization-report / H-12）。
-   * 由主进程读取链路（settingMigrations.ts）自动补写/升级，渲染层只读。
-   * 旧 settings.json 无此键，视为 v1。
-   */
-  _settingsSchema?: number;
 
   /**
    * 设置版本快照历史（Spec: settings-feature-optimization-report / H-11, N1）。

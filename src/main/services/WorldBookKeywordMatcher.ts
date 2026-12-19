@@ -359,26 +359,3 @@ export class WorldBookKeywordMatcher {
     return score;
   }
 }
-
-// ==================== 便捷函数 ====================
-
-export function matchWorldBookKeywords(
-  entries: WorldBookEntry[],
-  text: string,
-  options?: KeywordMatchOptions
-): KeywordMatchResult[] {
-  const matcher = new WorldBookKeywordMatcher(entries, options);
-  return matcher.match(text);
-}
-
-export function formatKeywordMatchResults(results: KeywordMatchResult[]): string {
-  if (results.length === 0) return '';
-
-  return results
-    .map((result, index) => {
-      const header = `[关键词匹配 ${index + 1}] ${result.entry.comment || result.entry.name} (${result.matchType === 'both' ? '主+次关键词' : result.matchType === 'primary' ? '主关键词' : '次关键词'}, 匹配度: ${result.matchScore})`;
-      const keys = `触发关键词: ${result.matchedKeys.join(', ')}`;
-      return `${header}\n${keys}\n${result.entry.content}`;
-    })
-    .join('\n\n---\n\n');
-}

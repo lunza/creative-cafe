@@ -27,6 +27,8 @@ export interface AIEngineConfig {
   api_url: string;
   api_key?: string;
   model_name: string;
+  /** [2026-12-18] 引擎选择的模型系列模板 id（兼容网关别名模型如 ProxyModel 的 DeepSeek 识别） */
+  model_series?: string;
   api_key_transmission?: 'header' | 'body';
   api_mode?: 'chat_completion';
   max_tokens?: number;
@@ -71,6 +73,12 @@ export interface AIEngineConfig {
    * - 缺省/'auto'：沿用 enable_chain_of_thought + capabilities.supportsThinking 双条件旧逻辑
    */
   thinking_mode?: 'on' | 'off' | 'auto';
+  /**
+   * [2026-12-18] 思考强度（OpenAI 兼容字段 reasoning_effort）。
+   * 仅对本地/代理的 DeepSeek V4 系列自动生效（默认 'max'）：模板仅在收到 high/max 时
+   * 才注入长思考指令，否则思考极短（约几十字）。'auto' 或未设置 = 默认 max。
+   */
+  reasoning_effort?: 'auto' | 'low' | 'medium' | 'high' | 'max';
   /**
    * 用户是否启用函数/工具调用（来自 AIEngineSetting.use_function_calling）。
    *

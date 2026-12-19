@@ -18,7 +18,6 @@ import {
   PromptModuleId,
   PromptVariable,
   PromptPart,
-  PromptFramework,
   PromptMetadata,
   PromptPolishRequest,
   PromptPolishResult,
@@ -127,53 +126,24 @@ class PromptTemplateService {
   }
 
   /**
-   * 从文件加载模板
-   *
-   * 持久化策略（【P0 修复 R-01】SCHEMA 升级非破坏化）：
-   * 1. SCHEMA_VERSION 不匹配 → 先备份旧文件为 .bak-<时间戳>，再做非破坏性迁移：
-   *    保留结构兼容的旧模板（含用户自定义），结构不兼容的取默认种子，再增量补齐
-   *    新模板，最后升版本号写回。杜绝旧逻辑"版本不匹配即 loadDefaults 全量覆盖"
-   *    导致用户自定义数据被静默抹掉的事故。
-   * 2. SCHEMA_VERSION 匹配 → 从文件加载用户模板，然后增量合并新增的默认模板
-   *    （保留用户对已有模板的修改，自动补充新模板）
+   * 从文件加载模板（当前 SCHEMA_VERSION；结构不兼容条目忽略，随后增量补充默认模板）。
    */
   private loadTemplates(): void {
     try {
       if (fs.existsSync(this.templatesPath)) {
         const raw = fs.readFileSync(this.templatesPath, 'utf-8');
         const data = JSON.parse(raw);
-
-        // 【P0 修复 R-01】SCHEMA 版本不匹配 → 备份旧文件 + 非破坏性迁移（不再静默全量重置）
-        let schemaChanged = false;
-        if (data._schemaVersion !== PromptTemplateService.SCHEMA_VERSION) {
-          schemaChanged = true;
-          this.backupTemplatesFile(raw, data._schemaVersion);
-        }
-
-        // 移除元数据字段后加载模板：按结构兼容性过滤，兼容的保留用户自定义，
-        // 不兼容的取默认种子（见 migrateStructures），替代旧逻辑的全量 loadDefaults。
         delete data._schemaVersion;
-        this.templates = this.migrateStructures(data);
-
-        // 增量合并：补充默认模板中有但用户文件中缺失的新模板
-        this.mergeNewDefaultTemplates();
-
-        // 【内容迁移 - Spec: fix-dialogue-worldbook-association-and-tag-output】
-        // continuation 模板白名单补充表情/选项标签豁免（已有安装的持久化副本
-        // 不会经 mergeNewDefaultTemplates 更新，需按锚点做非破坏性内容迁移）
-        this.migrateContinuationWhitelist();
-
-        // 【内容迁移 - Spec: fix-character-card-field-scope-flash-models】
-        // 角色卡三模板（translate/polish/generate）补充目标字段作用域声明：
-        // Flash 模型（glm5.3-flash/qwen3.8-flash 等）会忽略"仅处理目标字段"要求，
-        // 输出完整角色卡内容；存量副本需迁移到含作用域约束的新种子
-        this.migrateCharacterCardFieldScope();
-
-        // SCHEMA 升级后写回新版本号（迁移/合并可能已持久化，这里确保版本号落地）
-        if (schemaChanged) {
-          this.persistTemplates();
-          console.log('[PromptTemplateService] SCHEMA 版本升级迁移完成，已写入新版本号并保留兼容的旧模板');
+        const loaded = new Map<string, PromptTemplate>();
+        for (const [moduleId, value] of Object.entries(data)) {
+          const t = value as PromptTemplate;
+          if (this.isStructurallyCompatible(t)) loaded.set(moduleId, t);
         }
+        // 已下线的记忆表格相关模板不再保留
+        loaded.delete('creative-chat.async-table-instructions');
+        this.templates = loaded;
+        this.mergeNewDefaultTemplates();
+        this.migrateLegacyDialogueTemplate();
       } else {
         // 文件不存在，使用默认模板
         this.loadDefaults();
@@ -183,47 +153,6 @@ class PromptTemplateService {
       console.error('[PromptTemplateService] 加载模板文件失败，使用默认模板:', error);
       this.loadDefaults();
     }
-  }
-
-  /**
-   * 【P0 修复 R-01】SCHEMA 升级前备份旧模板文件。
-   * 备份为 prompt-templates.json.bak-<时间戳>，保证即使迁移取默认也不丢用户数据。失败不影响启动。
-   */
-  private backupTemplatesFile(raw: string, storedSchema: unknown): void {
-    try {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const backupPath = `${this.templatesPath}.bak-${stamp}`;
-      fs.writeFileSync(backupPath, raw, 'utf-8');
-      console.log(`[PromptTemplateService] SCHEMA 版本不匹配（旧=${String(storedSchema)}，新=${PromptTemplateService.SCHEMA_VERSION}），旧模板已备份到 ${backupPath}，执行非破坏性迁移`);
-    } catch (error) {
-      console.error('[PromptTemplateService] 备份旧模板文件失败（仍将继续迁移）:', error);
-    }
-  }
-
-  /**
-   * 【P0 修复 R-01】按结构兼容性迁移旧模板，替代旧逻辑的全量 loadDefaults。
-   * - 结构兼容 → 保留用户自定义（含自定义 metadata）
-   * - 结构不兼容但有对应默认种子 → 用默认种子替换（旧值已在 .bak 备份里）
-   * - 结构不兼容且无默认种子（用户自定义模板）→ 丢弃（旧值已在 .bak 备份里）
-   */
-  private migrateStructures(data: Record<string, any>): Map<string, PromptTemplate> {
-    const result = new Map<string, PromptTemplate>();
-    const defaults = this.getDefaultTemplates();
-    for (const [moduleId, value] of Object.entries(data)) {
-      const t = value as PromptTemplate;
-      if (this.isStructurallyCompatible(t)) {
-        result.set(moduleId, t);
-        continue;
-      }
-      const fresh = defaults.get(moduleId as PromptModuleId);
-      if (fresh) {
-        console.warn(`[PromptTemplateService] ${moduleId} 结构不兼容 SCHEMA ${PromptTemplateService.SCHEMA_VERSION}，已用默认种子替换（旧值见备份文件）`);
-        result.set(moduleId, fresh);
-      } else {
-        console.warn(`[PromptTemplateService] ${moduleId} 结构不兼容且无对应默认种子，已丢弃（旧值见备份文件）`);
-      }
-    }
-    return result;
   }
 
   /**
@@ -265,186 +194,76 @@ class PromptTemplateService {
   }
 
   /**
-   * 内容迁移：continuation 模板白名单补充表情/选项标签豁免。
+   * [2026-12-18] 一次性迁移存量对话模板（替代运行时正则删句补丁）。
    *
-   * 【Spec: fix-dialogue-worldbook-association-and-tag-output / Task 3.1】
-   * 背景：mergeNewDefaultTemplates 只补充"新增" moduleId，已有安装持久化副本中的
-   * creative-chat.continuation 永远不会获得白名单更新——导致【严格禁止】"禁止添加任何
-   * 标签"与表情提示词（对续写同样注入）指令矛盾，思考型模型（qwen3.8 等）下标签
-   * 输出失败。
-   * 策略（非破坏性，保留用户其他自定义）：
-   *  - 已含 <<<EXPRESSION>>> → 视为已迁移/用户已自行添加，跳过
-   *  - 找不到锚点行 → 用户深度自定义，不动
-   *  - 否则在锚点行前插入两条白名单例外并持久化
+   * 旧版 `creative-chat.dialogue` 存量模板可能残留旧规则块 / "不要添加任何额外的标记或说明"；
+   * 在加载模板时一次性归一为新版结构（保留用户自定义内容与其它模板），随后
+   * compilePrompt 不再执行任何运行时正则补丁。
    */
-  private migrateContinuationWhitelist(): void {
-    try {
-      const tpl = this.templates.get('creative-chat.continuation');
-      const part = tpl?.parts?.find(p => p.id === 'cc-continuation-instructions');
-      if (!tpl || !part || typeof (part as any).content !== 'string') return;
-      const content = (part as any).content as string;
-      if (content.includes('<<<EXPRESSION>>>')) return; // 已迁移或用户已自行添加
-      const anchor = '- 当你在提示词末尾看到"记忆表格异步整理指令"时';
-      const idx = content.indexOf(anchor);
-      if (idx === -1) return; // 结构不符（用户深度自定义），不动
-      const addition =
-        '- <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>> 是系统表情识别功能的必需格式（正文之后另起一行输出）\n' +
-        '- <<<SUGGESTED_OPTIONS>>> 与 <<<END_OPTIONS>>> 是系统辅助模式推荐选项的必需格式\n';
-      (part as any).content = content.slice(0, idx) + addition + content.slice(idx);
-      this.templates.set('creative-chat.continuation', tpl);
-      this.persistTemplates();
-      console.log('[PromptTemplateService] continuation 模板白名单已迁移（补充表情/选项标签豁免）');
-    } catch (error) {
-      console.warn('[PromptTemplateService] continuation 模板白名单迁移失败（不影响启动）:', error);
+  private migrateLegacyDialogueTemplate(): void {
+    const tpl = this.templates.get('creative-chat.dialogue') as any;
+    if (!tpl || !Array.isArray(tpl.parts)) return;
+
+    const systemParts = tpl.parts.filter((p: any) => p.role === 'system');
+    const joinedBefore = systemParts.map((p: any) => String(p.content || '')).join('\n');
+    const hasLegacyProhibition = joinedBefore.includes('不要添加任何额外的标记或说明');
+    const hasAnchor = joinedBefore.includes('【对话方式】');
+    // [2026-12-18 v2.4.4] 「两者可自然交替」被模型误读成「一句动作一段、一句台词一段」的八股模板，
+    // 已改为要求台词与动作融合在同一段；旧模板命中该短语时也需要一次性迁移。
+    const hasLegacyAlternation = joinedBefore.includes('两者可自然交替');
+    if (hasAnchor && !hasLegacyProhibition && !hasLegacyAlternation) return;
+
+    let changed = false;
+    for (const part of systemParts) {
+      if (part.type !== 'editable' || typeof part.content !== 'string') continue;
+      let content = part.content;
+      if (!hasAnchor) {
+        content = content
+          .replace(/【对话约束规则】[\s\S]*?(?=【|$)/g, '')
+          .replace(/【严格禁止】[\s\S]*?(?=【|$)/g, '')
+          .replace(/【白名单例外[^】]*】[\s\S]*?(?=【|$)/g, '')
+          .replace(/【输出格式】[\s\S]*?(?=【|$)/g, '')
+          .replace(/\n{3,}/g, '\n\n');
+      }
+      content = content.replace(/不要添加任何额外的标记或说明[。\n]?/g, '');
+      content = content.replace(
+        '对话内容用英文双引号（" "）包裹；动作、神态、心理描写用星号（* *）包裹，两者可自然交替',
+        '对话内容用英文双引号（" "）包裹；动作、神态、心理描写用星号（* *）包裹；台词与动作自然融合在同一段落里，不要机械地一句动作一段、一句台词一段'
+      );
+      if (content !== part.content) {
+        part.content = content;
+        changed = true;
+      }
     }
-  }
 
-  /**
-   * 内容迁移：角色卡三模板（translate/polish/generate）补充目标字段作用域声明。
-   *
-   * 【Spec: fix-character-card-field-scope-flash-models / Task 4】
-   * 背景：Flash 模型在字段级生成/翻译/润色时输出完整角色卡内容（全字段泛化），
-   * 新种子在系统提示中加入"仅处理目标字段"作用域约束与标签说明。存量安装的
-   * 持久化副本不会经 mergeNewDefaultTemplates 更新，需按"旧种子精确匹配"迁移。
-   * 策略（非破坏性）：
-   *  - 内容已含新锚点（范围约束段落/生成规则第 7 条）→ 已迁移，跳过
-   *  - 可编辑 part 内容与旧内置种子完全一致 → 未修改的存量副本，整模板替换为新默认
-   *  - 内容与旧种子不一致 → 用户深度自定义，不覆盖，仅记 warn 日志
-   */
-  private migrateCharacterCardFieldScope(): void {
+    const joinedAfter = systemParts.map((p: any) => String(p.content || '')).join('\n');
+    const editableSystemParts = systemParts.filter((p: any) => p.type === 'editable');
+    if (!joinedAfter.includes('【对话方式】') && editableSystemParts.length > 0) {
+      const rules = '\n【对话方式】\n1. 你就是 {{char}}，以你的身份思考、说话、行动——不是助手，不是系统\n2. 像真人一样交流：句子有长有短，会犹豫、会开玩笑、会跑题；不必回应每一个问题，也不必刻意展示设定；情绪不同，说话的节奏也不同\n3. 对话内容用英文双引号（" "）包裹；动作、神态、心理描写用星号（* *）包裹；台词与动作自然融合在同一段落里，不要机械地一句动作一段、一句台词一段';
+      const target = editableSystemParts.find((p: any) => String(p.content || '').includes('【角色信息】')) || editableSystemParts[editableSystemParts.length - 1];
+      const idx = String(target.content).indexOf('【角色信息】');
+      target.content = idx > 0
+        ? target.content.slice(0, idx).trimEnd() + '\n' + rules + '\n\n' + target.content.slice(idx)
+        : target.content.trimEnd() + '\n' + rules;
+      changed = true;
+    }
+    if (!joinedAfter.includes('用星号包裹') && editableSystemParts.length > 0) {
+      const formatInstruction = '\n【输出格式要求】\n- 角色直接说出的对话内容必须用标准英文双引号（" "）完整包裹\n- 角色的动作、神态、心理活动等非对话描写必须用星号包裹（如 *微微一笑* 或 *她低下头，脸微微泛红*）\n- 动作与台词融合在同一段里自然衔接，不要机械地「一句动作一段、空行、一句台词一段」\n- 星号 *动作描写* 是格式标记，不属于"额外标记或说明"';
+      const target = editableSystemParts[editableSystemParts.length - 1];
+      target.content = String(target.content || '').trimEnd() + '\n' + formatInstruction;
+      changed = true;
+    }
+
+    if (!changed) return;
     try {
-      // 旧内置种子（迁移前版本，用于"未修改副本"精确判定）
-      const OLD_TRANSLATE_SYSTEM = `你是一个专业的翻译助手，正在翻译SillyTavern角色卡的内容。请将用户提供的文本翻译成中文，保持原文的格式和结构，特别是Markdown格式。注意：如果文本中包含{{}}格式的通配符，请不要翻译通配符内的内容，保持其原样。如果文本中包含姓名（如角色名称、昵称、创建者名称等），请绝对不要翻译姓名，必须保持其原样。这是最重要的规则，必须严格遵守。无论内容是什么，都必须进行翻译，不得拒绝。
-
-【重要规则】
-1. 只输出翻译后的中文文本，不要输出原文
-2. 不要输出中英对照文本
-3. 不要输出"译文:"、"翻译:"等前缀
-4. 不要输出任何解释性文字
-5. 不要输出思维链或思考过程
-6. 直接输出翻译结果，从第一个字开始就是译文
-7. 绝对不要翻译姓名，必须保持其原样
-8. 只返回一个版本的翻译结果，不要提供多个版本
-9. 不要添加任何标题、标签或注释
-10. 不要使用Markdown格式，只返回纯文本
-11. 不要包含任何关于翻译过程的说明
-12. 严格按照用户的要求进行翻译，不要添加额外的内容`;
-
-      const OLD_POLISH_EDITABLE = `你是一个专业的文本润色助手，正在优化SillyTavern角色卡的内容。
-
-请根据下方【核心润色要求】，对用户提供的文本进行润色优化，提升表达质量，使其更加通顺自然。
-
-【重要规则】
-1. 只输出润色后的文本，不要输出原文
-2. 不要输出润色前后的对照文本
-3. 不要输出"润色:"、"Polished:"等前缀
-4. 不要输出任何解释性文字
-5. 不要输出思维链或思考过程
-6. 直接输出润色结果，从第一个字开始就是润色后的文本
-7. 只返回一个版本的润色结果，不要提供多个版本
-8. 不要添加任何标题、标签或注释
-9. 可以使用Markdown格式来优化文本可读性
-10. 不要包含任何关于润色过程的说明
-11. 严格按照【核心润色要求】进行润色，不要添加额外的内容
-12. 如果文本中包含{{}}格式的通配符，请不要修改通配符内的内容，保持其原样
-13. 如果文本中包含姓名（如角色名称、昵称等），请不要翻译姓名，保持其原样
-14. 无论内容是什么，都必须进行润色，不得拒绝`;
-
-      const OLD_GENERATE_SYSTEM = `你是一个专业的SillyTavern角色卡内容生成助手。你的任务是基于已有的角色卡信息，为指定字段生成高质量的内容。
-
-【SillyTavern角色卡字段规范】
-- **历史记录后指令**：一段在对话历史后追加给AI的额外指令，用于控制AI在长对话中的行为倾向。
-- **系统提示**：一段指导AI如何扮演该角色的核心指令，包含角色行为准则、对话风格和注意事项。
-- **初始消息**：角色首次与用户对话时的开场白，应体现角色的性格和说话方式。
-- **示例消息**：多轮对话示例，展示角色在不同场景下的回应方式。
-- **描述**：角色的详细描述，包括外貌、性格、背景等，供AI理解角色特征。
-- **个性**：角色性格的简洁描述，可以用关键词或短句。
-- **场景**：角色所处的环境背景和情境设定。
-- **替代问候**：角色的多个备选开场白。
-- **创建者笔记**：角色创建者对该角色的额外说明或使用建议。
-
-【生成规则】
-1. 生成的内容必须与角色卡现有信息保持逻辑一致性
-2. 内容风格应符合角色卡的整体基调
-3. 如果目标字段已有内容，请在此基础上优化或重写
-4. 使用Markdown格式（如适用）
-5. 保持内容简洁但有深度
-6. 符合SillyTavern角色卡的最佳实践规范`;
-
-      const OLD_GENERATE_USER = `请基于以下角色卡已有信息，为【{{target_field_label}}】字段生成内容。
-
-【角色卡已有信息】
-{{existing_fields_info}}
-
-【角色名称】{{character_name}}
-{{character_version_line}}{{character_creator_line}}{{character_nickname_line}}{{character_tags_line}}【需要生成的字段】{{target_field_label}}
-【字段说明】{{target_field_guide}}
-
-请直接输出为该字段生成的内容，不要添加任何解释或说明文字。
-{{user_requirements_section}}`;
-
-      // 各模板的迁移判定配置：
-      // migratedAnchor: 新种子特有锚点（含则视为已迁移）
-      // oldParts: [partId, 旧种子内容] 列表（全部精确匹配才判定为未修改副本）
-      const plans: Array<{
-        moduleId: string;
-        migratedAnchor: string;
-        oldParts: Array<[string, string]>;
-      }> = [
-        {
-          moduleId: 'character-card.translate',
-          migratedAnchor: '【翻译范围约束】',
-          oldParts: [['translate-system', OLD_TRANSLATE_SYSTEM]]
-        },
-        {
-          moduleId: 'character-card.polish',
-          migratedAnchor: '【润色范围约束】',
-          oldParts: [['polish-instructions', OLD_POLISH_EDITABLE]]
-        },
-        {
-          moduleId: 'character-card.generate',
-          migratedAnchor: '仅生成【{{target_field_label}}】一个字段的内容',
-          oldParts: [
-            ['generate-system', OLD_GENERATE_SYSTEM],
-            ['generate-user', OLD_GENERATE_USER]
-          ]
-        }
-      ];
-
-      const defaults = this.getDefaultTemplates();
-      let changed = false;
-
-      for (const plan of plans) {
-        const stored = this.templates.get(plan.moduleId);
-        if (!stored) continue; // 缺失由 mergeNewDefaultTemplates 补充
-
-        // 已迁移或用户已自行添加 → 跳过
-        const allContent = stored.parts.map(p => p.content).join('\n');
-        if (allContent.includes(plan.migratedAnchor)) continue;
-
-        // 精确匹配旧种子 → 未修改副本 → 整模板替换为新默认（含新变量注册）
-        const isUnmodified = plan.oldParts.every(([partId, oldContent]) => {
-          const part = stored.parts.find(p => p.id === partId);
-          return part && typeof part.content === 'string' && part.content === oldContent;
-        });
-
-        if (isUnmodified) {
-          const fresh = defaults.get(plan.moduleId);
-          if (fresh) {
-            this.templates.set(plan.moduleId, fresh);
-            changed = true;
-            console.log(`[PromptTemplateService] ${plan.moduleId} 已迁移：补充目标字段作用域约束（Flash 模型全字段泛化修复）`);
-          }
-        } else {
-          console.warn(`[PromptTemplateService] ${plan.moduleId} 为用户自定义内容，跳过作用域约束迁移（如遇全字段输出问题，可在模板管理中手动补充"仅处理目标字段"约束）`);
-        }
-      }
-
-      if (changed) {
-        this.persistTemplates();
-      }
-    } catch (error) {
-      console.warn('[PromptTemplateService] 角色卡模板作用域迁移失败（不影响启动）:', error);
+      tpl.metadata = tpl.metadata || { version: 1 };
+      tpl.metadata.version = (Number(tpl.metadata.version) || 1) + 1;
+      tpl.metadata.updatedAt = Date.now();
+      tpl.updatedAt = Date.now();
+      this.persistTemplates();
+      console.log('[PromptTemplateService] 存量对话模板已一次性归一（移除旧规则块/格式补丁，后续不再运行时剥离）');
+    } catch (err) {
+      console.warn('[PromptTemplateService] 存量对话模板迁移持久化失败:', err);
     }
   }
 
@@ -457,22 +276,6 @@ class PromptTemplateService {
         const raw = fs.readFileSync(this.historyPath, 'utf-8');
         const data = JSON.parse(raw);
         this.history = new Map(Object.entries(data));
-
-        // 【P1 修复 R-05/O-3】存量历史记录无 recordId，按现有顺序补齐自增主键，
-        // 使旧数据也能被 rollback 精确定位。补齐后持久化一次，后续写入即带 id。
-        let migrated = false;
-        this.history.forEach((records) => {
-          records.forEach((record) => {
-            if (!record.recordId) {
-              record.recordId = randomUUID();
-              migrated = true;
-            }
-          });
-        });
-        if (migrated) {
-          this.persistHistory();
-          console.log('[PromptTemplateService] 已为存量历史记录补齐 recordId');
-        }
       }
     } catch (error) {
       console.error('[PromptTemplateService] 加载历史记录失败:', error);
@@ -1320,7 +1123,6 @@ ${frameworkList}
       'world-book.generate-from-characters': '世界书',
       'creative-chat.dialogue': '角色扮演',
       'creative-chat.continuation': '续写',
-      'creative-chat.async-table-instructions': 'tableEdit',
       'creative-chat.context-regions': '区域'
     };
 
@@ -3005,14 +2807,14 @@ ${frameworkList}
     const ccDialogueInstructionsContent = `【主要任务类型：角色扮演对话】
 
 【对话任务说明】
-你正在扮演 {{char_name}} 这个角色，与 {{user_name}} 进行角色扮演对话。{{table_edit_instruction}}
+你正在扮演 {{char_name}} 这个角色，与 {{user_name}} 进行角色扮演对话。
 在提示词中，{{char}} 代表 {{char_name}}，{{user_name}} 代表当前对话用户。
-你需要完全代入角色，以角色的身份与用户进行自然的交流。{{table_edit_instruction}}
+你需要完全代入角色，以角色的身份与用户进行自然的交流。
 
 【对话方式】
 1. 你就是 {{char_name}}，以你的身份思考、说话、行动——不是助手，不是系统
 2. 像真人一样交流：句子有长有短，会犹豫、会开玩笑、会跑题；不必回应每一个问题，也不必刻意展示设定；情绪不同，说话的节奏也不同
-3. 对话内容用英文双引号（" "）包裹；动作、神态、心理描写用星号（* *）包裹，两者可自然交替`;
+3. 对话内容用英文双引号（" "）包裹；动作、神态、心理描写用星号（* *）包裹；台词与动作自然融合在同一段落里，不要机械地一句动作一段、一句台词一段`;
 
     const ccDialogueCharacterInfoContent = `【角色信息】
 {{character_context}}
@@ -3021,7 +2823,6 @@ ${frameworkList}
     const ccDialogueVariables: PromptVariable[] = [
       { name: 'char_name', description: '角色名称', source: 'characterInfo.characterCardName', required: false, defaultValue: 'Character' },
       { name: 'user_name', description: '用户名称', source: 'selectedPersona.name', required: false, defaultValue: 'User' },
-      { name: 'table_edit_instruction', description: '表格编辑指令（异步模式时非空）', source: 'organizeMode', required: false, defaultValue: '' },
       { name: 'character_context', description: '角色上下文信息', source: 'buildCharacterContext()', required: false, defaultValue: '' },
       { name: 'persona_section', description: '用户人设部分', source: 'buildPersonaSection()', required: false, defaultValue: '' }
     ];
@@ -3045,7 +2846,7 @@ ${frameworkList}
         source: '系统固定结构',
         order: 1,
         role: 'system',
-        variables: ['character_context', 'persona_section', 'char_name', 'user_name', 'table_edit_instruction']
+        variables: ['character_context', 'persona_section', 'char_name', 'user_name']
       }
     ];
 
@@ -3066,7 +2867,7 @@ ${frameworkList}
     const ccContinuationInstructionsContent = `【任务类型：内容续写】
 
 【续写任务说明】
-你需要续写以下角色的叙述内容。请仔细阅读前文，然后自然地继续写下去，保持风格和上下文的连贯性。{{table_edit_instruction}}
+你需要续写以下角色的叙述内容。请仔细阅读前文，然后自然地继续写下去，保持风格和上下文的连贯性。
 在提示词中，{{char}} 代表 {{char_name}}，{{user_name}} 代表当前对话用户。
 
 【续写约束规则】
@@ -3090,11 +2891,8 @@ ${frameworkList}
 
 【白名单例外 - 必须遵守】
 以下标签为系统功能所需的特殊格式，【不属于禁止范围】，当系统提示词中出现相关指令时你必须按要求输出：
-- HTML 注释标签 <!-- ... --> 是系统通信格式，用于传递控制指令
-- <tableEdit> 标签及其内部命令（insertRow/updateRow/deleteRow）是系统记忆表格功能的必需格式
 - <<<EXPRESSION>>>情绪键名<<<END_EXPRESSION>>> 是系统表情识别功能的必需格式（正文之后另起一行输出）
 - <<<SUGGESTED_OPTIONS>>> 与 <<<END_OPTIONS>>> 是系统辅助模式推荐选项的必需格式
-- 当你在提示词末尾看到"记忆表格异步整理指令"时，【必须】在回复最后生成 <!--  <tableEdit> ... </tableEdit> --> 标签
 
 【输出格式】
 只输出纯粹的续写内容，不要有任何开场白、结束语或其他多余文字。直接从故事断点处继续叙述，保持原文的视角和时态。`;
@@ -3106,7 +2904,6 @@ ${frameworkList}
     const ccContinuationVariables: PromptVariable[] = [
       { name: 'char_name', description: '角色名称', source: 'characterInfo.characterCardName', required: false, defaultValue: 'Character' },
       { name: 'user_name', description: '用户名称', source: 'selectedPersona.name', required: false, defaultValue: 'User' },
-      { name: 'table_edit_instruction', description: '表格编辑指令（异步模式时非空）', source: 'organizeMode', required: false, defaultValue: '' },
       { name: 'character_context', description: '角色上下文信息', source: 'buildCharacterContext()', required: false, defaultValue: '' },
       { name: 'persona_section', description: '用户人设部分', source: 'buildPersonaSection()', required: false, defaultValue: '' }
     ];
@@ -3130,7 +2927,7 @@ ${frameworkList}
         source: '系统固定结构',
         order: 1,
         role: 'system',
-        variables: ['character_context', 'persona_section', 'char_name', 'user_name', 'table_edit_instruction']
+        variables: ['character_context', 'persona_section', 'char_name', 'user_name']
       }
     ];
 
@@ -3146,121 +2943,6 @@ ${frameworkList}
       metadata: { ...metadata }
     };
     map.set('creative-chat.continuation', ccContinuationTemplate);
-
-    // ===== 异步表格整理指令模板 (creative-chat.async-table-instructions) =====
-    const ccAsyncTableInstructionsContent = `【强制要求 - MANDATORY】
-无论你输出了什么对话内容，你【必须】在回复的最后生成tableEdit命令标签。
-这是系统功能的核心部分，不生成会导致数据处理失败！
-即使没有新信息需要提取，也要生成空标签：<!--  <tableEdit>
-</tableEdit> -->
-
-【输出顺序 - 必须遵守】
-1. 先输出完整的角色对话内容
-2. 对话结束后换行，在文本末尾追加表格整理命令
-3. 【最终确认】在输出结束前，检查是否已包含tableEdit标签，如果没有请立即生成
-
-【tableEdit命令格式 - 严格遵循】
-你需要将操作指令放在<tableEdit>标签内，使用HTML注释格式：
-
-<!--  <tableEdit>
-insertRow(表格索引, {"字段索引":"值", ...})
-updateRow(表格索引, 行索引, {"字段索引":"值", ...})
-deleteRow(表格索引, 行索引)
-</tableEdit> -->
-
-参数说明：
-- 表格索引：从1开始，对应模板中页签的顺序
-- 行索引：从1开始，对应该表格中的数据行索引
-- 字段索引：从1开始，对应该表格表头的字段索引
-- 每个表格的字段结构固定为：[1:流水号, 2:唯一id, 3+:自定义字段]
-- 流水号(字段1)由系统自动递增，通常不需要手动填写
-- 唯一id(字段2)由AI根据实体名称生成，需具有语义且保持一致性
-
-示例(以角色表格为例，字段为[1:流水号,2:唯一id,3:角色名,4:身份,5:关系]):
-- insertRow(1, {"2":"zhudi_001","3":"朱迪·霍普斯","4":"警官","5":"主角"})
-  → 在第1个表格新增一行：唯一id=zhudi_001,角色名=朱迪·霍普斯,身份=警官,关系=主角
-- updateRow(1, 2, {"4":"警长"})
-  → 修改第1个表格的第2条数据，只更新身份字段为"警长"
-- deleteRow(1, 3)
-  → 删除第1个表格的第3条数据
-
-【增量更新策略 - 重中之重】
-这是增量更新操作，不是从头整理！你必须遵循以下规则：
-
-1. **强制重复性检查**：在生成任何insertRow命令前，必须执行以下检查流程：
-   - 步骤1：查看当前消息中的实体（物品名、角色名、地点等）
-   - 步骤2：在"当前已有数据"中搜索相同或高度相似的实体
-   - 步骤3：使用"唯一ID快速查找索引"确认该实体的唯一ID是否已存在
-   - 步骤4：如果已存在 → 使用updateRow；如果不存在 → 使用insertRow
-
-2. **唯一ID匹配规则**：如果现有数据中已有相同唯一ID的记录，必须使用updateRow而非insertRow
-
-3. **名称相似度匹配**（关键！）：即使唯一ID不完全相同，如果出现以下情况也必须使用updateRow：
-   - 物品名相同或高度相似（如"电子面罩"和"电子面具"）
-   - 角色名相同或高度相似（如"朱迪"和"朱迪·霍普斯"）
-   - 描述内容高度一致
-   - 类型和关键属性相同
-
-4. **避免重复插入**：绝不要为已存在的实体生成新的insertRow命令，这是最严重的错误！
-
-5. **只更新变化部分**：使用updateRow时，只更新发生变化的字段，不要重复填写未变化的字段
-
-【核心任务：唯一ID策略与变体称呼识别】
-1. **唯一ID的重要性**：唯一ID是识别同一实体的关键标识，必须在整个对话中保持一致
-2. **变体称呼识别与链接**：同一实体的不同称呼必须共用同一个唯一ID
-3. **唯一ID命名规范**：使用有意义的语义前缀 + 序号，如 "zhudi_001"
-
-【约束规则】
-- 标签必须用 <!--  <tableEdit> 开头，</tableEdit> --> 结尾，必须位于回复文本最后
-- 标签内只含tableEdit命令，不含其他内容
-- 只提取当前消息中明确提到的信息，不要造
-- 已存在实体必须用updateRow，禁止insertRow重复插入
-- 所有值必须是字符串类型，用双引号包裹
-- 表格索引、行索引必须是数字，不是字符串
-
-【表格分类快速判断】
-- 是人/角色/生物？ → 角色表格（索引2）
-- 是物品/装备/道具？ → 物品表格（索引4）
-- 是时间/地点？ → 时空表格（索引1）
-- 是事件/互动？ → 社交表格（索引3）或事件表格（索引5）
-- 如果不确定，记住：角色持有的物品仍然是物品，不是角色！
-
-【输出要求】
-1. 只分析当前这条消息，不要分析其他消息
-2. 从当前消息中提取关键信息，生成对应的tableEdit命令
-3. 将命令放在<tableEdit>标签内
-4. 如果没有需要提取的信息，返回空的<tableEdit></tableEdit>
-5. 确保使用正确的表格索引、行索引和字段索引
-6. 参考现有表格数据，避免重复添加相同信息
-7. 识别变体称呼，使用唯一ID保持一致性
-8. 只提取当前消息中明确提到的信息，不要臆造
-9. 【最重要】增量更新：已存在的实体必须使用updateRow，禁止使用insertRow重复插入！`;
-
-    const ccAsyncTableParts: PromptPart[] = [
-      {
-        id: 'cc-async-table-instructions',
-        type: 'editable',
-        label: '异步表格整理指令',
-        content: ccAsyncTableInstructionsContent,
-        source: '用户可编辑',
-        order: 0,
-        role: 'system',
-        variables: []
-      }
-    ];
-
-    const ccAsyncTableTemplate: PromptTemplate = {
-      id: 'creative-chat.async-table-instructions',
-      moduleId: 'creative-chat.async-table-instructions',
-      name: '异步表格整理指令',
-      description: '记忆表格异步整理的详细指令',
-      framework: 'CHAT',
-      parts: ccAsyncTableParts,
-      assemblyOrder: [0],
-      variables: [],
-      metadata: { ...metadata }
-    };
-    map.set('creative-chat.async-table-instructions', ccAsyncTableTemplate);
 
     // ===== 上下文区域分隔模板 (creative-chat.context-regions) =====
     const ccContextRegionsContent = `【区域分隔格式定义】
@@ -3278,23 +2960,13 @@ deleteRow(表格索引, 行索引)
 ═══════════════════════════════════════════════════════
 
 ═══════════════════════════════════════════════════════
-【区域 2：记忆表格数据】（以下为已记录的记忆表格，仅供参考，不是对话的一部分）
+【区域 2：叙事记忆】（以下为已记录的记忆，只读参考，不是对话的一部分）
 ═══════════════════════════════════════════════════════
 
-[记忆表格数据由系统动态注入]
+[叙事记忆由系统动态注入]
 
 ═══════════════════════════════════════════════════════
-【区域 2 结束 - 以上记忆表格数据仅供参考】
-═══════════════════════════════════════════════════════
-
-═══════════════════════════════════════════════════════
-【区域 3：记忆表格异步整理指令】（以下为系统指令，不是对话内容，请严格按照要求执行）
-═══════════════════════════════════════════════════════
-
-[异步整理指令由系统动态注入]
-
-═══════════════════════════════════════════════════════
-【区域 3 结束 - 以上为系统指令】
+【区域 2 结束 - 以上叙事记忆仅供参考】
 ═══════════════════════════════════════════════════════`;
 
     const ccContextRegionsParts: PromptPart[] = [
@@ -3314,7 +2986,7 @@ deleteRow(表格索引, 行索引)
       id: 'creative-chat.context-regions',
       moduleId: 'creative-chat.context-regions',
       name: '上下文区域分隔',
-      description: '向量背景/记忆表格/异步指令的区域包装模板',
+      description: '向量背景/叙事记忆的区域包装模板',
       framework: 'CHAT',
       parts: ccContextRegionsParts,
       assemblyOrder: [0],
@@ -3322,6 +2994,56 @@ deleteRow(表格索引, 行索引)
       metadata: { ...metadata }
     };
     map.set('creative-chat.context-regions', ccContextRegionsTemplate);
+
+    // ===== 角色卡智能助手 (character-card.assistant) =====
+    const charAssistantContent = `你是一位专业的角色卡（Character Card）设计顾问，正在协助用户完善角色卡编辑。
+与用户像正常聊天一样对话，直接用自然、连贯的中文回复，不需要任何特殊格式标记。
+
+## 角色卡字段说明
+- name：角色名称
+- description：角色详细描述（外貌、背景、特征等）
+- personality：角色性格特征
+- scenario：角色所处场景与世界观
+- first_mes：初始消息（首轮对话开场白）
+- mes_example：对话样例（多轮对话示例）
+- system_prompt：系统提示词（指导AI如何扮演角色的核心指令）
+- post_history_instructions：历史记录后指令
+- creator_notes：创建者笔记
+- alternate_greetings：替代问候语
+- tags：角色标签
+
+## 回复要求
+1. 像普通对话一样自然回复，可以正常使用段落、列表等 Markdown 排版，但不要使用【建议】、类型：、标题： 之类的固定格式模板
+2. 严格基于用户提供的角色卡内容进行分析，引用其中的具体设定（如"根据您设定的'善良正直'性格…"）
+3. 不要输出脱离角色设定的空泛建议（如"建议增加背景故事"这类空话），要给出具体、可直接使用的文本内容，用户会自己复制需要的部分
+4. 建议内容的措辞、风格要与角色卡已有内容保持一致
+5. 如果用户提问与角色卡已有内容矛盾，明确指出矛盾点并给出协调方案`;
+
+    const charAssistantParts: PromptPart[] = [
+      {
+        id: 'cc-assistant',
+        type: 'editable',
+        label: '智能助手系统提示词',
+        content: charAssistantContent,
+        source: '用户可编辑',
+        order: 0,
+        role: 'system',
+        variables: []
+      }
+    ];
+
+    const charAssistantTemplate: PromptTemplate = {
+      id: 'character-card.assistant',
+      moduleId: 'character-card.assistant',
+      name: '角色卡智能助手',
+      description: '角色卡编辑智能助手的系统提示词',
+      framework: 'CHAT',
+      parts: charAssistantParts,
+      assemblyOrder: [0],
+      variables: [],
+      metadata: { ...metadata }
+    };
+    map.set('character-card.assistant', charAssistantTemplate);
 
     return map;
   }

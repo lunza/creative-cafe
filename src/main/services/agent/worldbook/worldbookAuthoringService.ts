@@ -360,6 +360,28 @@ export class WorldBookAuthoringService {
   private readonly sessions = new Map<string, InternalSession>();
   /** worldBookPath → sessionId（单实例守卫） */
   private readonly pathToSession = new Map<string, string>();
+  /** [2026-12-17] 性能治理：会话保留上限，超出后淘汰最旧的非运行中会话，避免主进程内存无限增长 */
+  private static readonly MAX_RETAINED_SESSIONS = 20;
+
+  /** 判断会话是否仍在运行（运行中会话不允许被淘汰） */
+  private isSessionActive(session: InternalSession): boolean {
+    if (session.aborted) return false;
+    if (session.abortController?.signal.aborted) return false;
+    return session.state === 'PLANNING' || session.state === 'AUTHORING' || session.state === 'AUDITING';
+  }
+
+  /** 会话数量超限时，按插入顺序淘汰最旧的非运行中会话（保留最近完成的会话供状态查询） */
+  private pruneSessions(): void {
+    if (this.sessions.size <= WorldBookAuthoringService.MAX_RETAINED_SESSIONS) return;
+    for (const [id, session] of this.sessions) {
+      if (this.sessions.size <= WorldBookAuthoringService.MAX_RETAINED_SESSIONS) break;
+      if (this.isSessionActive(session)) continue;
+      this.sessions.delete(id);
+      if (this.pathToSession.get(session.worldBookPath) === id) {
+        this.pathToSession.delete(session.worldBookPath);
+      }
+    }
+  }
 
   constructor(deps: WorldBookAuthoringServiceDeps) {
     this.deps = deps;
@@ -423,6 +445,7 @@ export class WorldBookAuthoringService {
     };
 
     this.sessions.set(sessionId, session);
+    this.pruneSessions();
     this.pathToSession.set(request.worldBookPath, sessionId);
 
     // 会话总超时（30 分钟）
@@ -1566,6 +1589,7 @@ export class WorldBookAuthoringService {
     }
     this.pathToSession.set(session.worldBookPath, sessionId);
     this.sessions.set(sessionId, session);
+    this.pruneSessions();
 
     // 会话总超时
     session.sessionTimeout = setTimeout(() => {
@@ -2405,12 +2429,4 @@ export async function getWorldBookAuthoringService(): Promise<WorldBookAuthoring
  */
 export function getWorldBookAuthoringServiceSync(): WorldBookAuthoringService | null {
   return singletonInstance;
-}
-
-/**
- * 重置单例（仅测试用）。
- */
-export function resetWorldBookAuthoringService(): void {
-  singletonInstance = null;
-  singletonInitPromise = null;
 }

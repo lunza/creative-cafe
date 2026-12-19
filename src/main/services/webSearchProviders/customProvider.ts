@@ -22,10 +22,9 @@
 
 import type { WebSearchProvider, SearchResult, SearchOptions } from './types';
 import {
-  fetchWithTimeout,
+  fetchSearchJson,
+  normalizeJsonResults,
   postProcessResults,
-  safeReadErrorBody,
-  DEFAULT_USER_AGENT,
   DEFAULT_TIMEOUT_MS,
 } from './providerUtils';
 
@@ -72,52 +71,8 @@ export class CustomProvider implements WebSearchProvider {
       .replace(/\{query\}/g, encodeURIComponent(trimmedQuery))
       .replace(/\{maxResults\}/g, String(maxResults));
 
-    let response: Response;
-    try {
-      response = await fetchWithTimeout(
-        url,
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': DEFAULT_USER_AGENT,
-          },
-        },
-        timeoutMs
-      );
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Custom search failed (network error): ${reason}`);
-    }
-
-    if (!response.ok) {
-      const errBody = await safeReadErrorBody(response);
-      throw new Error(
-        `Custom search failed: HTTP ${response.status} ${response.statusText}` +
-          (errBody ? ` — ${errBody}` : '')
-      );
-    }
-
-    let data: CustomResponse;
-    try {
-      data = (await response.json()) as CustomResponse;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Custom search failed: invalid JSON response (${reason})`
-      );
-    }
-
-    const rawResults: SearchResult[] = (data.results ?? [])
-      .map((r) => ({
-        title: (r.title ?? '').trim(),
-        snippet: (r.snippet ?? r.content ?? '').trim(),
-        url: (r.url ?? '').trim(),
-        source: 'custom',
-      }))
-      .filter((r) => r.url.length > 0);
-
-    return postProcessResults(rawResults, options);
+    const data = await fetchSearchJson<CustomResponse>('Custom', url, { method: 'GET' }, timeoutMs);
+    return postProcessResults(normalizeJsonResults(data.results, 'custom'), options);
   }
 }
 

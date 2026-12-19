@@ -497,32 +497,6 @@ function registerAnswerHandler(): void {
     }
   );
 }
-
-// ==================== 应用退出清理 ====================
-
-/**
- * 取消所有活跃的世界书编写智能体会话（应用退出时调用）。
- *
- * 与 writingAgentHandlers.abortActiveWritingAgent 对齐。
- */
-export function abortActiveWorldBookAgent(): void {
-  try {
-    const service = getWorldBookAuthoringServiceSync();
-    if (!service) return;
-    // 注：worldbookAuthoringService 单例在 run 时由 pathToSession 守卫；
-    //     退出时仅触发内存清理，未持久化的运行时状态会被丢弃。
-    //     已持久化的 session 可通过 resumeSession 恢复。
-    // 此处保守不调用具体方法（service 暂未暴露 listActiveSessions），
-    // 由 service 内部 sessionTimeout 兜底处理。
-    logger.info('Abort active WorldBook agent on shutdown (best-effort)');
-  } catch (err) {
-    logger.warn(
-      'Failed to abort WorldBook agent on shutdown',
-      err instanceof Error ? err.message : String(err)
-    );
-  }
-}
-
 // ==================== 响应类型 ====================
 
 /**

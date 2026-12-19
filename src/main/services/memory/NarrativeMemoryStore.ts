@@ -231,11 +231,14 @@ interface NarrativeBackend {
   maxTurn(chatId: string): number;
   maxArcSeq(chatId: string): number;
   upsertFact(chatId: string, fact: NarrativeFact): void;
+  deleteFact(chatId: string, entity: string, field: string): boolean;
   listFacts(chatId: string, limit?: number): NarrativeFact[];
   insertArc(chatId: string, arc: NarrativeArc): void;
   listArcs(chatId: string): NarrativeArc[];
   /** 卷回：删除 turn >= cutoffTurn 的事件 / 摘要，并把事实恢复到该轮之前 */
   rollbackToTurn(chatId: string, cutoffTurn: number): NarrativeRollbackResult;
+  /** 迁移：旧 chatId 的全部记忆改挂到新 chatId（目标已有数据时返回 false 不覆盖） */
+  renameChat(oldChatId: string, newChatId: string): boolean;
   deleteChat(chatId: string): void;
   getMeta(chatId: string): Record<string, string>;
   setMeta(chatId: string, key: string, value: string): void;
@@ -373,6 +376,19 @@ class InMemoryNarrativeBackend implements NarrativeBackend {
     b.facts.set(k, { ...fact });
   }
 
+  deleteFact(chatId: string, entity: string, field: string): boolean {
+    const b = this.bucket(chatId);
+    const entityKey = normalizeEntityKey(entity);
+    const fieldKey = normalizeEntityKey(field);
+    const k = `${entityKey}\u0000${fieldKey}`;
+    if (!b.facts.delete(k)) return false;
+    // 手动删除事实时一并清理其历史，避免以后卷回时被旧值"复活"
+    b.factHistory = b.factHistory.filter(
+      (h) => !(h.entityKey === entityKey && h.fieldKey === fieldKey)
+    );
+    return true;
+  }
+
   listFacts(chatId: string, limit?: number): NarrativeFact[] {
     const list = Array.from(this.bucket(chatId).facts.values())
       .sort((a, b) => b.updatedTurn - a.updatedTurn || b.updatedAt - a.updatedAt)
@@ -462,6 +478,18 @@ class InMemoryNarrativeBackend implements NarrativeBackend {
 
   setMeta(chatId: string, key: string, value: string): void {
     this.bucket(chatId).meta[key] = value;
+  }
+
+  renameChat(oldChatId: string, newChatId: string): boolean {
+    const oldKey = getSafeChatId(oldChatId);
+    const newKey = getSafeChatId(newChatId);
+    if (!oldKey || !newKey || oldKey === newKey) return false;
+    const src = this.buckets.get(oldKey);
+    if (!src) return false;
+    if (this.buckets.has(newKey)) return false;
+    this.buckets.set(newKey, src);
+    this.buckets.delete(oldKey);
+    return true;
   }
 
   close(): void {
@@ -639,6 +667,27 @@ class SqliteNarrativeBackend implements NarrativeBackend {
     );
   }
 
+  deleteFact(chatId: string, entity: string, field: string): boolean {
+    const key = this.key(chatId);
+    const entityKey = normalizeEntityKey(entity);
+    const fieldKey = normalizeEntityKey(field);
+    const existing = prepareStatement(
+      this.db,
+      'SELECT 1 FROM memory_facts WHERE chat_id=? AND entity_key=? AND field_key=?'
+    ).get(key, entityKey, fieldKey);
+    if (!existing) return false;
+    prepareStatement(
+      this.db,
+      'DELETE FROM memory_facts WHERE chat_id=? AND entity_key=? AND field_key=?'
+    ).run(key, entityKey, fieldKey);
+    // 手动删除事实时一并清理其历史，避免以后卷回时被旧值"复活"
+    prepareStatement(
+      this.db,
+      'DELETE FROM memory_fact_history WHERE chat_id=? AND entity_key=? AND field_key=?'
+    ).run(key, entityKey, fieldKey);
+    return true;
+  }
+
   listFacts(chatId: string, limit?: number): NarrativeFact[] {
     const sql = limit
       ? 'SELECT * FROM memory_facts WHERE chat_id=? ORDER BY updated_turn DESC, updated_at DESC LIMIT ?'
@@ -754,6 +803,27 @@ class SqliteNarrativeBackend implements NarrativeBackend {
         removedFacts,
         deletedArcs: Number(arcRes.changes),
       };
+    });
+  }
+
+  renameChat(oldChatId: string, newChatId: string): boolean {
+    const oldKey = this.key(oldChatId);
+    const newKey = this.key(newChatId);
+    if (!oldKey || !newKey || oldKey === newKey) return false;
+    const tables = ['memory_events', 'memory_facts', 'memory_fact_history', 'memory_arcs', 'memory_meta'];
+    const hasRows = (chatId: string): boolean =>
+      tables.some((table) => {
+        const row = prepareStatement(this.db, `SELECT 1 AS x FROM ${table} WHERE chat_id=? LIMIT 1`).get(chatId);
+        return Boolean(row);
+      });
+    if (!hasRows(oldKey)) return false;
+    // 目标已有数据时不覆盖（避免把两个角色的记忆混在一起）
+    if (hasRows(newKey)) return false;
+    return this.transaction(() => {
+      for (const table of tables) {
+        prepareStatement(this.db, `UPDATE ${table} SET chat_id=? WHERE chat_id=?`).run(newKey, oldKey);
+      }
+      return true;
     });
   }
 
@@ -901,6 +971,24 @@ export class NarrativeMemoryStore {
     return count;
   }
 
+  /** 面板手动新增/编辑事实（last-write-wins，轮次取当前最大轮次） */
+  saveFact(chatId: string, input: NarrativeFactInput): boolean {
+    const entity = String(input.entity ?? '').trim();
+    const field = String(input.field ?? '').trim();
+    const value = String(input.value ?? '').trim();
+    if (!entity || !field || !value) return false;
+    const turn = this.ensureBackend().maxTurn(chatId);
+    return this.upsertFacts(chatId, [{ entity, field, value }], turn) > 0;
+  }
+
+  /** 面板手动删除单条事实（同时清理历史记录） */
+  deleteFact(chatId: string, entity: string, field: string): boolean {
+    const e = String(entity ?? '').trim();
+    const f = String(field ?? '').trim();
+    if (!e || !f) return false;
+    return this.ensureBackend().deleteFact(chatId, e, f);
+  }
+
   /**
    * 卷回 / 重新生成：把记忆回退到 cutoffTurn 之前。
    *
@@ -973,6 +1061,25 @@ export class NarrativeMemoryStore {
       .slice(0, Math.max(1, maxBatch));
     if (pending.length < Math.max(1, minEvents)) return null;
     return this.writeArc(chatId, pending);
+  }
+
+  /**
+   * 无条件压缩「turn <= cutoffTurn」范围内最旧的一批未摘要事件（v2.4.9）。
+   * 供预算触顶自动整理使用：保留最近 N 轮原文，窗口外分批压成摘要。
+   */
+  compactOldestUpToTurn(chatId: string, cutoffTurn: number, batch = 40): NarrativeArc | null {
+    const cutoff = Math.floor(cutoffTurn);
+    if (!Number.isFinite(cutoff)) return null;
+    const pending = this.getUnsummarizedEvents(chatId, 500)
+      .filter((e) => e.turn <= cutoff)
+      .slice(0, Math.max(1, batch));
+    if (pending.length === 0) return null;
+    return this.writeArc(chatId, pending);
+  }
+
+  /** 当前最大轮次（无事件返回 0） */
+  getMaxTurn(chatId: string): number {
+    return this.ensureBackend().maxTurn(chatId);
   }
 
   /**
@@ -1103,6 +1210,15 @@ export class NarrativeMemoryStore {
 
   clear(chatId: string): void {
     this.ensureBackend().deleteChat(chatId);
+  }
+
+  /**
+   * [2026-12-18] 会话标识迁移：把旧 chatId 的全量叙事记忆改挂到新 chatId。
+   * 目标已有数据时不覆盖，返回 false。
+   */
+  renameChat(oldChatId: string, newChatId: string): boolean {
+    if (!oldChatId || !newChatId) return false;
+    return this.ensureBackend().renameChat(oldChatId, newChatId);
   }
 
   close(): void {

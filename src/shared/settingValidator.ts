@@ -5,8 +5,7 @@
  * 链路（settingHandlers → storageService.setSettings）无任何真实校验；坏数据
  * 静默落盘后由消费方各自兜底（DC-2 隐式兼容）。
  *
- * 本校验器是保存链路与 N3 迁移链（shared/settingMigrations.ts）共用的唯一
- * 结构校验入口。校验策略为「结构级」而非「穷尽字段级」：AIEngineSetting 有
+ * 本校验器是保存链路的唯一结构校验入口。校验策略为「结构级」而非「穷尽字段级」：AIEngineSetting 有
  * 130+ 字段，逐字段校验会随类型演进腐烂；这里只校验坏数据会导致运行时
  * 崩溃/链路瘫痪的骨架键。
  *

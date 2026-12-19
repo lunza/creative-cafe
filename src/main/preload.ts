@@ -370,52 +370,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   memory: {
     // 获取记忆目录
     getMemoryDirectory: () => ipcRenderer.invoke('memory:getMemoryDirectory'),
-    // 表格模板管理
-    getAllTemplates: () => ipcRenderer.invoke('memory:getAllTemplates'),
-    getTemplate: (templateId: string) => ipcRenderer.invoke('memory:getTemplate', templateId),
-    createTemplate: (template: any) => ipcRenderer.invoke('memory:createTemplate', template),
-    updateTemplate: (templateId: string, updates: any) => ipcRenderer.invoke('memory:updateTemplate', templateId, updates),
-    deleteTemplate: (templateId: string) => ipcRenderer.invoke('memory:deleteTemplate', templateId),
-    createTableFile: (chatId: string, templateId: string) => ipcRenderer.invoke('memory:createTableFile', chatId, templateId),
-    readTableFile: (chatId: string) => ipcRenderer.invoke('memory:readTableFile', chatId),
-    updateTableFile: (chatId: string, sheetName: string, data: any[]) => ipcRenderer.invoke('memory:updateTableFile', chatId, sheetName, data),
-    getVersionHistory: (templateId: string) => ipcRenderer.invoke('memory:getVersionHistory', templateId),
-    restoreVersion: (templateId: string, version: string) => ipcRenderer.invoke('memory:restoreVersion', templateId, version),
-    getTemplateBindingStatus: () => ipcRenderer.invoke('memory:getTemplateBindingStatus'),
-    
-    // 聊天记录管理
-    getChatSessions: () => ipcRenderer.invoke('memory:getChatSessions'),
-    getChatSession: (chatId: string) => ipcRenderer.invoke('memory:getChatSession', chatId),
-    getChatMessages: (chatId: string, page: number, pageSize: number) => ipcRenderer.invoke('memory:getChatMessages', chatId, page, pageSize),
-    searchChatMessages: (keyword: string, chatId?: string) => ipcRenderer.invoke('memory:searchChatMessages', keyword, chatId),
-    filterChatMessages: (chatId: string, filters: any) => ipcRenderer.invoke('memory:filterChatMessages', chatId, filters),
-    processChatWithAI: (chatId: string, templateId: string, config: any) => ipcRenderer.invoke('memory:processChatWithAI', chatId, templateId, config),
-    applyAIResults: (chatId: string, results: any[]) => ipcRenderer.invoke('memory:applyAIResults', chatId, results),
-    deleteChatSession: (chatId: string) => ipcRenderer.invoke('memory:deleteChatSession', chatId),
-    associateTemplate: (chatId: string, templateId: string) => ipcRenderer.invoke('memory:associateTemplate', chatId, templateId),
-    getAssociatedTemplate: (chatId: string) => ipcRenderer.invoke('memory:getAssociatedTemplate', chatId),
-    processChat: (chatId: string, templateId: string, selectedMessageIds: string[], config: { apiKey: string; apiUrl: string; modelName: string; apiMode: string }) => ipcRenderer.invoke('memory:processChat', chatId, templateId, selectedMessageIds, config),
-    processChatProgressive: (chatId: string, templateId: string, config: { apiKey: string; apiUrl: string; modelName: string; apiMode: string }, options?: { continueFromLast?: boolean; minInterval?: number }) => ipcRenderer.invoke('memory:processChatProgressive', chatId, templateId, config, options),
-    stopOrganizing: (chatId: string) => ipcRenderer.invoke('memory:stopOrganizing', chatId),
-    processChatFull: (chatId: string, templateId: string, config: { apiKey: string; apiUrl: string; modelName: string; apiMode: string }) => ipcRenderer.invoke('memory:processChatFull', chatId, templateId, config),
-    executeTableEditCommands: (chatId: string, commands: any[]) => ipcRenderer.invoke('memory:executeTableEditCommands', chatId, commands),
-    parseTableEdit: (content: string) => ipcRenderer.invoke('memory:parseTableEdit', content),
-    updateRowInTable: (chatId: string, tableIndex: number, rowIndex: number, rowData: Record<string, string>) =>
-      ipcRenderer.invoke('memory:updateRowInTable', chatId, tableIndex, rowIndex, rowData),
-    getOrganizingProgress: (chatId: string) => ipcRenderer.invoke('memory:getOrganizingProgress', chatId),
-    clearOrganizingProgress: (chatId: string) => ipcRenderer.invoke('memory:clearOrganizingProgress', chatId),
-    clearTableData: (chatId: string) => ipcRenderer.invoke('memory:clearTableData', chatId),
-    // [2026-12-07] 清空对话：记忆表格 + 叙事记忆一起清空
+    // 清空对话范围叙事记忆
     clearConversation: (chatId: string) => ipcRenderer.invoke('memory:clearConversation', chatId),
-    copyTemplate: (sourceTemplateId: string, newTemplateName: string) => ipcRenderer.invoke('memory:copyTemplate', sourceTemplateId, newTemplateName),// 表格数据管理
-    getTableData: (chatId: string) => ipcRenderer.invoke('memory:getTableData', chatId),
-    saveTableData: (chatId: string, sheetName: string, sheetData: any[]) => ipcRenderer.invoke('memory:saveTableData', chatId, sheetName, sheetData),
-    restoreTableFromSnapshot: (chatId: string, versionLinkId: string) => ipcRenderer.invoke('memory:restoreTableFromSnapshot', chatId, versionLinkId),
-    // Spec: refactor-memory-table-to-narrative-timeline / Task 5 —— 叙事记忆（与旧表格通道并存）
+    // 叙事记忆
     narrative: {
       getContext: (chatId: string, opts?: { maxContextTokens?: number; budgetTokens?: number }) =>
         ipcRenderer.invoke('memory:narrative:getContext', chatId, opts),
-      ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number }) =>
+      ingest: (chatId: string, turn: number, text: string, level?: 'lite' | 'structured', options?: { compactEveryTurns?: number; maxContextTokens?: number }) =>
         ipcRenderer.invoke('memory:narrative:ingest', chatId, turn, text, level, options),
       rollback: (chatId: string, cutoffTurn: number) =>
         ipcRenderer.invoke('memory:narrative:rollback', chatId, cutoffTurn),
@@ -426,25 +387,23 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('memory:narrative:updateEvent', chatId, seq, summary),
       deleteEvent: (chatId: string, seq: number) =>
         ipcRenderer.invoke('memory:narrative:deleteEvent', chatId, seq),
+      saveFact: (chatId: string, fact: { entity: string; field: string; value: string }) =>
+        ipcRenderer.invoke('memory:narrative:saveFact', chatId, fact),
+      deleteFact: (chatId: string, entity: string, field: string) =>
+        ipcRenderer.invoke('memory:narrative:deleteFact', chatId, entity, field),
+      compact: (chatId: string, opts?: { batch?: number; mode?: 'oldest' | 'if-needed'; everyTurns?: number }) =>
+        ipcRenderer.invoke('memory:narrative:compact', chatId, opts),
       clear: (chatId: string) => ipcRenderer.invoke('memory:narrative:clear', chatId),
       snapshot: (chatId: string) => ipcRenderer.invoke('memory:narrative:snapshot', chatId),
       restore: (chatId: string, snapshot: unknown) => ipcRenderer.invoke('memory:narrative:restore', chatId, snapshot),
-      migrateFromTable: (chatId: string) => ipcRenderer.invoke('memory:narrative:migrateFromTable', chatId),
     },
-    autoInitializeSession: (chatId: string) => ipcRenderer.invoke('memory:autoInitializeSession', chatId),
-
+    // 角色卡聊天记录管理与向量化
     getCharacterChatRecords: () => ipcRenderer.invoke('memory:getCharacterChatRecords'),
     getCharacterChatRecord: (fileName: string) => ipcRenderer.invoke('memory:getCharacterChatRecord', fileName),
     saveCharacterChatRecord: (fileName: string, content: string) => ipcRenderer.invoke('memory:saveCharacterChatRecord', fileName, content),
     deleteCharacterChatRecord: (fileName: string, characterCardName: string) => ipcRenderer.invoke('memory:deleteCharacterChatRecord', fileName, characterCardName),
     vectorizeCharacterChat: (fileName: string) => ipcRenderer.invoke('memory:vectorizeCharacterChat', fileName),
     getCharacterThumbnail: (characterCardName: string) => ipcRenderer.invoke('memory:getCharacterThumbnail', characterCardName),
-
-    // 外部系统调用 API（供其他系统调用）
-    external: {
-      processSingleChat: (request: any) => ipcRenderer.invoke('memory:external:processSingleChat', request),
-      processBatchChat: (request: any) => ipcRenderer.invoke('memory:external:processBatchChat', request)
-    }
   },
   // AI 请求 API
   ai: {
@@ -546,14 +505,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       },
     },
   },
-  // 创意数据 API
-  creative: {
-    load: () => ipcRenderer.invoke('creative:load'),
-    save: (data: any) => ipcRenderer.invoke('creative:save', data),
-    export: () => ipcRenderer.invoke('creative:export'),
-    import: (jsonData: string) => ipcRenderer.invoke('creative:import', jsonData),
-    getDirectory: () => ipcRenderer.invoke('creative:getDirectory')
-  },
   // 角色卡对话数据 API
   characterChat: {
     getTestChat: (creativeId: string, characterCardId: string) => ipcRenderer.invoke('characterChat:getTestChat', creativeId, characterCardId),
@@ -600,10 +551,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     createLinkedVersion: (characterCardName: string, options: any) => ipcRenderer.invoke('chatVersion:createLinkedVersion', characterCardName, options),
     getVersionIndex: (characterCardName: string) => ipcRenderer.invoke('chatVersion:getVersionIndex', characterCardName),
     getChangeLog: (characterCardName: string, options?: any) => ipcRenderer.invoke('chatVersion:getChangeLog', characterCardName, options),
-    verifyConsistency: (characterCardName: string) => ipcRenderer.invoke('chatVersion:verifyConsistency', characterCardName),
-    getTableSnapshot: (characterCardName: string, versionLinkId: string) => ipcRenderer.invoke('chatVersion:getTableSnapshot', characterCardName, versionLinkId),
-    getTableSnapshots: (characterCardName: string) => ipcRenderer.invoke('chatVersion:getTableSnapshots', characterCardName),
-    getSnapshotContent: (filePath: string) => ipcRenderer.invoke('chatVersion:getSnapshotContent', filePath)
+    verifyConsistency: (characterCardName: string) => ipcRenderer.invoke('chatVersion:verifyConsistency', characterCardName)
   },
   // 通用存储 API
   storage: {
@@ -1263,14 +1211,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 在 SD 生成素材时自动携带该特征 tag，保证角色一致性。
   // 存储路径：{userData}/data/character-traits/{sha256(characterCardId).slice(0,16)}/traits.json
   characterTrait: {
-    // 读取角色卡视觉特征 tag 数组；文件不存在时返回 []（不抛异常）
-    // @deprecated 改用 loadData 获取完整 v2 数据
-    list: (characterCardId: string) =>
-      ipcRenderer.invoke('character-trait:list', characterCardId),
-    // 覆盖保存角色卡视觉特征 tag 数组（可附带外观描述）
-    // @deprecated 改用 saveData 保存完整 v2 数据
-    save: (args: { characterCardId: string; traits: string[]; appearanceDescription?: string }) =>
-      ipcRenderer.invoke('character-trait:save', args),
     // 读取角色卡外观描述（中文自然语言）；不存在时返回空串
     loadDescription: (characterCardId: string) =>
       ipcRenderer.invoke('character-trait:loadDescription', characterCardId),
@@ -1290,7 +1230,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 全局特征分类字典 API（Spec: fix-asset-trait-and-scene-defects / Task 3）
   // ============================================================================
   // 跨角色卡共享的自定义分类字典，持久化到 {userData}/data/trait-categories.json
-  // 取代 CharacterTraitManifestV2.customCategories 作为分类的唯一读取源
+  // 自定义分类的唯一读取源（跨角色卡共享）
   // 系统分类（SYSTEM_TRAIT_CATEGORIES）仍由代码常量提供，不写入此字典
   categoryDictionary: {
     // 读取全局分类字典；文件不存在或损坏时返回空白字典（categories=[]）

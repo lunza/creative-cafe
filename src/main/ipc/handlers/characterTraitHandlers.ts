@@ -6,8 +6,6 @@
  *  - add-trait-category-grouping / Task 3（v2 升级）
  *
  * 通道列表：
- *   - character-trait:list            读取角色卡视觉特征 tag 数组（v1 string[] 兼容）
- *   - character-trait:save            保存角色卡视觉特征 tag 数组（v1 string[] 兼容，覆盖写入，含外观描述）
  *   - character-trait:loadDescription  读取角色卡外观描述（中文自然语言）
  *   - character-trait:clear           清除角色卡视觉特征文件（幂等）
  *   - character-trait:loadData         读取角色卡完整 v2 数据（含分类/组合）
@@ -26,49 +24,6 @@ import { characterTraitService } from '../../services/characterTraitService';
 import type { CharacterTraitManifestV2 } from '../../../shared/types/characterTrait.types';
 
 export function registerCharacterTraitHandlers() {
-  /**
-   * 读取角色卡视觉特征 tag 数组（v1 string[] 兼容）。
-   * - 文件不存在：返回 []
-   * - 解析失败：返回 []
-   * @deprecated 改用 character-trait:loadData 获取完整 v2 数据
-   */
-  ipcMain.handle('character-trait:list', async (_event, characterCardId: string) => {
-    try {
-      return await characterTraitService.loadTraits(characterCardId);
-    } catch (error) {
-      console.error('[CharacterTraitHandler] list failed:', error);
-      return [];
-    }
-  });
-
-  /**
-   * 保存角色卡视觉特征 tag 数组（v1 string[] 兼容，覆盖写入 traits.json）。
-   * 参数采用对象形式，与 expression:saveImage 保持一致，便于扩展字段。
-   * @deprecated 改用 character-trait:saveData 保存完整 v2 数据
-   */
-  ipcMain.handle(
-    'character-trait:save',
-    async (
-      _event,
-      args: {
-        characterCardId: string;
-        traits: string[];
-        appearanceDescription?: string;
-      }
-    ) => {
-      try {
-        const { characterCardId, traits, appearanceDescription } = args;
-        return await characterTraitService.saveTraits(characterCardId, traits, appearanceDescription);
-      } catch (error) {
-        console.error('[CharacterTraitHandler] save failed:', error);
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Unknown error',
-        };
-      }
-    }
-  );
-
   /**
    * 读取角色卡外观描述（中文自然语言）。
    * - 文件不存在或字段缺失：返回空串 ''
@@ -106,7 +61,7 @@ export function registerCharacterTraitHandlers() {
 
   /**
    * 读取角色卡完整 v2 特征数据（Spec: add-trait-category-grouping / Task 3）。
-   * - 文件不存在：返回空白 v2 manifest（traits:[], customCategories:[], combinations:[], activeCombinationId:null）
+   * - 文件不存在：返回空白 v2 manifest（traits:[], combinations:[], activeCombinationId:null）
    * - v1 数据：内部自动迁移为 v2 后返回
    * - 字段缺失：防御性兜底补全
    */

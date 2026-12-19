@@ -11,8 +11,8 @@
  * 新增同类"AI 标签调整数据"功能（如未来表格某列调整）仅需实现一个 TagEffect 并注册进 effects 数组，
  * 无需改动 onComplete 主流程。tableEdit（8 种正则 + 异步整理）复杂，暂不迁移，作为后续扩展点。
  */
-import { parseStateUpdateTag } from '../../../../shared/characterState/stateTagParser';
-import { parseExpressionFromContent } from './expressionPrompts';
+// [2026-12-18] 统一协议解析器：桌面端与 LAN 共用 shared/protocol/tagParser
+import { parseStateUpdate, parseExpressionTag, parseSuggestedOptions } from '../../../../shared/protocol/tagParser';
 import type { CharacterStateDef, RuntimeState, StateUpdate } from '../../../../shared/characterState/types';
 
 export interface TagParseResult<T> {
@@ -98,8 +98,8 @@ export const stateEffect: TagEffect<StateUpdate[]> = {
   id: 'state',
   strippedFlagKey: 'stateTag',
   parse: (content) => {
-    const { deltas, cleanedContent, matchedPattern } = parseStateUpdateTag(content);
-    return { payload: matchedPattern ? deltas : null, cleanedContent, matched: !!matchedPattern };
+    const { deltas, cleanedContent, matched } = parseStateUpdate(content);
+    return { payload: matched ? deltas : null, cleanedContent, matched };
   },
   apply: async (payload, ctx) => {
     if (!payload || payload.length === 0) return;
@@ -115,8 +115,8 @@ export const expressionEffect: TagEffect<string> = {
   id: 'expression',
   strippedFlagKey: 'emotion',
   parse: (content) => {
-    const { emotion, cleanedContent } = parseExpressionFromContent(content);
-    return { payload: emotion ?? null, cleanedContent, matched: !!emotion };
+    const { emotion, cleanedContent, matched } = parseExpressionTag(content);
+    return { payload: emotion ?? null, cleanedContent, matched: !!matched && !!emotion };
   },
   apply: (payload, ctx) => {
     if (!payload) return;
@@ -126,42 +126,12 @@ export const expressionEffect: TagEffect<string> = {
 };
 
 /** 选项效果：SUGGESTED_OPTIONS 标签（多格式容错）→ 解析推荐选项 → 剥离。 */
-const OPTION_PATTERNS: Array<{ regex: RegExp; name: string }> = [
-  { regex: /<<<SUGGESTED_OPTIONS>>>\s*([\s\S]*?)<<<END_OPTIONS>>>/i, name: 'text-marker' },
-  { regex: /<<<SUGGESTED_OPTIONS>>>\s*([\s\S]*?)$/i, name: 'text-marker-unclosed' },
-  { regex: /<<<[^>]*OPTIONS[^>]*>>>\s*([\s\S]*?)<<<[^>]*END[^>]*OPTIONS[^>]*>>>/i, name: 'text-marker-corrupted' },
-  { regex: /<<<[^>]*OPTIONS[^>]*>>>\s*([\s\S]*?)$/i, name: 'text-marker-corrupted-unclosed' },
-  { regex: /<!--\s*<suggestedOptions>([\s\S]*?)<\/suggestedOptions>\s*-->/i, name: 'html-comment' },
-  { regex: /<suggestedOptions>([\s\S]*?)$/i, name: 'plain-tag-unclosed' },
-  { regex: /<suggestedOptions>([\s\S]*?)<\/suggestedOptions>/i, name: 'plain-tag' },
-  { regex: /\[suggested_options\]\s*([\s\S]*?)\[\/suggested_options\]/i, name: 'bracket-tag' },
-];
-
 export const optionsEffect: TagEffect<string[]> = {
   id: 'options',
   strippedFlagKey: 'options',
   parse: (content) => {
-    for (const pattern of OPTION_PATTERNS) {
-      pattern.regex.lastIndex = 0;
-      const m = content.match(pattern.regex);
-      if (m) {
-        const options = m[1]
-          .split('\n')
-          .map((line) =>
-            line
-              .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, '')
-              .replace(/^\d+[\.\)、\)]\s*/, '')
-              .replace(/^[-\*]\s*/, '')
-              .replace(/^\(\d+\)\s*/, '')
-              .trim()
-          )
-          .filter((line) => line.length > 0 && !/^<<<|^<!--|^<suggestedOptions|^<\/suggestedOptions|^\[\/?suggested|^<<<END/i.test(line))
-          .slice(0, 3);
-        const cleanedContent = content.replace(m[0], '').trim();
-        return { payload: options, cleanedContent, matched: true };
-      }
-    }
-    return { payload: null, cleanedContent: content, matched: false };
+    const { options, cleanedContent, matched } = parseSuggestedOptions(content);
+    return { payload: matched ? options : null, cleanedContent, matched };
   },
   apply: (payload, ctx) => {
     ctx.applyOptions?.(payload);

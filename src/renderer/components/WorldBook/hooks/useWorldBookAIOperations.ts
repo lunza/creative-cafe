@@ -3757,5 +3757,3 @@ export function useWorldBookAIOperations(params: UseWorldBookAIOperationsParams)
     reAudit,
   };
 }
-
-export type UseWorldBookAIOperationsReturn = ReturnType<typeof useWorldBookAIOperations>;
