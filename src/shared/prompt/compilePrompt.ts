@@ -270,7 +270,7 @@ function buildMemoryWriteInstructionText(level: 'lite' | 'structured'): string {
 <memoryEdit>
 {"events":[{"summary":"莱西在仓库把钥匙交给了尼克","when":"深夜"}]}
 </memoryEdit>
-<<<STATE_UPDATE>>>affinity:1<<<END_STATE_UPDATE>>>`;
+<<<STATE_UPDATE>>>affinity:1(对方主动关心自己，心里感到温暖)<<<END_STATE_UPDATE>>>`;
   }
   return `${common}
 5. 每条事件 when 必填；who / where / importance 可选（0 日常、1 重要、2 关键）；
@@ -283,7 +283,7 @@ function buildMemoryWriteInstructionText(level: 'lite' | 'structured'): string {
 {"events":[{"summary":"莱西在仓库把钥匙交给了尼克","who":["莱西","尼克"],"where":"仓库","when":"深夜","importance":2}],
  "facts":[{"entity":"莱西","field":"持有物","value":"仓库钥匙（已交给尼克）"}]}
 </memoryEdit>
-<<<STATE_UPDATE>>>affinity:1<<<END_STATE_UPDATE>>>`;
+<<<STATE_UPDATE>>>affinity:1(对方主动关心自己，心里感到温暖)<<<END_STATE_UPDATE>>>`;
 }
 
 const LANG_NAMES: Record<string, string> = { zh: '中文', en: '英文', ja: '日文' };
@@ -453,18 +453,6 @@ export function compilePrompt(
       priority: SECTION_PRIORITY.CONTEXT_STATE,
       role: 'system',
       content: turn.context.stateBehavior.trim(),
-      appliesTo: { tasks: ['dialogue_reply', 'self_drive'] },
-    }));
-  }
-
-  if (turn.context.triggeredWorldbookPrompt && turn.context.triggeredWorldbookPrompt.trim()) {
-    push(createSection({
-      id: 'context.triggered_worldbook',
-      zone: 'context',
-      volatility: 'per_turn',
-      priority: SECTION_PRIORITY.CONTEXT_STATE - 5,
-      role: 'system',
-      content: turn.context.triggeredWorldbookPrompt.trim(),
       appliesTo: { tasks: ['dialogue_reply', 'self_drive'] },
     }));
   }

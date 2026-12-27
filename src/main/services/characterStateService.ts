@@ -22,12 +22,17 @@ import { mkdirSync } from 'fs';
 import { getUserDataPath } from '../utils/appPath';
 import { clampDeltaForDef } from '../../shared/characterState/deltaClamp';
 import { applyStateDecay, DEFAULT_DECAY, DecayConfig } from '../../shared/characterState/stateDecay';
+import { gateStageChange, resolveStageGate } from '../../shared/characterState/stageGate';
+import { getScale } from '../../shared/characterState/stageCalc';
+import { defaultValuesFrom } from '../../shared/characterState/initialValueMatcher';
 import {
   RuntimeState,
   StateHistoryEntry,
   CharacterStateDef,
   StateUpdate,
+  StateChangeRecord,
 } from '../../shared/characterState/types';
+import { buildStateChangeRecords } from '../../shared/characterState/stateChanges';
 import { getStateVersionService, StateVersionService } from './StateVersionService';
 
 /** 历史快照保留轮数（近 20 轮，趋势折线数据源） */
@@ -65,15 +70,9 @@ export class CharacterStateService {
     return path.join(this.stateDir, `${sanitizeChatId(chatId)}.json`);
   }
 
-  /** 由角色卡状态定义构造默认 values（各 def.defaultValue） */
+  /** 由角色卡状态定义构造默认 values（各 def.defaultValue，统一 clamp 到各自范围） */
   private defaultsFrom(defs: CharacterStateDef[]): Record<string, number> {
-    const values: Record<string, number> = {};
-    for (const d of defs ?? []) {
-      if (d && typeof d.key === 'string' && d.key) {
-        values[d.key] = Number.isFinite(d.defaultValue) ? (d.defaultValue as number) : 0;
-      }
-    }
-    return values;
+    return defaultValuesFrom(defs ?? []);
   }
 
   /**
@@ -92,6 +91,9 @@ export class CharacterStateService {
           values: merged,
           updatedAt: Number.isFinite(parsed.updatedAt) ? (parsed.updatedAt as number) : Date.now(),
           history: Array.isArray(parsed.history) ? (parsed.history as StateHistoryEntry[]) : undefined,
+          pressures: parsed.pressures && typeof parsed.pressures === 'object' && !Array.isArray(parsed.pressures)
+            ? (parsed.pressures as Record<string, number>)
+            : undefined,
         };
       }
     } catch {
@@ -107,6 +109,7 @@ export class CharacterStateService {
       values: { ...state.values },
       updatedAt: Date.now(),
       history: state.history,
+      pressures: state.pressures,
     };
     this.ensureDirectories();
     await fs.writeFile(this.filePath(next.chatId), JSON.stringify(next, null, 2), 'utf-8');
@@ -133,10 +136,12 @@ export class CharacterStateService {
     deltas: StateUpdate[],
     maxDelta: number = 10,
     decay?: DecayConfig | null
-  ): Promise<{ state: RuntimeState; logs: string[] }> {
+  ): Promise<{ state: RuntimeState; logs: string[]; previousValues: Record<string, number>; changes: StateChangeRecord[] }> {
     const current = await this.load(chatId, defs);
     const safeDefs = defs ?? [];
     const defByKey = new Map(safeDefs.map(d => [d.key, d]));
+    // [2026-12-27] 气泡展示：收集 AI 给出的变更理由（key → 理由），供本轮变更记录使用
+    const reasons: Record<string, string> = {};
     // [2026-10-20] AI 有时把 STATE_UPDATE 标签写成中文标签（如"理智值"）而非键名，此前一律落入
     // "忽略未知键"，数值永远不变（表现为"对话轮数值不动"）。此处允许按 label 反查键（key 优先，label 兜底）。
     const defByLabel = new Map(
@@ -158,20 +163,51 @@ export class CharacterStateService {
         continue;
       }
       const r = clampDeltaForDef(def, values[def.key] ?? 0, upd.delta, maxDelta);
-      values[def.key] = r.newValue;
+      // [2026-12-27] 阶段瓶颈：跨阶段需要单轮足够大的剧情变化（升与降同一规则）。
+      // AI 剧情增减不累积压力（accumulate=false），避免连续小增量磨穿阶段。
+      const scale = getScale(def);
+      const gated = gateStageChange({
+        from: values[def.key] ?? 0,
+        to: r.newValue,
+        scale,
+        gate: resolveStageGate(def, scale),
+        accumulate: false,
+      });
+      values[def.key] = gated.value;
       updatedKeys.add(def.key);
-      logs.push(`${def.key}: ${r.log}`);
+      // [2026-12-27] 记录 AI 给出的变更理由（同键多条取最后一条），供气泡展示
+      if (upd.reason && upd.reason.trim()) reasons[def.key] = upd.reason.trim().slice(0, 80);
+      if (gated.gated) {
+        logs.push(`${def.key}: ${r.log}（阶段瓶颈：跨阶段需单轮变化 ≥ ${resolveStageGate(def, scale)}，本轮停在阶段边界 ${gated.boundary}）`);
+      } else {
+        logs.push(`${def.key}: ${r.log}`);
+      }
     }
     // 自然回落：先剧情增量、后回归；本轮已调整的键跳过（updatedKeys）
-    const decayResult = applyStateDecay(values, defs, decay ?? DEFAULT_DECAY, updatedKeys);
+    // [2026-12-27] 回落同样受阶段瓶颈约束，未破门的变化量记入 pressures 下轮续算
+    const decayResult = applyStateDecay(
+      values,
+      defs,
+      decay ?? DEFAULT_DECAY,
+      updatedKeys,
+      current.pressures ?? null,
+    );
     const finalValues = decayResult.values;
     for (const key of decayResult.decayedKeys) {
       logs.push(`${key}: 衰减 → ${finalValues[key]}`);
     }
-    const state = await this.appendHistory({ ...current, values: finalValues, chatId });
+    const state = await this.appendHistory({
+      ...current,
+      values: finalValues,
+      chatId,
+      pressures: decayResult.pressures,
+    });
     // 旁路记录数值版本（triggerType='ai'，携带本轮原始 deltas 供审计/回退），失败不影响返回值
     await this.versionService.recordVersion(chatId, { values: finalValues, deltas, triggerType: 'ai' });
-    return { state, logs };
+    // [2026-12-27] 本轮变更记录：前后快照对比 + AI 理由，挂到 assistant 气泡展示（PC / 移动端共用）
+    // aiUpdatedKeys 用于区分「AI 调整但旧格式没写理由」与「自然回落」，避免把前者误标成回落
+    const changes = buildStateChangeRecords(safeDefs, current.values, finalValues, reasons, updatedKeys);
+    return { state, logs, previousValues: { ...current.values }, changes };
   }
 
   /** appendHistory：追加一轮快照（保留近 20 轮）并落库。用 _persist 避免触发版本记录（版本由 update 单独记 'ai'）。 */
@@ -181,6 +217,20 @@ export class CharacterStateService {
     const next: RuntimeState = { ...state, history, updatedAt: Date.now() };
     await this._persist(next);
     return next;
+  }
+
+  /** [2026-12-27] 彻底删除某会话的状态快照与版本（删除对话会话时级联清理）。 */
+  async delete(chatId: string): Promise<void> {
+    try {
+      await fs.unlink(this.filePath(chatId));
+    } catch {
+      /* 不存在则忽略 */
+    }
+    try {
+      await this.versionService.deleteAll(chatId);
+    } catch {
+      /* 版本清理失败不影响主流程 */
+    }
   }
 
   /** reset：清空运行时状态，回退角色卡默认值（新对话 / 清空历史触发）+ 旁路记录版本（'reset'）。 */

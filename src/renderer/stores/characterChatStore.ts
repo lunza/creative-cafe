@@ -6,6 +6,8 @@ import type { CharacterTraitItem } from '@shared/types';
 // 需要从 characterTraitStore.traits 深拷贝初始化（lazy initialization）。
 // 采用动态 import 避免循环依赖风险（characterTraitStore 不依赖本 store，但保持解耦）。
 import { useCharacterTraitStore } from './characterTraitStore';
+// [2026-12-27] 对话多会话：保存时透传当前活动会话，聊天文件按会话隔离
+import { getActiveDialogueSessionId } from '@shared/utils/chatIdentity';
 
 // 聊天消息接口
 interface ChatMessage {
@@ -33,6 +35,15 @@ interface ChatMessage {
     hitCount: number;
     topScore: number;
     chunkIndexes: number[];
+  }>;
+  /** [2026-12-27] 本轮数值变更记录（变更值 + 理由），与气泡类型同构，随消息持久化 */
+  stateChanges?: Array<{
+    key: string;
+    label: string;
+    from: number;
+    to: number;
+    delta: number;
+    reason?: string;
   }>;
 }
 
@@ -133,7 +144,11 @@ export const useCharacterChatStore = create<CharacterChatStore>((set, get) => ({
     set({ isLoading: true });
     try {
       if (window.electronAPI && window.electronAPI.characterChat) {
-        const chat = await window.electronAPI.characterChat.getTestChat(creativeId, characterCardId);
+        const chat = await window.electronAPI.characterChat.getTestChat(
+          creativeId,
+          characterCardId,
+          getActiveDialogueSessionId(characterCardId)
+        );
         if (chat) {
           // 安全转换消息内容
           chat.messages = chat.messages.map(msg => ({
@@ -198,6 +213,8 @@ export const useCharacterChatStore = create<CharacterChatStore>((set, get) => ({
             selfDrive: msg.selfDrive,
             // [2026-12-11] 检索溯源透传：持久化后回看历史轮次仍能看到命中了哪些知识库
             ragSources: Array.isArray(msg.ragSources) && msg.ragSources.length > 0 ? msg.ragSources : undefined,
+            // [2026-12-27] 本轮数值变更透传（变更值 + 理由），刷新后气泡仍可回看
+            stateChanges: Array.isArray(msg.stateChanges) && msg.stateChanges.length > 0 ? msg.stateChanges : undefined,
           };
 
           // 使用 JSON 序列化来检测循环引用
@@ -243,7 +260,9 @@ export const useCharacterChatStore = create<CharacterChatStore>((set, get) => ({
           characterCardName,
           safeMessages,
           // 第 5 个参数：sessionTraits（undefined 表示重置，数组表示替换）
-          sessionTraitsToSave
+          sessionTraitsToSave,
+          // [2026-12-27] 第 6 个参数：当前活动会话（缺省 = 默认会话）
+          getActiveDialogueSessionId(characterCardId)
         );
 
         if (chat) {

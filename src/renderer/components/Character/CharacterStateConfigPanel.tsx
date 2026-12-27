@@ -28,6 +28,8 @@ import { aiDefineInitialValues } from './characterInitialValuesAI';
 import { buildStateRecommendPrompts, STATE_RECOMMEND_GUIDANCE_LIMIT } from './stateRecommendPrompts';
 // [2026-12-02] 20 阶段「AI 生成 / AI 润色」的用户自定义引导指令（仅本次有效）
 import { buildStageCustomInstructionSection, STAGE_CUSTOM_INSTRUCTION_LIMIT } from './stagePromptUtils';
+// [2026-12-24] 「AI 生成增减条件」提示词构建与解析（纯函数便于直接调用验证）
+import { buildAdjustRulePrompt, parseAdjustRuleResult, buildAdjustRuleVariantsPrompt, parseAdjustRuleVariantsResult } from '@shared/characterState/aiAdjustRules';
 import { useSettingStore } from '../../stores/settingStore';
 
 /** 两种数值范围预设（对称型双极态度 / 绝对型单极量），添加自定义状态时供用户选择 */
@@ -469,6 +471,10 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
   const [analyzing, setAnalyzing] = useState(false);
   // AI 为角色定义初始值（仅角色卡场景）
   const [definingInit, setDefiningInit] = useState(false);
+  // [2026-12-24] 正在 AI 生成增减条件的状态键（null=无；逐状态独立按钮，同一时刻只跑一个）
+  const [generatingRuleKey, setGeneratingRuleKey] = useState<string | null>(null);
+  // [2026-12-24] 正在 AI 生成「条件变更」的状态键（与基础增减条件互斥）
+  const [generatingVariantsKey, setGeneratingVariantsKey] = useState<string | null>(null);
   const [recommendOpen, setRecommendOpen] = useState(false);
   const [recommendList, setRecommendList] = useState<RecommendedState[]>([]);
   const [recommendChecked, setRecommendChecked] = useState<number[]>([]);
@@ -739,10 +745,132 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
 
   const editingDef = value.find(d => d.key === editingKey) ?? null;
 
+  /**
+   * [2026-12-24] AI 生成某状态的增减条件：结合角色卡内容（角色卡场景）+ 状态名称/范围/阶段两端含义
+   * + 数值语义引导 + 现有增减条件，生成「什么时候增加、什么情况下减少」自然语言规则并写回 adjustRule。
+   * 失败给可见提示（message.error），不静默失败。
+   */
+  const handleGenerateAdjustRule = useCallback(async (def: CharacterStateDef) => {
+    const engine = getActiveEngineConfig();
+    if (!engine) { message.warning('未配置 AI 引擎，无法生成增减条件'); return; }
+    setGeneratingRuleKey(def.key);
+    let err: string | null = null;
+    try {
+      let acc = '';
+      let finalText = '';
+      const { system, user } = buildAdjustRulePrompt(def, characterCardContext, def.adjustRule);
+      await sendAssistantAIStreamRequest(engine, [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ], {
+        onStream: (chunk) => { if (chunk) acc += chunk; },
+        onError: (msg) => { err = msg; },
+        onComplete: (full) => { if (full) finalText = full; },
+      });
+      const text = (acc || finalText).trim();
+      if (!text) {
+        const reason = err || 'AI 返回空内容（激活引擎不可用，或模型名/API 地址配置错误）';
+        addLog(`[StateConfig] AI 生成「${def.label}」增减条件失败：${reason}`, 'error');
+        message.error(`AI 生成增减条件失败：${reason}`);
+        return;
+      }
+      const rule = parseAdjustRuleResult(text, def.key);
+      if (!rule) {
+        addLog(`[StateConfig] AI 生成「${def.label}」增减条件解析失败，原始输出：${text.slice(0, 200)}`, 'warn');
+        message.error('AI 生成增减条件失败或格式不符，请重试或手写');
+        return;
+      }
+      updateDef(def.key, { adjustRule: rule });
+      addLog(`[StateConfig] AI 生成「${def.label}」增减条件成功：${rule}`, 'info');
+      message.success(`已生成「${def.label}」的增减条件（可继续手动修改）`);
+    } catch (e) {
+      const msg = err || (e instanceof Error ? e.message : String(e));
+      addLog(`[StateConfig] AI 生成「${def.label}」增减条件异常：${msg}`, 'error');
+      message.error(`AI 生成增减条件失败：${msg}`);
+    } finally {
+      setGeneratingRuleKey(null);
+    }
+  }, [characterCardContext, getActiveEngineConfig, addLog, updateDef]);
+
+  /** 编辑某状态的「条件变更」条目（增 / 改 / 删） */
+  const updateVariant = useCallback((defKey: string, index: number, patch: Partial<{ condition: string; rule: string }>) => {
+    const def = value.find(d => d.key === defKey);
+    if (!def) return;
+    const list = Array.isArray(def.adjustRuleVariants) ? [...def.adjustRuleVariants] : [];
+    if (index < 0 || index >= list.length) return;
+    list[index] = { ...list[index], ...patch };
+    updateDef(defKey, { adjustRuleVariants: list.length > 0 ? list : undefined });
+  }, [value, updateDef]);
+
+  const addVariant = useCallback((defKey: string) => {
+    const def = value.find(d => d.key === defKey);
+    if (!def) return;
+    const list = Array.isArray(def.adjustRuleVariants) ? [...def.adjustRuleVariants] : [];
+    list.push({ condition: '', rule: '' });
+    updateDef(defKey, { adjustRuleVariants: list });
+  }, [value, updateDef]);
+
+  const removeVariant = useCallback((defKey: string, index: number) => {
+    const def = value.find(d => d.key === defKey);
+    if (!def) return;
+    const list = (Array.isArray(def.adjustRuleVariants) ? def.adjustRuleVariants : []).filter((_, i) => i !== index);
+    updateDef(defKey, { adjustRuleVariants: list.length > 0 ? list : undefined });
+  }, [value, updateDef]);
+
+  /**
+   * [2026-12-24] AI 生成某状态的「增减条件 + 条件变更」：
+   * 结合角色卡内容、状态范围/阶段两端含义、语义引导与现有条件，生成基础增减条件与若干条
+   * 「条件变更」（阈值或剧情变故后规则变化甚至反转），一次写回 adjustRule 与 adjustRuleVariants。
+   */
+  const handleGenerateAdjustRuleVariants = useCallback(async (def: CharacterStateDef) => {
+    const engine = getActiveEngineConfig();
+    if (!engine) { message.warning('未配置 AI 引擎，无法生成条件变更'); return; }
+    setGeneratingVariantsKey(def.key);
+    let err: string | null = null;
+    try {
+      let acc = '';
+      let finalText = '';
+      const { system, user } = buildAdjustRuleVariantsPrompt(def, characterCardContext);
+      await sendAssistantAIStreamRequest(engine, [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ], {
+        onStream: (chunk) => { if (chunk) acc += chunk; },
+        onError: (msg) => { err = msg; },
+        onComplete: (full) => { if (full) finalText = full; },
+      });
+      const text = (acc || finalText).trim();
+      if (!text) {
+        const reason = err || 'AI 返回空内容（激活引擎不可用，或模型名/API 地址配置错误）';
+        addLog(`[StateConfig] AI 生成「${def.label}」条件变更失败：${reason}`, 'error');
+        message.error(`AI 生成条件变更失败：${reason}`);
+        return;
+      }
+      const parsed = parseAdjustRuleVariantsResult(text, def.key);
+      if (!parsed) {
+        addLog(`[StateConfig] AI 生成「${def.label}」条件变更解析失败，原始输出：${text.slice(0, 200)}`, 'warn');
+        message.error('AI 生成条件变更失败或格式不符，请重试或手写');
+        return;
+      }
+      updateDef(def.key, {
+        ...(parsed.baseRule ? { adjustRule: parsed.baseRule } : {}),
+        ...(parsed.variants.length > 0 ? { adjustRuleVariants: parsed.variants } : {}),
+      });
+      addLog(`[StateConfig] AI 生成「${def.label}」条件变更成功：${parsed.variants.length} 条${parsed.baseRule ? '（含基础增减条件）' : ''}`, 'info');
+      message.success(`已生成「${def.label}」的条件变更（${parsed.variants.length} 条，可继续手动修改）`);
+    } catch (e) {
+      const msg = err || (e instanceof Error ? e.message : String(e));
+      addLog(`[StateConfig] AI 生成「${def.label}」条件变更异常：${msg}`, 'error');
+      message.error(`AI 生成条件变更失败：${msg}`);
+    } finally {
+      setGeneratingVariantsKey(null);
+    }
+  }, [characterCardContext, getActiveEngineConfig, addLog, updateDef]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ fontSize: 13, color: 'var(--text-secondary, #94a3b8)' }}>
-        {description ?? '配置角色的数值状态（-100~100，每 10 点一阶段）。内置好感度态不可删除；可添加自定义数值（信任度/恐惧度等），阶段定义可手写或由 AI 生成。保存后写入角色卡 character_state 字段。每个状态可设置「自然回落」步长：本轮 AI 未提及该状态时每轮向初始值回归的点数（0=不回落，留空=自动：情欲/愤怒/疲惫等瞬时状态默认 3，好感/信任等关系类默认 0）。'}
+        {description ?? '配置角色的数值状态（-100~100，每 10 点一阶段）。内置好感度态不可删除；可添加自定义数值（信任度/恐惧度等），阶段定义可手写或由 AI 生成。保存后写入角色卡 character_state 字段。每个状态可设置「增减条件」：用共性条件（不是罗列例子）说明什么性质的行为/处境/意图下应该增加、什么性质下应该减少，会作为对话内的系统提示词引导 AI 调整数值（留空则不注入）；还可添加「条件变更」：当某阈值或处境/心态质变成立时改用变更后规则，可覆盖甚至反转基础条件。每个状态可设置「瓶颈」：跨 1 个阶段所需的最小单轮变化量（0=关闭，留空=自动取阶段宽度一半，通常 5）。升与降同一规则——日常小幅度增减只会停留在当前阶段内，只有足够大的剧情冲击才能推进阶段，避免好感度等随随便便就顶满。每个状态可设置「自然回落」步长：本轮 AI 未提及该状态时每轮向初始值回归的点数（0=不回落，留空=自动：情欲/愤怒/疲惫等瞬时状态默认 3，好感/信任等关系类默认 0）。'}
       </div>
       {value.map(def => {
         const defScale = getScale(def);
@@ -799,6 +927,23 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
                 />
               </Space>
             </Tooltip>
+            {/* [2026-12-27] 阶段瓶颈：跨 1 个阶段所需的最小单轮变化量（0=关闭；留空=自动取阶段宽度一半） */}
+            <Tooltip title="阶段瓶颈：跨过 1 个阶段所需的最小单轮变化量（升与降同一规则）。0=关闭瓶颈；留空=自动（单阶段宽度一半，通常 5）；填数值=自定义门槛。日常小幅度增减只会停留在当前阶段内，只有足够大的剧情冲击才能推进阶段。">
+              <Space size={4}>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary, #94a3b8)' }}>瓶颈</span>
+                <InputNumber
+                  size="small"
+                  min={0}
+                  max={50}
+                  value={def.stageGate}
+                  placeholder="自动"
+                  onChange={(v) => updateDef(def.key, {
+                    stageGate: typeof v === 'number' ? Math.max(0, Math.min(50, v)) : undefined,
+                  })}
+                  style={{ width: 72 }}
+                />
+              </Space>
+            </Tooltip>
             <Tooltip title="编辑 20 阶段定义（手写 / AI 生成）">
               <Button size="small" icon={<EditOutlined />} onClick={() => setEditingKey(def.key)}>阶段定义</Button>
             </Tooltip>
@@ -833,6 +978,75 @@ const CharacterStateConfigPanel: React.FC<CharacterStateConfigPanelProps> = ({ v
           ) : (
             <div style={{ fontSize: 11, color: '#faad14' }}>⚠ 阶段定义不完整（需 {STAGE_COUNT} 项），请点击「阶段定义」补全</div>
           )}
+          {/* [2026-12-23] 数值增减条件：用自然语言说明什么情况下该状态应增加/减少，注入对话状态更新规则提示词 */}
+          <div style={{ marginTop: 8 }}>
+            <div style={{ marginBottom: 4, fontSize: 11, color: 'var(--text-secondary, #94a3b8)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>增减条件（可选）—— 用共性条件说明什么性质的行为/处境/意图下应该增加、什么性质下应该减少（别只罗列例子，例子用括号补充即可），会作为对话内的系统提示词引导 AI 调整数值</span>
+              <Tooltip title="AI 结合角色卡内容与该数值的名称/范围/阶段含义，归纳一条通用增减条件（共性判据 + 括号例子，会覆盖当前内容）">
+                <Button
+                  size="small"
+                  icon={<RobotOutlined />}
+                  loading={generatingRuleKey === def.key}
+                  disabled={generatingRuleKey !== null && generatingRuleKey !== def.key}
+                  onClick={() => void handleGenerateAdjustRule(def)}
+                >
+                  AI 生成
+                </Button>
+              </Tooltip>
+            </div>
+            <Input.TextArea
+              size="small"
+              value={def.adjustRule ?? ''}
+              onChange={(e) => updateDef(def.key, { adjustRule: e.target.value || undefined })}
+              placeholder="如：凡属被关心、被帮助或被真诚交流之类的情形增加（如主动关怀、认真倾听）；凡属被冷落、被欺骗、被背叛或触碰底线之类的情形减少（如当面羞辱、言而无信）"
+              autoSize={{ minRows: 1, maxRows: 3 }}
+            />
+            {/* [2026-12-24] 条件变更：遭变故或达到阈值后增减条件变化甚至反转（如羞耻值破罐破摔） */}
+            <div style={{ marginTop: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-secondary, #94a3b8)' }}>
+                  条件变更（可选）—— 当某阈值或处境/心态的质变（按共性概括，不写死一次剧情）成立时，该状态改用下面「变更后规则」，可覆盖甚至反转上面的基础增减条件
+                </span>
+                <Tooltip title="AI 根据角色卡与该数值，归纳基础增减条件（共性判据 + 括号例子）及若干条「条件变更」（阈值或处境/心态质变后规则变化甚至反转）">
+                  <Button
+                    size="small"
+                    icon={<RobotOutlined />}
+                    loading={generatingVariantsKey === def.key}
+                    disabled={generatingVariantsKey !== null && generatingVariantsKey !== def.key}
+                    onClick={() => void handleGenerateAdjustRuleVariants(def)}
+                  >
+                    AI 生成
+                  </Button>
+                </Tooltip>
+                <Button size="small" icon={<PlusOutlined />} onClick={() => addVariant(def.key)}>添加条件变更</Button>
+              </div>
+              {(def.adjustRuleVariants ?? []).map((v, vi) => (
+                <div key={vi} style={{ display: 'flex', gap: 6, alignItems: 'flex-start', marginBottom: 6 }}>
+                  <Input
+                    size="small"
+                    value={v.condition}
+                    onChange={(e) => updateVariant(def.key, vi, { condition: e.target.value })}
+                    placeholder="触发条件（共性判据）：如 达到量表顶端区间/该状态进入不可逆质变，或 自尊防线瓦解/彻底破罐破摔后"
+                    style={{ width: 260, flexShrink: 0 }}
+                  />
+                  <Input.TextArea
+                    size="small"
+                    value={v.rule}
+                    onChange={(e) => updateVariant(def.key, vi, { rule: e.target.value })}
+                    placeholder="条件成立后的增减条件（共性判据 + 括号例子）：如 同类情形下方向反转——原本会增加的暴露/亲昵反而减少（破罐破摔，不再感到羞耻）"
+                    autoSize={{ minRows: 1, maxRows: 2 }}
+                  />
+                  <Button
+                    size="small"
+                    danger
+                    icon={<DeleteOutlined />}
+                    onClick={() => removeVariant(def.key, vi)}
+                    style={{ flexShrink: 0 }}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
         );
       })}

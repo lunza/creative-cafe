@@ -16,8 +16,9 @@
 
 import path from 'path';
 import { characterService } from '../characterService';
-import { chatStorageService } from '../ChatStorageService';
 import { autoCreateChatVersion } from './versionAutoSave';
+// [2026-12-27] 多会话：聊天记录读写统一落在角色卡「当前活动会话」上
+import { getActiveTestChat, saveActiveTestChat } from './activeSessionChat';
 import { expressionService } from '../expressionService';
 import { getStorageService } from '../storageService';
 // Spec: settings-feature-optimization-report / M-18, N7（统一参数解析三级合并，FL-4 收口）
@@ -70,9 +71,10 @@ import type {
 import { getPromptTemplateService } from '../promptTemplateService';
 import { isHybridThinkingModelName, resolveReasoningEffort } from '../../../shared/modelParameterPresets';
 import { getCharacterStateService } from '../characterStateService';
+import { getStateVersionService } from '../StateVersionService';
 import { AFFINITY_STATE_DEF } from '../../../shared/characterState/presets';
-import type { CharacterStateDef, RuntimeState } from '../../../shared/characterState/types';
-import { deriveChatId } from '../../../shared/utils/chatIdentity';
+import type { CharacterStateDef, RuntimeState, StateChangeRecord } from '../../../shared/characterState/types';
+import { getDialogueSessionService } from '../dialogueSessionService';
 
 // ==================== 类型定义 ====================
 
@@ -300,6 +302,8 @@ export interface DialogueTurnOptions {
   selfDriveMeta?: { hours: number; fromStoryTime?: string; segmentIndex?: number; segmentTotal?: number };
   /** [2026-12-19 v2.7.1] 自驱空正文自动重试标记（仅内部递归使用，防止无限重试） */
   selfDriveRetry?: boolean;
+  /** [2026-12-20 v2.8.3] 自驱消息原地重新生成：替换该 id 的既有 assistant 消息（仅限自驱），不卷回前置消息 */
+  replaceMessageId?: string;
 }
 
 export async function runDialogueTurn(
@@ -357,7 +361,8 @@ export async function runDialogueTurn(
     // [2026-12-19 v2.4.10] 统一会话键：叙事记忆读写 / 向量化 / 状态全部使用 deriveChatId 派生键（与桌面端、
     // LAN 记忆预览 / 清空 / 卷回一致）。此前叙事记忆与向量化误用角色显示名，清空后仅清掉了 cc_ 键而 LAN
     // 继续写到角色名旧键，表现为「清空后记录/配置类功能全部失效」。
-    const dialogueChatId = deriveChatId(characterFilePath, charName);
+    // [2026-12-27] 多会话：跟随角色卡当前活动会话（与桌面端同一份会话索引）
+    const dialogueChatId = await getDialogueSessionService().getActiveChatId(characterFilePath, charName);
     // 旧名称键数据幂等迁移到统一键（目标键已有数据时不覆盖）
     if (charName && charName !== dialogueChatId) {
       try {
@@ -399,13 +404,27 @@ export async function runDialogueTurn(
     const expressionEnabled = cp.expression_display !== false;
 
     // ---- 4. 加载历史 + 拼接本轮消息（同一存储，保证与桌面端历史一致） ----
-    const savedChat = await chatStorageService.getTestChat(characterFilePath, characterFilePath);
+    const savedChat = await getActiveTestChat(characterFilePath);
     const history: LanChatMessage[] = Array.isArray(savedChat?.messages)
       ? (savedChat!.messages as LanChatMessage[])
       : [];
 
+    // [2026-12-20 v2.8.3] 自驱消息原地重新生成：定位被替换消息下标。
+    // 上下文只取该消息之前（不把旧内容/后续消息喂给模型），落库保留原 id 与原位置。
+    let replaceIndex = -1;
+    if (turnKind === 'self_drive' && options.replaceMessageId) {
+      replaceIndex = history.findIndex(m => m?.id === options.replaceMessageId);
+      if (replaceIndex < 0) {
+        console.log(`[LanDialogue] 自驱重生成目标未落库（可能上次失败），按新增消息处理: ${options.replaceMessageId}`);
+      } else if (history[replaceIndex].role !== 'assistant' || !history[replaceIndex].selfDrive) {
+        handlers.onError({ code: 'NOT_SELF_DRIVE_MESSAGE', message: '仅支持原地重新生成自驱消息' });
+        return;
+      }
+    }
+    const historyForContext = replaceIndex >= 0 ? history.slice(0, replaceIndex) : history;
+
     const contextMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-    for (const msg of history) {
+    for (const msg of historyForContext) {
       if (msg.role !== 'user' && msg.role !== 'assistant') continue;
       if (!msg.content || String(msg.content).trim().length === 0) continue;
       contextMessages.push({ role: msg.role, content: String(msg.content) });
@@ -561,6 +580,28 @@ export async function runDialogueTurn(
       }
     }
 
+    // [2026-12-20 v2.8.3] 自驱消息原地重新生成前：把数值状态回退到该消息之前（对齐 PC retryMessage 的
+    // restoreStateSnapshot），避免旧结果已写入的状态增量在重生成时被重复累加。
+    if (turnKind === 'self_drive' && replaceIndex > 0) {
+      const prevTs = history[replaceIndex - 1]?.timestamp;
+      if (typeof prevTs === 'number' && Number.isFinite(prevTs)) {
+        try {
+          const versionService = getStateVersionService();
+          const values = await versionService.restoreAt(stateChatId, prevTs);
+          if (values) {
+            const stateService = getCharacterStateService();
+            const cardDefs = await characterService.getCharacterState(characterFilePath);
+            const defs = Array.isArray(cardDefs) && cardDefs.length > 0 ? cardDefs : [AFFINITY_STATE_DEF];
+            const current = await stateService.load(stateChatId, defs);
+            await stateService.save({ ...current, values }, 'rollback');
+            console.log(`[LanDialogue] 自驱重生成：状态已回退到消息之前（targetTimestamp=${prevTs}）`);
+          }
+        } catch (restoreErr) {
+          console.warn('[LanDialogue] 自驱重生成状态回退失败（忽略，不阻塞）:', restoreErr);
+        }
+      }
+    }
+
     // 状态驱动加载（对齐桌面端：与桌面共用 chatId 标识与状态服务）
     const stateDataForLan = await (async () => {
       try {
@@ -676,7 +717,7 @@ export async function runDialogueTurn(
     if (messagesToSend.length > 0) {
       const tagOrder: string[] = [];
       if (stateDataForLan) {
-        tagOrder.push('状态更新标签 <<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>（无实质影响时键值输出 none）');
+        tagOrder.push('状态更新标签 <<<STATE_UPDATE>>>键名:增减值(变更理由);…<<<END_STATE_UPDATE>>>（每个键必须用括号写剧情依据作为理由；无实质影响时键值输出 none）');
       }
       if (assistModeEnabled) {
         tagOrder.push('选项块 <<<SUGGESTED_OPTIONS>>>…<<<END_OPTIONS>>>（3个选项，必须以用户第一人称写，不能替角色说话，含结束标记）');
@@ -1054,6 +1095,8 @@ export async function runDialogueTurn(
     const finalContent = normalizeFormulaicLayout(proseFromFinal);
 
     // 状态更新落库（与桌面端同一 chatId 标识 / 同一主进程状态服务）
+    // [2026-12-27] 同时收集本轮变更记录（变更值 + 理由），随 assistant 消息落库并由 done 事件下发
+    let stateChangesForLan: StateChangeRecord[] = [];
     if (stateDataForLan && parsedProtocol.state.matched && parsedProtocol.state.deltas.length > 0) {
       try {
         const updateRes = await getCharacterStateService().update(
@@ -1064,9 +1107,19 @@ export async function runDialogueTurn(
           stateDecayForLan
         );
         updateRes.logs.forEach((l: string) => console.log(`[LanDialogue][State] ${l}`));
+        stateChangesForLan = updateRes.changes ?? [];
+        if (stateChangesForLan.length > 0) {
+          console.log(
+            `[LanDialogue][State] 本轮变更 ${stateChangesForLan.length} 项: ` +
+            stateChangesForLan.map(c => `${c.key}${c.delta > 0 ? '+' : ''}${c.delta}`).join(', ')
+          );
+        }
       } catch (stateErr) {
         console.warn('[LanDialogue] 状态更新失败（忽略，不阻塞对话）:', stateErr);
       }
+    } else if (stateDataForLan && parsedProtocol.state.matched && parsedProtocol.state.deltas.length === 0) {
+      // [2026-12-27] 标签存在却解析不出增量时留下诊断（多为格式错误或键值 none）
+      console.warn('[LanDialogue][State] STATE_UPDATE 已匹配但未解析出有效增量（格式应为 键名:增减值(理由)）');
     }
 
     // 叙事记忆写入（统一解析器已剥离 <memoryEdit>；未按协议输出时保留原有兜底事件）
@@ -1138,8 +1191,10 @@ export async function runDialogueTurn(
         ...(emotion ? { emotion } : {}),
         ...(suggestedOptions && suggestedOptions.length > 0 ? { options: suggestedOptions } : {}),
         ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+        // [2026-12-27] 续写轮的数值变更也挂到该条消息（没有变化时不写）
+        ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
       } : m);
-      await chatStorageService.saveTestChat({
+      await saveActiveTestChat({
         id: savedChat?.id || `test-chat-${now}`,
         creativeId: characterFilePath,
         characterCardId: characterFilePath,
@@ -1157,6 +1212,7 @@ export async function runDialogueTurn(
         content: merged,
         timestamp: now,
         ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+        ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
       });
       return;
     }
@@ -1164,7 +1220,8 @@ export async function runDialogueTurn(
     // [2026-12-19 v2.7.0] 角色自驱：不插入用户消息，直接新增 assistant 消息（带 selfDrive 元数据）
     if (turnKind === 'self_drive') {
       const assistantMessage: LanChatMessage = {
-        id: genMessageId('assistant'),
+        // [2026-12-20 v2.8.3] 原地重新生成：复用原消息 id，保持气泡位置；目标未落库时生成新 id
+        id: replaceIndex >= 0 ? String(options.replaceMessageId) : genMessageId('assistant'),
         role: 'assistant',
         content: finalContent,
         timestamp: now,
@@ -1172,12 +1229,20 @@ export async function runDialogueTurn(
         ...(emotion ? { emotion } : {}),
         ...(suggestedOptions && suggestedOptions.length > 0 ? { options: suggestedOptions } : {}),
         ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+        ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
       };
       const greeting = contextMessages.length === 0 && history.length === 0 && d.first_mes
         ? [{ id: genMessageId('first'), role: 'assistant' as const, content: String(d.first_mes), timestamp: now }]
         : [];
-      const messagesToSave = [...history, ...greeting, assistantMessage];
-      await chatStorageService.saveTestChat({
+      // [2026-12-20 v2.8.3] 原地替换：只替换目标自驱消息，前置与后续消息一律保留（绝不卷回前一条消息）
+      const messagesToSave: LanChatMessage[] = replaceIndex >= 0
+        ? [
+            ...history.slice(0, replaceIndex),
+            assistantMessage,
+            ...history.slice(replaceIndex + 1),
+          ]
+        : [...history, ...greeting, assistantMessage];
+      await saveActiveTestChat({
         id: savedChat?.id || `test-chat-${now}`,
         creativeId: characterFilePath,
         characterCardId: characterFilePath,
@@ -1195,6 +1260,7 @@ export async function runDialogueTurn(
         content: finalContent,
         timestamp: now,
         ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+        ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
       });
       return;
     }
@@ -1211,6 +1277,8 @@ export async function runDialogueTurn(
       // 思考过程全文持久化（Spec: reasoning-content-display-for-llamacpp / Task 4；
       // reasoning_content 独立通道，strip 模式下 reasoningFull 为空串不落盘）
       ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+      // [2026-12-27] 本轮数值变更（变更值 + 理由），随消息落库并由 done 事件下发给移动端
+      ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
     };
 
     const greeting = contextMessages[0]?.role === 'assistant' && history.length === 0 && d.first_mes
@@ -1218,7 +1286,7 @@ export async function runDialogueTurn(
       : [];
     const messagesToSave = [...history, ...greeting, userMessage, assistantMessage];
 
-    await chatStorageService.saveTestChat({
+    await saveActiveTestChat({
       id: savedChat?.id || `test-chat-${now}`,
       creativeId: characterFilePath,
       characterCardId: characterFilePath,
@@ -1256,6 +1324,8 @@ export async function runDialogueTurn(
       // 思考过程全文（Spec: reasoning-content-display-for-llamacpp / Task 4；可选字段，
       // 老客户端忽略；strip 模式为 undefined）
       ...(reasoningFull ? { reasoning: reasoningFull } : {}),
+      // [2026-12-27] 本轮数值变更（变更值 + 理由）：移动端据此在气泡上即时展示
+      ...(stateChangesForLan.length > 0 ? { stateChanges: stateChangesForLan } : {}),
     });
   } catch (error) {
     // 客户端主动停止：本轮不落盘、不回调（Spec Task 6）

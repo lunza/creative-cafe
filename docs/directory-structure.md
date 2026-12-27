@@ -9,7 +9,7 @@
 ```
 creative-cafe/
 ├── 代码区        src/  scripts/（含 native-prebuilds/）  android-client/
-├── 文档区        docs/（含 docs/CODE_WIKI.md、历史参考资料在 docs/legacy/）  README.md  CHANGELOG.md  AGENTS.md
+├── 文档区        docs/（含 docs/技术文档.md、docs/user-manual.md、docs/FIX_RECORDS.md 等）  README.md  CHANGELOG.md  AGENTS.md
 ├── 运行时        .runtime/node/（便携 Node）  .runtime/release/（打包产物）  .venv/（便携 Python）
 ├── 数据区        appData/  ← 唯一数据根：data/ database/ models/ logs/
 ├── 构建/依赖     dist/  build/（图标）  node_modules/  .venv/
@@ -37,12 +37,15 @@ creative-cafe/
 
 | 目录/文件 | 用途 |
 |---|---|
-| `docs/` | 项目文档：用户手册、设计文档、API 文档、测试报告 |
-| `docs/debug/` | 调试与缺陷分析报告 |
-| `docs/ai-scenarios/` | AI 场景清单与测评题库 |
-| `docs/werewolf-game/` | 狼人杀游戏设计文档系列 |
-| `docs/legacy/` | 历史参考资料（`knowledge_base/`、`sillytavern-source/`，均忽略不入库） |
-| `docs/CODE_WIKI.md` | 代码 wiki（原根目录 `CODE_WIKI.md` 已迁入） |
+| `docs/技术文档.md` | 最新技术文档（架构、模块、数据存储、IPC/LAN、构建交付，随版本维护） |
+| `docs/user-manual.md` | 系统内使用手册（顶栏「帮助」HelpViewer 同源） |
+| `docs/FIX_RECORDS.md` | 缺陷修复记录与根因分析（按 §章节编号引用） |
+| `docs/android-client.md` | 安卓客户端开发与集成文档 |
+| `docs/writing-pipeline-api.md` | 写作模式 2.0 管线 API |
+| `docs/提示词工程.md` | 提示词工程实践笔记 |
+| `docs/SDXL角色一致性方案.md` | SDXL 角色一致性调研与方案 |
+| `docs/directory-structure.md` | 本文件：目录分区规范 |
+| `docs/danbooruE621AutocompleteTag_22122024Refined/` | Danbooru/e621 标签库 CSV 数据（非文档，数据文件保留；内置标签库文件名另见 `tagAutocompleteService.ts`) |
 | `README.md` | 项目入口说明（根目录约定） |
 | `CHANGELOG.md` | 版本变更日志（根目录约定） |
 | `AGENTS.md` | AI 代理工作区规则（根目录约定） |
@@ -118,5 +121,5 @@ creative-cafe/
 
 | 跟踪 | 忽略 |
 |---|---|
-| 代码区全部、文档区全部（docs/legacy README 等忽略项除外） | 数据区（appData/）、临时/运行时区（tmp/、.runtime/、.venv/）、测试数据区（scripts/test-output/）、docs/legacy/knowledge_base、docs/legacy/sillytavern-source |
+| 代码区全部、文档区全部 | 数据区（appData/）、临时/运行时区（tmp/、.runtime/、.venv/）、测试数据区（scripts/test-output/） |
 | | 依赖（node_modules）、构建产物（dist/build）、IDE 工作区（.trae/.dbg/.learnings/.vscode）、环境敏感（.env*/*.local/*.keystore）、OS 文件（Thumbs.db/.DS_Store） |

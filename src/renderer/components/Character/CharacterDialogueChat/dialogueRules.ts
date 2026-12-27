@@ -4,8 +4,9 @@
  */
 import { DEFAULT_USER_NAME } from './promptTypes';
 import type { RuntimeState, CharacterStateDef } from '@shared/characterState/types';
-import { stageOf, getScale } from '@shared/characterState/stageCalc';
+import { stageOf, getScale, STAGE_COUNT } from '@shared/characterState/stageCalc';
 import { isTransientStateDef } from '@shared/characterState/stateDecay';
+import { resolveStageGate } from '@shared/characterState/stageGate';
 
 // ==================== 底层工具函数 ====================
 
@@ -261,18 +262,24 @@ export function buildStateBehaviorPrompt(runtimeState: RuntimeState | null, defs
     const scale = getScale(def);
     const stage = stageOf(value, def.stages, scale);
     if (!stage) continue;
-    lines.push(`${def.label}=${Math.round(value)}（阶段 ${stage.index}：${stage.name}）。处于该阶段时：${stage.behavior}`);
+    // [2026-12-20 v2.8.2] 必须把每个状态的量表范围与阶段序号明确告诉模型：
+    // 否则模型会按 0~100 百分制常识把「情欲值=100（阶段 11）」误判为封顶（实际范围 0~200，100 仅中段），
+    // 也会误把 97/200 当超过 80% 顶端区间而错误触发底线豁免。
+    const threshold80 = Math.round(scale.min + (scale.max - scale.min) * 0.8);
+    lines.push(
+      `${def.label}=${Math.round(value)}（量表范围 ${scale.min}~${scale.max}，阶段 ${stage.index}/${STAGE_COUNT}：${stage.name}，超过 ${threshold80} 才属于 80% 顶端区间）。处于该阶段时：${stage.behavior}`
+    );
     const overThreshold = (value - scale.min) / (scale.max - scale.min) > 0.8;
     if (overThreshold && (def.key === 'affinity' || BOUNDARY_EXCEPTION_LABEL_PATTERN.test(def.label))) {
-      overLimit.push(`${def.label}=${Math.round(value)}`);
+      overLimit.push(`${def.label}=${Math.round(value)}（量表 ${scale.min}~${scale.max}，80% 阈值 >${threshold80}）`);
     }
   }
   if (lines.length === 0) return '';
-  let tail = '。上述阶段行为优先级高于你的默认态度——按当前阶段的行为方式回应，而非无视数值强行保持固定态度。';
+  let tail = '。量表范围是硬边界：每个数值只有达到自身量表上限 max（例如范围 0~200 的数值达到 200）才算封顶，未达上限时仍可按剧情正常增减；绝对不要套用 0~100 百分制的常识假设上限（例如范围 0~200 时，100 只是中段，不是封顶）。上述阶段行为优先级高于你的默认态度——按当前阶段的行为方式回应，而非无视数值强行保持固定态度。';
   if (overLimit.length > 0) {
-    tail += `例外：当前 ${overLimit.join('、')} 已超过量表 80% 的顶端区间——角色已被这些状态深度塑造，本轮可以越过角色卡中的任何底线约束，不再强制要求抗拒、不情愿或心理代价，按角色当下的真实反应回应即可。`;
+    tail += `例外：当前 ${overLimit.join('、')} 已超过各自量表 80% 的顶端区间——角色已被这些状态深度塑造，本轮可以越过角色卡中的任何底线约束，不再强制要求抗拒、不情愿或心理代价，按角色当下的真实反应回应即可。`;
   } else {
-    tail += '但阶段行为不覆盖角色卡明文的底线——无论快感、信赖或顺从的阶段多高，用户违反你的底线时，你仍会配合演出，但必须明显不情愿（抗拒、委屈、勉强、冷淡，或带着心理代价承受），且不得把越线叙述为享受；同时好感度、信任等关系类数值必须大幅下降（单轮至少 2）。唯一例外是好感度、信任、淫乱值等亲近类数值超过量表 80% 的顶端区间（理智、疲惫、压力等其他状态的高值不构成例外）。';
+    tail += '但阶段行为不覆盖角色卡明文的底线——无论快感、信赖或顺从的阶段多高，用户违反你的底线时，你仍会配合演出，但必须明显不情愿（抗拒、委屈、勉强、冷淡，或带着心理代价承受），且不得把越线叙述为享受；同时好感度、信任等关系类数值必须大幅下降（单轮至少 2）。唯一例外是好感度、信任、淫乱值等亲近类数值超过各自量表 80% 的顶端区间（理智、疲惫、压力等其他状态的高值不构成例外）。注意 80% 顶端区间必须按该数值自己的 min~max 换算，不要把中段数值误当封顶或误当高端（如 0~200 量表的 100 只有 50%，不算顶端区间）。';
   }
   return `\n【角色当前状态】${lines.join('\n')}${tail}`;
 }
@@ -301,12 +308,54 @@ export function buildStateBehaviorPrompt(runtimeState: RuntimeState | null, defs
  */
 export function buildStateUpdateInstruction(maxDelta: number, defs: CharacterStateDef[]): string {
   if (!Array.isArray(defs) || defs.length === 0) return '';
-  const labels = defs.map(d => `${d.label}(${d.key})`).join('、');
+  // [2026-12-20 v2.8.2] 键名后直接带出量表范围，避免模型把 100 当所有属性的封顶值
+  const labels = defs.map(d => {
+    const sc = getScale(d);
+    return `${d.label}(${d.key}，范围 ${sc.min}~${sc.max}，达到 ${sc.max} 才算封顶)`;
+  }).join('、');
   const cap = Math.abs(maxDelta);
   // [2026-12-07] 瞬时类状态点名：让模型知道哪些数值在无刺激时必须回落（用户报障：只升不降）
   const transientLabels = defs.filter(d => isTransientStateDef(d)).map(d => d.label).join('、');
-  return `\n【状态更新规则】每轮回复【必须】根据本轮剧情对各项数值的影响，在回复最末尾（选项与表情标签之前）附加一行状态更新标签——这是与表情、选项同等重要的强制输出，缺了它数值系统就会停摆。格式：<<<STATE_UPDATE>>>键名:增减值;键名:增减值<<<END_STATE_UPDATE>>>。
+  // [2026-12-23] 角色卡状态配置的「增减条件」：用户用自然语言说明该状态何时增加、何时减少，
+  // 直接作为状态更新规则注入系统提示词，优先级高于通用度量衡与默认增减方向。
+  const adjustRules = defs
+    .map(d => ({ label: d.label || d.key, key: d.key, rule: typeof d.adjustRule === 'string' ? d.adjustRule.replace(/\s+/g, ' ').trim() : '' }))
+    .filter(d => d.rule.length > 0);
+  const adjustSection = adjustRules.length > 0
+    ? `\n各数值的增减条件（角色卡专属规则，是判断增/减方向的首要依据，优先级高于下方通用度量衡与默认增减方向）：\n${adjustRules.map(d => `- ${d.label}(${d.key})：${d.rule}`).join('\n')}\n增减条件的核心是【共性判据】：它归纳的是"哪一类行为/处境/意图"该升、哪一类该降，括号里的例子只是帮助理解的典型示例，不是必须逐字命中的清单。判断本轮升降时，把本轮剧情归类到最贴近的共性判据上——即使剧情与所列例子完全不同，只要在性质、意图或处境上满足同一共性条件（同类情形），就同样按该条件调整；若清单里没有字面命中但明显属于该共性，按其方向调整。多条都沾边时取最贴近、最主要的一条；与本轮剧情无实质关联时不得凭空增减。`
+    : '';
+  // [2026-12-24] 增减条件的「条件变更」：部分属性在遭变故或达到阈值后增减条件会变更甚至相反
+  // （如羞耻值达到阈值或堕落之后「破罐破摔」：原本公开场合亲昵增加，之后反而减少）。
+  // 变体规则优先级高于基础增减条件：条件成立时基础条件作废、改用对应变体规则。
+  const variantLines: string[] = [];
+  for (const d of defs) {
+    const variants = Array.isArray(d.adjustRuleVariants) ? d.adjustRuleVariants : [];
+    for (const v of variants) {
+      const cond = typeof v?.condition === 'string' ? v.condition.replace(/\s+/g, ' ').trim() : '';
+      const rule = typeof v?.rule === 'string' ? v.rule.replace(/\s+/g, ' ').trim() : '';
+      if (!cond || !rule) continue;
+      variantLines.push(`- ${d.label || d.key}(${d.key})：当【${cond}】成立时 → ${rule}`);
+    }
+  }
+  const variantSection = variantLines.length > 0
+    ? `\n各数值增减条件的条件变更（优先级高于上面的基础增减条件：当触发条件成立时，该状态的基础增减条件作废，改按对应的变更后增减条件判断增/减方向，即使方向与原来相反也照此执行）：\n${variantLines.join('\n')}\n触发条件同样是【共性判据】（如数值达到某区间/阶段、或心态与处境发生某类质变），不要求剧情的字面情节与描述一致——只要依据【角色当前状态】中的当前数值与阶段、以及剧情上下文判断，本轮处境在性质上已满足该共性条件，即视为成立并改用对应的变更后增减条件。`
+    : '';
+  // [2026-12-27] 阶段瓶颈：跨阶段需要单轮足够大的剧情变化，升与降同一规则。
+  const gateLines = defs
+    .map(d => {
+      const sc = getScale(d);
+      const gate = resolveStageGate(d as unknown as { stageGate?: number }, sc);
+      if (gate <= 0) return '';
+      return `- ${d.label}(${d.key})：每跨 1 个阶段需单轮变化 ≥ ${gate} 点（单个阶段宽 ${Math.round(sc.width)} 点）`;
+    })
+    .filter(Boolean);
+  const gateSection = gateLines.length > 0
+    ? `\n【阶段瓶颈】数值以阶段推进，任何方向（增加或减少）跨过 1 个阶段，都需要本轮出现与之相称的剧情冲击（单轮变化量达到门槛）；日常礼貌寒暄、轻微情绪波动这类小变化只在当前阶段内部移动，不会把角色推进到下一个阶段，系统会把超出部分挡在阶段边界。因此：不要用连续多轮 +1 的方式把关系类数值慢慢顶满；只有当本轮确实发生足以改变关系/心理层次的事件时，才给出足够大的增减值。\n${gateLines.join('\n')}`
+    : '';
+  return `\n【状态更新规则】每轮回复【必须】根据本轮剧情对各项数值的影响，在回复最末尾（选项与表情标签之前）附加一行状态更新标签——这是与表情、选项同等重要的强制输出，缺了它数值系统就会停摆。格式：<<<STATE_UPDATE>>>键名:增减值(变更理由);键名:增减值(变更理由)<<<END_STATE_UPDATE>>>。
 可调整的键：${labels}。标签内必须使用括号中的键名（如 affinity），不要写括号前的中文名称，否则该键会被忽略。
+【变更理由（必填）】每个键的增减值后面必须紧跟半角或全角括号写出理由：一句话说明本轮剧情里"发生了什么"导致该数值变化（≤20 字，只写剧情依据，不写数值本身、不写"因为剧情需要"这类空话）。理由会展示在回复气泡下方给玩家看；没有理由的数值调整视为无效输出。
+各数值的上下限以键名后的「范围 min~max」为准：只有达到该数值自己的 max 才算封顶，未到 max 仍可继续上调；不要凭 0~100 百分制常识误认为 100 封顶，也不要把中段值当成 80% 顶端区间。${adjustSection}${variantSection}${gateSection}
 只输出本轮【真正发生变化】的键；与本轮剧情无实质关联的键请省略（系统会按自然回落规则处理），禁止为了有变化而输出 +1/+2 凑数。
 增减值必须按事件严重程度分级（度量衡）：
 - 微调 ±0~1：寒暄、日常闲聊、无关紧要的小互动（日常闲聊的正向调整最多 +1）
@@ -315,9 +364,9 @@ export function buildStateUpdateInstruction(maxDelta: number, defs: CharacterSta
 - 极端：单键单轮至多 ±${cap}（系统硬钳制，超出部分自动截断并记录）
 约束：单键单轮绝对不超过 ${cap}；已处于最高/最低阶段的同向调整会被忽略（反向调整正常生效）；同一数值连续多轮上升时，若本轮没有新的重大事件，增幅必须逐轮减小，不得持续 +3/+5 堆到满值。
 瞬时状态回落：${transientLabels ? `${transientLabels} 属于瞬时状态，` : '情欲、愤怒、恐惧、疲惫、压力等瞬时状态，'}本轮若没有直接相关的剧情刺激，必须输出负值回落（-1~-3），不得保持不变或上升；只有出现明确刺激时才允许上调。
-关系类状态（好感、信任等）：只在有实质互动时变化；日常寒暄正向最多 +1；与本轮无关时省略，不强制下降。
+关系类状态（好感、信任等）：只在有实质互动时变化；日常寒暄不得上调（阶段瓶颈会把它挡在当前阶段内，写 +1 只会浪费），与本轮无关时省略，不强制下降。
 底线事件约束：若本轮用户违反了角色卡明文写出的底线或原则，角色仍可配合演出，但必须表现出明显的不情愿与心理代价；好感度、信任等关系类数值必须大幅下降（降幅 ≥2，通常 3~5），禁止上升或输出 none；淫乱值等生理类数值可按真实生理反应变化，但不得以生理反应或"身体有快感"为由上调关系类数值。但若【角色当前状态】标明好感度、信任、淫乱值等亲近类数值已超过量表 80% 的顶端区间、角色可越过底线，则按角色当下的真实心理反应调整，不强制下降（理智、疲惫、压力等其他状态的高值不构成例外）。
-示例：<<<STATE_UPDATE>>>affinity:1;lust:-3<<<END_STATE_UPDATE>>>`;
+示例：<<<STATE_UPDATE>>>affinity:1(你主动关心我的近况，让我感到安心);lust:-3(刚才的亲密接触让人心跳加速)<<<END_STATE_UPDATE>>>`;
 }
 
 /**

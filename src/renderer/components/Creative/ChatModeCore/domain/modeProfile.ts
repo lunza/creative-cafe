@@ -29,6 +29,7 @@ import {
   isRuleFieldMerged,
   readRuleField,
 } from './ruleFields';
+import { getScale, stageIndex } from '../../../../../shared/characterState/stageCalc';
 
 /** 席位（过渡期复用 `GroupChatRole`，此处用索引访问避免多余 import）。 */
 type CastRole = ChatSessionV3['cast'][number];
@@ -301,13 +302,19 @@ export interface StateDefLike {
   min?: number;
   max?: number;
   stages?: Array<{ index: number; name?: string; behavior?: string }>;
+  /** [2026-12-23] 数值增减条件（角色卡状态配置，说明何时增加/何时减少） */
+  adjustRule?: string;
+  /** [2026-12-24] 增减条件的条件变更（阈值/变故后规则变化甚至反转） */
+  adjustRuleVariants?: Array<{ condition: string; rule: string }>;
 }
 
-/** 状态值域（min/max 缺省回退对称型 [-100, 100]，与角色卡系统既有约定一致）。 */
+/**
+ * [2026-12-27] 状态值域：统一委托共享层 `getScale`（单一事实来源），
+ * 避免领域层自算 min/max/宽度与角色卡系统漂移。
+ */
 export function resolveStateRange(def: StateDefLike): { min: number; max: number } {
-  const min = typeof def.min === 'number' && Number.isFinite(def.min) ? def.min : -100;
-  const max = typeof def.max === 'number' && Number.isFinite(def.max) ? def.max : 100;
-  return max > min ? { min, max } : { min: -100, max: 100 };
+  const scale = getScale(def);
+  return { min: scale.min, max: scale.max };
 }
 
 /** 状态当前值：运行时值优先，其次 `defaultValue`，再缺省取 0。 */
@@ -318,17 +325,17 @@ export function resolveStateValue(def: StateDefLike, stateValues?: Record<string
   return 0;
 }
 
-/** 当前值所属的阶段（20 档；阶段定义缺失时返回 undefined）。 */
+/**
+ * 当前值所属的阶段（20 档；阶段定义缺失时返回 undefined）。
+ * [2026-12-27] 阶段索引统一委托共享层 `stageIndex`，与主进程/角色卡面板同源。
+ */
 export function resolveStateStage(
   def: StateDefLike,
   value: number,
 ): { index: number; name?: string; behavior?: string } | undefined {
   const stages = def.stages;
   if (!Array.isArray(stages) || stages.length === 0) return undefined;
-  const { min, max } = resolveStateRange(def);
-  const width = (max - min) / 20;
-  const raw = width > 0 ? Math.floor((value - min) / width) : 0;
-  const index = Math.min(20, Math.max(1, raw + 1));
+  const index = stageIndex(value, getScale(def));
   return stages.find((stage) => stage.index === index) ?? stages[Math.min(stages.length, index) - 1];
 }
 
@@ -356,7 +363,18 @@ export function buildStateBlock(input: RoleContextInput): PromptBlock | null {
       const stageText = stage ? `，当前阶段「${stage.name || `第 ${stage.index} 阶段`}」` : '';
       const base = `${label}（${def.key}）：${value}（范围 ${min}~${max}${stageText}）`;
       const behavior = stage?.behavior?.trim();
-      return behavior ? `${base}\n  该阶段的表现要求：${behavior}` : base;
+      const adjustRule = typeof def.adjustRule === 'string' ? def.adjustRule.replace(/\s+/g, ' ').trim() : '';
+      const behaviorLine = behavior ? `\n  该阶段的表现要求：${behavior}` : '';
+      const adjustLine = adjustRule ? `\n  数值增减条件：${adjustRule}` : '';
+      const variantLines = (Array.isArray(def.adjustRuleVariants) ? def.adjustRuleVariants : [])
+        .map((v) => {
+          const cond = typeof v?.condition === 'string' ? v.condition.replace(/\s+/g, ' ').trim() : '';
+          const rule = typeof v?.rule === 'string' ? v.rule.replace(/\s+/g, ' ').trim() : '';
+          return cond && rule ? `\n  条件变更：当【${cond}】成立时，改为 ${rule}` : '';
+        })
+        .filter(Boolean)
+        .join('');
+      return `${base}${behaviorLine}${adjustLine}${variantLines}`;
     });
 
   if (lines.length === 0) return null;

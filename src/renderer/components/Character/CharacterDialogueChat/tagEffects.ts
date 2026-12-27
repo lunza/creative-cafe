@@ -13,7 +13,7 @@
  */
 // [2026-12-18] 统一协议解析器：桌面端与 LAN 共用 shared/protocol/tagParser
 import { parseStateUpdate, parseExpressionTag, parseSuggestedOptions } from '../../../../shared/protocol/tagParser';
-import type { CharacterStateDef, RuntimeState, StateUpdate } from '../../../../shared/characterState/types';
+import type { CharacterStateDef, RuntimeState, StateUpdate, StateChangeRecord } from '../../../../shared/characterState/types';
 
 export interface TagParseResult<T> {
   /** 解析出的载荷；无匹配时为 null（此时不触发 apply） */
@@ -38,7 +38,9 @@ export interface TagEffectCtx {
     deltas: StateUpdate[],
     maxDelta: number,
     decay: { enabled: boolean; step: number } | null
-  ) => Promise<{ state: RuntimeState; logs: string[] }>;
+  ) => Promise<{ state: RuntimeState; logs: string[]; changes?: StateChangeRecord[] }>;
+  /** [2026-12-27] 本轮数值变更记录回传（气泡展示变更值 + 理由） */
+  onStateChanges?: (changes: StateChangeRecord[]) => void;
   /** 状态落库后的下游副作用钩子（如跨阶段世界书触发），由 hooks 提供（持有相应 ref） */
   onStateApplied?: (prevValues: Record<string, number>, newValues: Record<string, number>) => void;
   // —— 表情效果依赖 ——
@@ -102,10 +104,15 @@ export const stateEffect: TagEffect<StateUpdate[]> = {
     return { payload: matched ? deltas : null, cleanedContent, matched };
   },
   apply: async (payload, ctx) => {
-    if (!payload || payload.length === 0) return;
+    if (!payload || payload.length === 0) {
+      // [2026-12-27] 标签存在但没解析出增量时给出明确诊断（多为格式错误，如缺冒号/括号未闭合）
+      ctx.addLog('[CharacterDialogueChat] 状态标签已匹配但未解析出有效增量（格式应为 键名:增减值(理由)）', 'warn');
+      return;
+    }
     ctx.addLog(`[CharacterDialogueChat] 状态标签解析，解析到 ${payload.length} 个增量`, 'info');
-    const { state, logs } = await ctx.characterStateUpdate(ctx.chatId, ctx.stateDefs, payload, ctx.stateMaxDelta, ctx.stateDecay);
+    const { state, logs, changes } = await ctx.characterStateUpdate(ctx.chatId, ctx.stateDefs, payload, ctx.stateMaxDelta, ctx.stateDecay);
     for (const l of logs) ctx.addLog(`[CharacterDialogueChat] 状态更新: ${l}`, 'info');
+    ctx.onStateChanges?.(changes ?? []);
     ctx.onStateApplied?.(ctx.statePrevValues ?? {}, state.values);
   },
 };

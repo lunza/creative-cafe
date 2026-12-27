@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { Button, Space, Tooltip, Dropdown, message } from 'antd';
 import type { MenuProps } from 'antd';
-import { ClearOutlined, ExportOutlined, CloseOutlined, RobotOutlined, FullscreenOutlined, FullscreenExitOutlined, UserOutlined, HeartOutlined, HeartFilled, QuestionCircleOutlined, DownOutlined, SmileOutlined, HistoryOutlined } from '@ant-design/icons';
+import { ClearOutlined, ExportOutlined, CloseOutlined, RobotOutlined, FullscreenOutlined, FullscreenExitOutlined, UserOutlined, HeartOutlined, HeartFilled, QuestionCircleOutlined, DownOutlined, SmileOutlined, HistoryOutlined, AppstoreOutlined } from '@ant-design/icons';
 // [2026-10-20] 对话配色一键切换（顶栏入口）
 import ChatPaletteSwitcher from './ChatPaletteSwitcher';
 // [2026-12-18] 重名角色卡在快速切换菜单中通过文件名 / 父目录区分；v2.3.2 菜单项带头像
@@ -28,6 +28,10 @@ interface ChatHeaderProps {
   onToggleFavorite?: () => void;
   /** 打开表情管理弹窗（Spec: add-character-expression-system / Task 8.1） */
   onOpenExpressionManager?: () => void;
+  /** [2026-12-27] 对话多会话：打开会话管理（不传则不显示入口） */
+  onOpenSessions?: () => void;
+  /** 当前会话标题（显示在入口按钮上） */
+  sessionTitle?: string;
 }
 
 const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -48,6 +52,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   isFavorite = false,
   onToggleFavorite,
   onOpenExpressionManager,
+  onOpenSessions,
+  sessionTitle,
 }) => {
   const hasCharacterList = !!characters && characters.length > 0;
 
@@ -168,6 +174,19 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
       </div>
 
       <Space size="small">
+        {onOpenSessions && (
+          <Tooltip title="对话会话：保存 / 切换多个对话">
+            <Button
+              type="text"
+              icon={<AppstoreOutlined />}
+              size="small"
+              onClick={onOpenSessions}
+              style={{ color: 'var(--chat-header-btn-color, #8c8c8c)', maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            >
+              {sessionTitle || '会话'}
+            </Button>
+          </Tooltip>
+        )}
         {/* [2026-10-20] 对话配色一键切换 */}
         <ChatPaletteSwitcher />
         {selectedPersona && (
@@ -230,7 +249,7 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
             type="text"
             icon={<QuestionCircleOutlined />}
             size="small"
-            onClick={() => message.info('Enter 发送 · Shift+Enter 换行 · Esc 取消生成 · Ctrl+K 命令面板 · 输入 / 查看斜杠命令（/clear 清空 · /retry 重新生成 · /continue 继续生成 · /roll 掷点 · /help 帮助）', 8)}
+            onClick={() => message.info('Enter 发送 · Shift+Enter 换行 · Esc 取消生成 · Ctrl+K 命令面板 · 输入 / 查看斜杠命令（/clear 清空 · /retry 重新生成 · /continue 继续生成 · /ai-reply 代写 · /roll 掷点 · /help 帮助）', 8)}
             style={{ color: 'var(--chat-header-btn-color, #8c8c8c)' }}
           />
         </Tooltip>

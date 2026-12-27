@@ -40,6 +40,21 @@ export interface ChatMessage {
     segmentIndex?: number;
     segmentTotal?: number;
   };
+  /** [2026-12-27] 本轮数值变更记录（变更值 + 理由），对齐 PC ChatMessage.stateChanges */
+  stateChanges?: StateChange[];
+}
+
+/** [2026-12-27] 单轮单个状态的变更记录（服务端落库时生成，气泡展示用） */
+export interface StateChange {
+  key: string;
+  /** 状态显示名 */
+  label: string;
+  from: number;
+  to: number;
+  /** 实际变更量（已过钳制与阶段瓶颈） */
+  delta: number;
+  /** 变更理由（AI 输出；自然回落时为「自然回落」） */
+  reason?: string;
 }
 
 export interface ExpressionEntry {

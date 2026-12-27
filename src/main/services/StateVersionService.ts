@@ -170,6 +170,19 @@ export class StateVersionService {
     }
   }
 
+  /** [2026-12-27] 删除某会话的全部状态版本（删除对话会话时级联清理）。返回删除条数。 */
+  async deleteAll(chatId: string): Promise<number> {
+    const db = await this.ensureDb();
+    if (!db) return 0;
+    try {
+      const stmt = prepareStatement(db, `DELETE FROM state_versions WHERE chat_id = ?`);
+      const r = runTransaction(db, () => stmt.run(sanitizeChatId(chatId)));
+      return r.changes;
+    } catch {
+      return 0;
+    }
+  }
+
   /** 保留最近 keep 条，删除更早的版本。返回删除条数。 */
   async prune(chatId: string, keep: number): Promise<number> {
     const db = await this.ensureDb();

@@ -83,6 +83,7 @@ import { RichMessageText } from '../components/RichMessageText';
 import { ReadingSettingsSheet } from '../components/ReadingSettingsSheet';
 import { StateSheet } from '../components/StateSheet';
 import { ConfigSheet } from '../components/ConfigSheet';
+import { SessionSheet } from '../components/SessionSheet';
 import { VersionHistorySheet } from '../components/VersionHistorySheet';
 import { QualityCheckSheet } from '../components/QualityCheckSheet';
 import { ActionSheet, MessageActionSheet, type ActionSheetItem } from '../components/MessageActionSheet';
@@ -215,6 +216,8 @@ export function ChatScreen() {
   const [tokenUsage, setTokenUsage] = useState<TokenUsageView | null>(null);
   const [compressing, setCompressing] = useState(false);
   const [configSheetVisible, setConfigSheetVisible] = useState(false);
+  // [2026-12-27] 对话多会话：切换 / 新建 / 重命名 / 删除
+  const [sessionSheetVisible, setSessionSheetVisible] = useState(false);
   const [versionSheetVisible, setVersionSheetVisible] = useState(false);
   const [qualitySheetVisible, setQualitySheetVisible] = useState(false);
   const [editTarget, setEditTarget] = useState<ChatMessage | null>(null);
@@ -226,7 +229,11 @@ export function ChatScreen() {
   const [selfDriveFromTime, setSelfDriveFromTime] = useState('');
   const [selfDriveBusy, setSelfDriveBusy] = useState(false);
   const selfDriveAbortRef = useRef(false);
-  const selfDriveTurnRef = useRef<{ placeholderId: string } | null>(null);
+  // [2026-12-20 v2.8.3] 自驱重生成时保存原气泡内容，停止时原地恢复（不再删除气泡或卷回前置消息）
+  const selfDriveTurnRef = useRef<{
+    placeholderId: string;
+    restore?: { content: string; reasoning?: string; suggestedOptions?: string[] };
+  } | null>(null);
   const selfDriveResolveRef = useRef<(() => void) | null>(null);
   const continueRef = useRef<{ messageId: string; originalContent: string } | null>(null);
 
@@ -316,6 +323,12 @@ export function ChatScreen() {
     }
 
     if (contentH <= 0 || layoutMeasurement.height <= 0) return;
+    // [2026-12-20 v2.8.1] 强制回底窗口内：即使虚拟化导致中间态距离暂时变大，也不显示"最新"浮条
+    if (Date.now() < forceBottomUntilRef.current) {
+      isNearBottomRef.current = true;
+      setShowJumpToLatest(false);
+      return;
+    }
     const distanceFromBottom = contentH - layoutMeasurement.height - contentOffset.y;
     const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD;
     if (near !== isNearBottomRef.current) {
@@ -325,17 +338,41 @@ export function ChatScreen() {
   }, []);
 
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // [2026-12-20 v2.8.1] 回底追补：FlatList 虚拟化长列表首次 scrollToEnd 只能到"已渲染内容"末尾，
+  // 后续批次挂载后还需继续贴底；用强制窗口 + 多次追补 + onContentSizeChange 追补，避免用户连点"最新"。
+  const forceBottomUntilRef = useRef(0);
+  const forceTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const clearForceTimers = useCallback(() => {
+    forceTimersRef.current.forEach(t => clearTimeout(t));
+    forceTimersRef.current = [];
+  }, []);
+  const cancelForceBottom = useCallback(() => {
+    forceBottomUntilRef.current = 0;
+    clearForceTimers();
+  }, [clearForceTimers]);
+
   const scrollToBottom = useCallback(
     (immediate = false) => {
+      const scrollNow = () => requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
       if (immediate) {
-        // 主动调用（发送消息/历史加载完成）：强制跟随并恢复底部状态
+        // 主动调用（发送消息/历史加载完成/点击"最新"）：强制跟随并恢复底部状态
         isNearBottomRef.current = true;
         setShowJumpToLatest(false);
         if (scrollTimer.current) {
           clearTimeout(scrollTimer.current);
           scrollTimer.current = null;
         }
-        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
+        clearForceTimers();
+        forceBottomUntilRef.current = Date.now() + 2000;
+        scrollNow();
+        // 分多个时间点追补：等待虚拟化后续批次渲染完成后再贴底
+        [60, 140, 260, 420, 650, 900, 1250, 1600].forEach(ms => {
+          const timer = setTimeout(() => {
+            if (Date.now() > forceBottomUntilRef.current) return;
+            scrollNow();
+          }, ms);
+          forceTimersRef.current.push(timer);
+        });
         return;
       }
       // 内容变化触发的跟随：仅当流式期间用户仍在底部附近时执行
@@ -344,10 +381,10 @@ export function ChatScreen() {
       scrollTimer.current = setTimeout(() => {
         scrollTimer.current = null;
         if (!isNearBottomRef.current) return;
-        requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
+        scrollNow();
       }, 200);
     },
-    [],
+    [clearForceTimers],
   );
 
   /** 保存当前阅读位置（索引失效时回退到最后一条） */
@@ -491,13 +528,22 @@ export function ChatScreen() {
     }
   }, [baseUrl, character.id, scrollToBottom, openFirstRound, refreshTokenUsage]);
 
+  // [2026-12-27] 会话切换 / 新建 / 删除后：关闭会话面板并重载该会话的历史与状态
+  //（空会话会像桌面端一样进入首轮人设初始化流程）
+  const handleSessionChanged = useCallback((message: string) => {
+    setSessionSheetVisible(false);
+    setSnack(message);
+    loadHistory();
+  }, [loadHistory]);
+
   useEffect(() => {
     loadHistory();
     refreshSessionConfig();
     return () => {
       streamRef.current?.cancel();
+      clearForceTimers();
     };
-  }, [loadHistory, refreshSessionConfig, baseUrl, character.id]);
+  }, [loadHistory, refreshSessionConfig, baseUrl, character.id, clearForceTimers]);
 
   // [2026-10-22] 首次使用提示：长按消息可打开操作表（仅一次）
   useEffect(() => {
@@ -659,6 +705,8 @@ export function ChatScreen() {
             // 服务端经 done.reasoning 附带；若清成 undefined，fold 模式下完成态折叠块会消失、历史也看不到。
             // content 内联  thinking 的情况仍由 renderItem 的 splitThink 兜底。
             reasoning: result.reasoning || undefined,
+            // [2026-12-27] 本轮数值变更（变更值 + 理由）：服务端 done 事件附带，气泡即时展示
+            stateChanges: result.stateChanges && result.stateChanges.length > 0 ? result.stateChanges : undefined,
           });
           setStreaming(false);
           if (result.emotion) {
@@ -710,8 +758,20 @@ export function ChatScreen() {
       streamRef.current?.cancel();
       streamRef.current = null;
       stopRequestedRef.current = true;
-      const ph = selfDriveTurnRef.current.placeholderId;
-      setMessages(prev => prev.filter(m => m.id !== ph));
+      const { placeholderId: ph, restore } = selfDriveTurnRef.current;
+      if (restore) {
+        // [2026-12-20 v2.8.3] 原地重生成被停止：恢复原自驱消息内容，不删除/不卷回
+        setMessages(prev => prev.map(m => (m.id === ph ? {
+          ...m,
+          content: restore.content,
+          reasoning: restore.reasoning,
+          suggestedOptions: restore.suggestedOptions,
+          streaming: false,
+          failed: false,
+        } : m)));
+      } else {
+        setMessages(prev => prev.filter(m => m.id !== ph));
+      }
       selfDriveTurnRef.current = null;
       setStreaming(false);
       setSelfDriveBusy(false);
@@ -749,21 +809,6 @@ export function ChatScreen() {
       }
     }, 700);
   }, [baseUrl, character.id]);
-
-  const retryLast = useCallback(() => {
-    // 找到最后一条失败气泡对应的用户消息，移除失败气泡后重发
-    const failedIdx = [...messages].reverse().findIndex(m => m.failed);
-    if (failedIdx < 0) return;
-    const realIdx = messages.length - 1 - failedIdx;
-    // 向前找最近的 user 消息
-    let userIdx = realIdx - 1;
-    while (userIdx >= 0 && messages[userIdx].role !== 'user') userIdx -= 1;
-    if (userIdx < 0) return;
-    const content = messages[userIdx].content;
-    setMessages(prev => prev.filter((_, i) => i !== realIdx && i !== userIdx));
-    // 等待 setState 生效后再发送（streaming 闸门在同一渲染周期外）
-    setTimeout(() => doSend(content), 50);
-  }, [messages, doSend]);
 
   /** [2026-12-19 v2.7.0] 继续生成：对指定/最后一条 AI 回复追加续写（不新增用户消息，流式追加到原气泡） */
   const handleContinue = useCallback((messageId?: string) => {
@@ -814,6 +859,8 @@ export function ChatScreen() {
           streaming: false,
           failed: false,
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+          // [2026-12-27] 续写轮的数值变更同样挂到该条消息
+          ...(result.stateChanges && result.stateChanges.length > 0 ? { stateChanges: result.stateChanges } : {}),
         });
         setStreaming(false);
         if (result.emotion) {
@@ -835,6 +882,151 @@ export function ChatScreen() {
       },
     });
   }, [baseUrl, character.id, streaming, scrollToBottom, setConnectionState, refreshTokenUsage]);
+
+  /**
+   * [2026-12-20 v2.8.3] 单个自驱段的流式请求（新增自驱与原地重生成共用）。
+   * replaceMessageId 存在时表示原地重生成：服务端只替换该条自驱消息，不会卷回前置消息。
+   */
+  const runSelfDriveSegment = useCallback(
+    (
+      placeholderId: string,
+      meta: { hours: number; segmentIndex?: number; segmentTotal?: number; fromStoryTime?: string },
+      replaceMessageId?: string,
+    ) =>
+      new Promise<void>((resolve, reject) => {
+        const now = Date.now();
+        selfDriveResolveRef.current = resolve;
+        streamRef.current = selfDriveStream(baseUrl, character.id, {
+          hours: meta.hours,
+          ...(meta.segmentTotal && meta.segmentTotal > 1
+            ? { segmentIndex: meta.segmentIndex, segmentTotal: meta.segmentTotal }
+            : {}),
+          ...(meta.fromStoryTime ? { fromStoryTime: meta.fromStoryTime } : {}),
+          ...(replaceMessageId ? { replaceMessageId } : {}),
+        }, {
+          onChunk: delta => {
+            setMessages(prev => prev.map(m => (m.id === placeholderId ? { ...m, content: m.content + delta } : m)));
+            scrollToBottom();
+          },
+          onReasoning: delta => {
+            setMessages(prev => prev.map(m => (m.id === placeholderId ? { ...m, reasoning: (m.reasoning || '') + delta } : m)));
+            scrollToBottom();
+          },
+          onEmotion: emo => {
+            setExpressionFailed(false);
+            setEmotion(emo);
+          },
+          onOptions: options => {
+            setMessages(prev => prev.map(m => (m.id === placeholderId ? { ...m, suggestedOptions: options } : m)));
+          },
+          onDone: result => {
+            selfDriveResolveRef.current = null;
+            if (selfDriveAbortRef.current) { resolve(); return; }
+            setMessages(prev => prev.map(m => (m.id === placeholderId ? {
+              ...m,
+              id: result.messageId || placeholderId,
+              content: result.content,
+              timestamp: result.timestamp || now,
+              emotion: result.emotion || undefined,
+              streaming: false,
+              failed: false,
+              reasoning: result.reasoning || undefined,
+              // [2026-12-27] 自驱轮数值变更
+              stateChanges: result.stateChanges && result.stateChanges.length > 0 ? result.stateChanges : undefined,
+            } : m)));
+            if (result.emotion) {
+              setExpressionFailed(false);
+              setEmotion(result.emotion);
+            }
+            streamRef.current = null;
+            resolve();
+          },
+          onError: err => {
+            streamRef.current = null;
+            selfDriveResolveRef.current = null;
+            setMessages(prev => prev.map(m => (m.id === placeholderId ? {
+              ...m,
+              streaming: false,
+              failed: true,
+              // [2026-12-19 v2.7.1] 模型只吐协议标签时不保留标签碎片（服务端已拦截不落库）
+              ...(err.code === 'EMPTY_PROSE'
+                ? { content: '（自驱生成失败：模型只输出了协议标签，没有生成正文，请重试）' }
+                : {}),
+            } : m)));
+            reject(new Error(err.message));
+          },
+        });
+      }),
+    [baseUrl, character.id, scrollToBottom],
+  );
+
+  /** [2026-12-20 v2.8.3] 自驱消息原地重新生成：只重跑该条自驱气泡，绝不卷回前一条消息 */
+  const regenerateSelfDrive = useCallback(async (target: ChatMessage) => {
+    if (streaming || selfDriveBusy || !target.selfDrive) return;
+    const meta = target.selfDrive;
+    const targetId = target.id;
+    const restore = {
+      content: target.content,
+      reasoning: target.reasoning,
+      suggestedOptions: target.suggestedOptions,
+    };
+    selfDriveAbortRef.current = false;
+    stopRequestedRef.current = false;
+    setStreaming(true);
+    setSelfDriveBusy(true);
+    // 原地复用目标气泡（清空旧内容等待新流），前置消息与后续消息一律保留
+    setMessages(prev => prev.map(m => (m.id === targetId ? {
+      ...m,
+      content: '',
+      reasoning: undefined,
+      suggestedOptions: undefined,
+      streaming: true,
+      failed: false,
+    } : m)));
+    selfDriveTurnRef.current = { placeholderId: targetId, restore };
+    scrollToBottom(true);
+    try {
+      await runSelfDriveSegment(targetId, {
+        hours: meta.hours,
+        ...(meta.segmentIndex && meta.segmentTotal ? { segmentIndex: meta.segmentIndex, segmentTotal: meta.segmentTotal } : {}),
+        ...(meta.fromStoryTime ? { fromStoryTime: meta.fromStoryTime } : {}),
+      }, targetId);
+      setConnectionState('connected');
+      scrollToBottom();
+    } catch (segErr) {
+      if (!selfDriveAbortRef.current) {
+        setSnack(`角色自驱失败：${segErr instanceof Error ? segErr.message : String(segErr)}`);
+      }
+    } finally {
+      selfDriveTurnRef.current = null;
+      selfDriveResolveRef.current = null;
+      streamRef.current = null;
+      setSelfDriveBusy(false);
+      setStreaming(false);
+      refreshTokenUsage();
+    }
+  }, [streaming, selfDriveBusy, runSelfDriveSegment, scrollToBottom, setConnectionState, refreshTokenUsage]);
+
+  const retryLast = useCallback(() => {
+    // 找到最后一条失败气泡对应的用户消息，移除失败气泡后重发
+    const failedIdx = [...messages].reverse().findIndex(m => m.failed);
+    if (failedIdx < 0) return;
+    const realIdx = messages.length - 1 - failedIdx;
+    const failedMsg = messages[realIdx];
+    // [2026-12-20 v2.8.3] 失败的自驱气泡：原地重跑自驱，不能按普通回复去找前置 user 消息卷回
+    if (failedMsg?.selfDrive) {
+      void regenerateSelfDrive(failedMsg);
+      return;
+    }
+    // 向前找最近的 user 消息
+    let userIdx = realIdx - 1;
+    while (userIdx >= 0 && messages[userIdx].role !== 'user') userIdx -= 1;
+    if (userIdx < 0) return;
+    const content = messages[userIdx].content;
+    setMessages(prev => prev.filter((_, i) => i !== realIdx && i !== userIdx));
+    // 等待 setState 生效后再发送（streaming 闸门在同一渲染周期外）
+    setTimeout(() => doSend(content), 50);
+  }, [messages, doSend, regenerateSelfDrive]);
 
   /** [2026-12-19 v2.7.0] 角色自驱：按设定小时数与段数串行生成时间轴推进内容（每段一条 AI 消息） */
   const handleSelfDrive = useCallback(async () => {
@@ -876,62 +1068,10 @@ export function ChatScreen() {
         selfDriveTurnRef.current = { placeholderId: localAssistantId };
         scrollToBottom(true);
         try {
-          await new Promise<void>((resolve, reject) => {
-            selfDriveResolveRef.current = resolve;
-            streamRef.current = selfDriveStream(baseUrl, character.id, {
-              hours: segHours,
-              ...(total > 1 ? { segmentIndex: i, segmentTotal: total } : {}),
-              ...(fromStoryTime ? { fromStoryTime } : {}),
-            }, {
-              onChunk: delta => {
-                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, content: m.content + delta } : m)));
-                scrollToBottom();
-              },
-              onReasoning: delta => {
-                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, reasoning: (m.reasoning || '') + delta } : m)));
-                scrollToBottom();
-              },
-              onEmotion: emo => {
-                setExpressionFailed(false);
-                setEmotion(emo);
-              },
-              onOptions: options => {
-                setMessages(prev => prev.map(m => (m.id === localAssistantId ? { ...m, suggestedOptions: options } : m)));
-              },
-              onDone: result => {
-                selfDriveResolveRef.current = null;
-                if (selfDriveAbortRef.current) { resolve(); return; }
-                setMessages(prev => prev.map(m => (m.id === localAssistantId ? {
-                  ...m,
-                  id: result.messageId || localAssistantId,
-                  content: result.content,
-                  timestamp: result.timestamp || now,
-                  emotion: result.emotion || undefined,
-                  streaming: false,
-                  reasoning: result.reasoning || undefined,
-                } : m)));
-                if (result.emotion) {
-                  setExpressionFailed(false);
-                  setEmotion(result.emotion);
-                }
-                streamRef.current = null;
-                resolve();
-              },
-              onError: err => {
-                streamRef.current = null;
-                selfDriveResolveRef.current = null;
-                setMessages(prev => prev.map(m => (m.id === localAssistantId ? {
-                  ...m,
-                  streaming: false,
-                  failed: true,
-                  // [2026-12-19 v2.7.1] 模型只吐协议标签时不保留标签碎片（服务端已拦截不落库）
-                  ...(err.code === 'EMPTY_PROSE'
-                    ? { content: '（自驱生成失败：模型只输出了协议标签，没有生成正文，请重试）' }
-                    : {}),
-                } : m)));
-                reject(new Error(err.message));
-              },
-            });
+          await runSelfDriveSegment(localAssistantId, {
+            hours: segHours,
+            ...(total > 1 ? { segmentIndex: i, segmentTotal: total } : {}),
+            ...(fromStoryTime ? { fromStoryTime } : {}),
           });
           setConnectionState('connected');
           scrollToBottom();
@@ -953,7 +1093,7 @@ export function ChatScreen() {
       setStreaming(false);
       refreshTokenUsage();
     }
-  }, [baseUrl, character.id, streaming, selfDriveBusy, selfDriveHours, selfDriveSegments, selfDriveFromTime, scrollToBottom, setConnectionState, refreshTokenUsage]);
+  }, [streaming, selfDriveBusy, selfDriveHours, selfDriveSegments, selfDriveFromTime, scrollToBottom, setConnectionState, refreshTokenUsage, runSelfDriveSegment]);
 
   /** 消息编辑（对齐桌面端 editMessage） */
   const openEditMessage = useCallback((msg: ChatMessage) => {
@@ -1218,12 +1358,17 @@ export function ChatScreen() {
     [baseUrl, character.id, streaming],
   );
 
-  /** AI 消息重新生成：回退其前置 user 消息（含删除）→ 相同内容重发（对齐 PC retryMessage 效果） */
+  /** AI 消息重新生成：自驱消息原地重跑；普通消息回退其前置 user 消息（含删除）→ 相同内容重发 */
   const handleRegenerate = useCallback(
     async (messageId: string) => {
       if (streaming) return;
       const idx = messages.findIndex(m => m.id === messageId);
       if (idx < 0) return;
+      // [2026-12-20 v2.8.3] 自驱消息没有对应 user 消息：原地重生成，绝不卷回前置消息
+      if (messages[idx].selfDrive) {
+        void regenerateSelfDrive(messages[idx]);
+        return;
+      }
       let userIdx = idx - 1;
       while (userIdx >= 0 && messages[userIdx].role !== 'user') userIdx -= 1;
       if (userIdx < 0) {
@@ -1240,7 +1385,7 @@ export function ChatScreen() {
         setSnack(`重新生成失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [baseUrl, character.id, messages, streaming, doSend],
+    [baseUrl, character.id, messages, streaming, doSend, regenerateSelfDrive],
   );
 
   /** 复制消息正文（AI 消息剥离 <think> 后的可见内容） */
@@ -1281,6 +1426,15 @@ export function ChatScreen() {
   // 记忆入口按 PC 记忆模式互斥二选一（off 时均不显示），断开连接需二次确认
   const menuItems: ActionSheetItem[] = useMemo(
     () => [
+      // [2026-12-27] 对话多会话：切换 / 新建 / 重命名 / 删除（与桌面端共用同一份会话索引）
+      {
+        key: 'sessions',
+        label: '对话会话',
+        icon: 'view-list-outline',
+        hint: '切换 / 新建 / 重命名 / 删除',
+        disabled: streaming,
+        onPress: () => setSessionSheetVisible(true),
+      },
       {
         key: 'reading',
         label: '阅读外观',
@@ -1558,6 +1712,31 @@ export function ChatScreen() {
           )}
         </View>
 
+        {/* [2026-12-27] 本轮数值变更（变更值 + 理由）：与 PC 气泡展示一致 */}
+        {!isUser && !item.streaming && !item.failed && (item.stateChanges?.length ?? 0) > 0 && (
+          <View style={[styles.stateChangesWrap, { marginLeft: belowIndent }]}>
+            <RNText style={styles.stateChangesTitle}>本轮数值</RNText>
+            {item.stateChanges!.map(c => (
+              <View key={`${item.id}-sc-${c.key}`} style={styles.stateChangeRow}>
+                <RNText style={styles.stateChangeLabel}>{c.label}</RNText>
+                <RNText
+                  style={[
+                    styles.stateChangeDelta,
+                    { color: c.delta > 0 ? palette.primary : palette.error },
+                  ]}
+                >
+                  {c.delta > 0 ? `+${c.delta}` : String(c.delta)}
+                </RNText>
+                {!!c.reason && (
+                  <RNText style={styles.stateChangeReason} numberOfLines={2}>
+                    {c.reason}
+                  </RNText>
+                )}
+              </View>
+            ))}
+          </View>
+        )}
+
         {/* V3：辅助模式推荐选项（点击填入输入框，可编辑后发送；≥44dp 横向滚动） */}
         {!isUser && !item.streaming && !item.failed && (item.suggestedOptions?.length ?? 0) > 0 && (
           <ScrollView
@@ -1644,6 +1823,7 @@ export function ChatScreen() {
           initialNumToRender={8}
           removeClippedSubviews={Platform.OS === 'android'}
           onScroll={onListScroll}
+          onScrollBeginDrag={cancelForceBottom}
           scrollEventThrottle={16}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
@@ -1653,6 +1833,12 @@ export function ChatScreen() {
             // L7：缓存内容高度（Fabric 上 onScroll 的 contentSize.height 可能为 0，
             // 此处参数是可靠来源），保证 isNearBottomRef 的距离计算始终有据可依
             if (contentH > 0) lastContentHRef.current = contentH;
+            // [2026-12-20 v2.8.1] 强制回底窗口内：新批次内容渲染导致尺寸变化时立刻追补贴底
+            // （修复长列表点击"最新"需多次点击才能到底的问题）
+            if (Date.now() < forceBottomUntilRef.current) {
+              requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
+              return;
+            }
             // 仅流式输出期间自动跟随底部；静态浏览历史时任何
             // 内容尺寸变化（图片加载/windowing 重布局）都不再强制滚底
             if (streaming) scrollToBottom();
@@ -2264,6 +2450,16 @@ export function ChatScreen() {
         onOpenNarrative={() => setNarrativeSheetVisible(true)}
         onSnack={setSnack}
       />
+      {/* [2026-12-27] 对话多会话：切换 / 新建 / 重命名 / 删除（与桌面端同一份会话索引） */}
+      <SessionSheet
+        visible={sessionSheetVisible}
+        onDismiss={() => setSessionSheetVisible(false)}
+        baseUrl={baseUrl}
+        characterId={character.id}
+        streaming={streaming}
+        onChanged={handleSessionChanged}
+        onSnack={setSnack}
+      />
       <VersionHistorySheet
         visible={versionSheetVisible}
         onDismiss={() => setVersionSheetVisible(false)}
@@ -2530,6 +2726,25 @@ function createStyles(p: Palette, rp: ReadingPalette) {
       maxWidth: 280,
     },
     optionText: { color: rp.dialogue, fontSize: 14, lineHeight: 20 },
+
+    // [2026-12-27] 本轮数值变更（变更值 + 理由）
+    stateChangesWrap: {
+      marginTop: 6,
+      marginBottom: 4,
+      paddingVertical: 6,
+      paddingHorizontal: 8,
+      borderRadius: 8,
+      backgroundColor: rp.surface,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: rp.divider,
+      maxWidth: 320,
+      gap: 2,
+    },
+    stateChangesTitle: { color: rp.textSecondary, fontSize: 10, fontWeight: '700', letterSpacing: 0.5 },
+    stateChangeRow: { flexDirection: 'row', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' },
+    stateChangeLabel: { color: rp.dialogue, fontSize: 11, fontWeight: '700' },
+    stateChangeDelta: { fontSize: 11, fontWeight: '700' },
+    stateChangeReason: { color: rp.textSecondary, fontSize: 11, flexShrink: 1 },
 
     // [2026-10-22] 回到最新浮条（高度 ≥48dp，满足单手触控下限）
     jumpPill: {

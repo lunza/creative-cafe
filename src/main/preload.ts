@@ -507,13 +507,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   // 角色卡对话数据 API
   characterChat: {
-    getTestChat: (creativeId: string, characterCardId: string) => ipcRenderer.invoke('characterChat:getTestChat', creativeId, characterCardId),
+    getTestChat: (creativeId: string, characterCardId: string, sessionId?: string) => ipcRenderer.invoke('characterChat:getTestChat', creativeId, characterCardId, sessionId),
     // 【Spec: enhance-conversation-image-auditability / Task 7.2】
     // 第 5 个参数 sessionTraits（可选）：对话级临时特征覆盖，undefined 表示重置
-    saveTestChat: (creativeId: string, characterCardId: string, characterCardName: string, messages: any[], sessionTraits?: any[]) => ipcRenderer.invoke('characterChat:saveTestChat', creativeId, characterCardId, characterCardName, messages, sessionTraits),
-    deleteTestChat: (creativeId: string, characterCardId: string) => ipcRenderer.invoke('characterChat:deleteTestChat', creativeId, characterCardId),
+    // [2026-12-27] 第 6 个参数 dialogueSessionId（可选）：所属对话会话，缺省 = 默认会话
+    saveTestChat: (creativeId: string, characterCardId: string, characterCardName: string, messages: any[], sessionTraits?: any[], dialogueSessionId?: string) => ipcRenderer.invoke('characterChat:saveTestChat', creativeId, characterCardId, characterCardName, messages, sessionTraits, dialogueSessionId),
+    deleteTestChat: (creativeId: string, characterCardId: string, sessionId?: string) => ipcRenderer.invoke('characterChat:deleteTestChat', creativeId, characterCardId, sessionId),
     getAllTestChats: () => ipcRenderer.invoke('characterChat:getAllTestChats'),
     clearCache: () => ipcRenderer.invoke('characterChat:clearCache')
+  },
+  // [2026-12-27] 对话多会话管理：列表 / 新建 / 切换 / 重命名 / 删除（删除会级联清理聊天、状态、记忆）
+  dialogueSession: {
+    list: (creativeId: string, characterCardId: string) => ipcRenderer.invoke('dialogueSession:list', creativeId, characterCardId),
+    create: (creativeId: string, characterCardId: string, title?: string) => ipcRenderer.invoke('dialogueSession:create', creativeId, characterCardId, title),
+    activate: (creativeId: string, characterCardId: string, sessionId: string) => ipcRenderer.invoke('dialogueSession:activate', creativeId, characterCardId, sessionId),
+    rename: (creativeId: string, characterCardId: string, sessionId: string, title: string) => ipcRenderer.invoke('dialogueSession:rename', creativeId, characterCardId, sessionId, title),
+    delete: (creativeId: string, characterCardId: string, characterCardName: string, sessionId: string) => ipcRenderer.invoke('dialogueSession:delete', creativeId, characterCardId, characterCardName, sessionId)
   },
   // [2026-10-29] Spec: build-human-style-sample-calibration / Task 7
   // 人类表达基线 API（采集状态 / 样本分页 / 提示词预览 / 分析 / 人工验收 / 清除）

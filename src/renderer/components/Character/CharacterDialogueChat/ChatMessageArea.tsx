@@ -10,10 +10,11 @@
  *
  * 表情系统订阅（resolveExpressionImage / imageCache / loadExpressions）随气泡渲染一并迁入本组件。
  */
-import React, { useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useRef, useEffect, useCallback, useMemo, useState } from 'react';
 import { Tooltip, Button } from 'antd';
 import { SettingOutlined, CloseOutlined } from '@ant-design/icons';
 import ChatHeader from './ChatHeader';
+import DialogueSessionModal from './DialogueSessionModal';
 import ChatMessageBubble from './ChatMessageBubble';
 import ChatTypingIndicator from './ChatTypingIndicator';
 import ChatActionBar from './ChatActionBar';
@@ -65,6 +66,9 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
   isFullscreen, activeLayoutMode, imageGen, inputActions, exportActions,
 }) => {
   const { state, stateWithVersionInfo, selectedPersona, characterConfig } = chat;
+
+  // [2026-12-27] 对话多会话管理弹窗（会话数据与操作由对话 hook 提供）
+  const [sessionModalOpen, setSessionModalOpen] = useState(false);
 
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -295,6 +299,11 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
         isFavorite={isFavorite(characterInfo.characterCardId)}
         onToggleFavorite={handleToggleFavorite}
         onOpenExpressionManager={() => setExpressionManagerOpen(true)}
+        onOpenSessions={() => setSessionModalOpen(true)}
+        sessionTitle={
+          chat.dialogueSessions?.find(s => s.id === chat.activeDialogueSessionId)?.title
+          || `会话 ${(chat.dialogueSessions?.length ?? 0) || 1}`
+        }
       />
 
       <div
@@ -446,6 +455,18 @@ const ChatMessageArea: React.FC<ChatMessageAreaProps> = ({
 
       {/* 操作栏（整理横幅 + 输入框 + 快捷操作），必须在 chat-area flex 列内 */}
       <ChatActionBar chat={chat} characterInfo={characterInfo} inputActions={inputActions} exportActions={exportActions} />
+
+      {/* [2026-12-27] 对话多会话管理：切换 / 新建 / 重命名 / 删除 */}
+      <DialogueSessionModal
+        open={sessionModalOpen}
+        onClose={() => setSessionModalOpen(false)}
+        sessions={chat.dialogueSessions ?? []}
+        activeSessionId={chat.activeDialogueSessionId ?? ''}
+        onSwitch={async (id) => { await chat.switchDialogueSession(id); }}
+        onCreate={async () => { await chat.createNewDialogueSession(); }}
+        onRename={async (id, title) => { await chat.renameDialogueSessionById(id, title); }}
+        onDelete={async (id) => { await chat.deleteDialogueSessionById(id); }}
+      />
     </div>
   );
 };

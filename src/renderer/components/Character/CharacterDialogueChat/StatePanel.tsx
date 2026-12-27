@@ -19,9 +19,11 @@ import type { CharacterStateDef, RuntimeState, StateHistoryEntry } from '@shared
 // [2026-10-20] 状态变更事件：hooks 中任何状态落库路径（初始化/AI 更新/重置/回退）派发，本面板监听刷新
 import { CHARACTER_STATE_UPDATED_EVENT } from './CharacterDialogueChat.hooks';
 // [2026-12-18] B-01：会话标识与对话链路同源（角色卡 ID 哈希）
-import { deriveChatId } from '@shared/utils/chatIdentity';
+import { deriveSessionChatId, getActiveDialogueSessionId } from '@shared/utils/chatIdentity';
 // [2026-12-18] O-10：状态读写收敛到服务封装，不再裸调 window.electronAPI
 import { character as characterService, characterState as characterStateService } from '../../../services/characterChatService';
+// [2026-12-27] 多会话：订阅当前活动会话，切换后状态面板自动按新 chatId 重载
+import { useDialogueSessionStore } from '../../../stores/dialogueSessionStore';
 import './StatePanel.css';
 
 interface StatePanelProps {
@@ -63,7 +65,13 @@ const TrendSparkline: React.FC<{ history: StateHistoryEntry[]; key: string; min:
 };
 
 const StatePanel: React.FC<StatePanelProps> = ({ characterCardId, characterCardName }) => {
-  const chatId = useMemo(() => deriveChatId(characterCardId, characterCardName), [characterCardId, characterCardName]);
+  // [2026-12-27] 多会话：状态按「当前活动会话」隔离读取（会话切换时随 store 变化自动重载）
+  const activeSessionId = useDialogueSessionStore(s => s.byCard[characterCardId]?.activeSessionId)
+    ?? getActiveDialogueSessionId(characterCardId);
+  const chatId = useMemo(
+    () => deriveSessionChatId(characterCardId, characterCardName, activeSessionId),
+    [characterCardId, characterCardName, activeSessionId]
+  );
   const [defs, setDefs] = useState<CharacterStateDef[]>([]);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   const [loading, setLoading] = useState(true);

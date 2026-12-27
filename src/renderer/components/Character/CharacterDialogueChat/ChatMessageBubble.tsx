@@ -468,6 +468,28 @@ const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = ({
                 {isStreaming && isLastMessage && !isUser && (
                   <span className="chat-msg-cursor" />
                 )}
+                {/* [2026-12-27] 本轮数值变更：变更值 + 理由（随消息持久化，回看历史仍可见） */}
+                {!isUser && !isStreaming && message.stateChanges && message.stateChanges.length > 0 && (
+                  <div className="chat-msg-state-changes">
+                    <div className="chat-msg-state-changes-title">本轮数值</div>
+                    {message.stateChanges.map(c => (
+                      <div
+                        key={c.key}
+                        className="chat-msg-state-change-row"
+                        title={`${c.label}：${c.from} → ${c.to}`}
+                      >
+                        <span className="chat-msg-state-change-label">{c.label}</span>
+                        <span className={`chat-msg-state-change-delta ${c.delta > 0 ? 'is-up' : 'is-down'}`}>
+                          {c.delta > 0 ? `+${c.delta}` : String(c.delta)}
+                        </span>
+                        {!!c.reason && (
+                          <span className="chat-msg-state-change-reason">{c.reason}</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* 辅助模式：推荐选项渲染（Spec: add-assist-mode-options） */}
                 {!isUser && !isStreaming && message.suggestedOptions && message.suggestedOptions.length > 0 && (
                   <div className="suggested-options-container">

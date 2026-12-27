@@ -252,6 +252,92 @@ export function clearChat(baseUrl: string, characterId: string): Promise<void> {
   return apiPost(baseUrl, `/api/chats/${encodeURIComponent(characterId)}/clear`);
 }
 
+// ==================== [2026-12-27] 对话多会话（与桌面端共用同一份会话索引） ====================
+
+export interface DialogueSessionMetaView {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  preview: string;
+  /** 该会话对应的 chatId（状态 / 记忆 / 版本统一键，服务端派生） */
+  chatId: string;
+  /** 默认会话（承载存量数据，不可删除） */
+  isDefault: boolean;
+}
+
+export interface DialogueSessionList {
+  activeSessionId: string;
+  sessions: DialogueSessionMetaView[];
+}
+
+function sessionsPath(characterId: string): string {
+  return `/api/chats/${encodeURIComponent(characterId)}/sessions`;
+}
+
+export function fetchDialogueSessions(baseUrl: string, characterId: string): Promise<DialogueSessionList> {
+  return apiGet<DialogueSessionList & { success?: boolean }>(baseUrl, sessionsPath(characterId)).then(r => ({
+    activeSessionId: r.activeSessionId,
+    sessions: r.sessions || [],
+  }));
+}
+
+export function createDialogueSession(
+  baseUrl: string,
+  characterId: string,
+  title?: string
+): Promise<DialogueSessionList> {
+  return apiPost<DialogueSessionList & { success?: boolean }>(baseUrl, sessionsPath(characterId), title ? { title } : {}).then(r => ({
+    activeSessionId: r.activeSessionId,
+    sessions: r.sessions || [],
+  }));
+}
+
+export function activateDialogueSession(
+  baseUrl: string,
+  characterId: string,
+  sessionId: string
+): Promise<DialogueSessionList> {
+  return apiPost<DialogueSessionList & { success?: boolean }>(
+    baseUrl,
+    `${sessionsPath(characterId)}/${encodeURIComponent(sessionId)}/activate`
+  ).then(r => ({
+    activeSessionId: r.activeSessionId,
+    sessions: r.sessions || [],
+  }));
+}
+
+export function renameDialogueSession(
+  baseUrl: string,
+  characterId: string,
+  sessionId: string,
+  title: string
+): Promise<DialogueSessionList> {
+  return apiPost<DialogueSessionList & { success?: boolean }>(
+    baseUrl,
+    `${sessionsPath(characterId)}/${encodeURIComponent(sessionId)}/rename`,
+    { title }
+  ).then(r => ({
+    activeSessionId: r.activeSessionId,
+    sessions: r.sessions || [],
+  }));
+}
+
+export function deleteDialogueSession(
+  baseUrl: string,
+  characterId: string,
+  sessionId: string
+): Promise<DialogueSessionList> {
+  return apiDelete<DialogueSessionList & { success?: boolean }>(
+    baseUrl,
+    `${sessionsPath(characterId)}/${encodeURIComponent(sessionId)}`
+  ).then(r => ({
+    activeSessionId: r.activeSessionId,
+    sessions: r.sessions || [],
+  }));
+}
+
 /** 首轮初始化结果（[2026-12-19 v2.5.0] 对齐桌面端首轮流程） */
 export interface FirstRoundInitResult {
   success: boolean;
@@ -367,6 +453,34 @@ export function updateSessionConfig(
     `/api/chats/${encodeURIComponent(characterId)}/session-config`,
     patch
   ).then(r => r.config);
+}
+
+// ---- [2026-12-19 v2.8.0] AI 引擎列表（只读）与切换已有引擎（不可增删改） ----
+
+export interface AIEngineSummary {
+  id: string;
+  name: string;
+  modelName: string;
+  provider?: string;
+  isActive: boolean;
+}
+
+export interface AIEnginesResponse {
+  activeEngineId: string | null;
+  engines: AIEngineSummary[];
+}
+
+/** 获取电脑端已配置的 AI 引擎（只读；不含任何密钥） */
+export function fetchAIEngines(baseUrl: string): Promise<AIEnginesResponse> {
+  return apiGet<AIEnginesResponse>(baseUrl, '/api/engines');
+}
+
+/** 切换当前激活引擎：仅允许切换到已有引擎 id（不修改/新增/删除引擎配置） */
+export function switchActiveEngine(
+  baseUrl: string,
+  engineId: string
+): Promise<{ success: boolean; activeEngineId: string | null; engines: AIEngineSummary[] }> {
+  return apiPost(baseUrl, '/api/engines/active', { id: engineId });
 }
 
 export interface KnowledgeScope {

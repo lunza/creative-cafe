@@ -19,6 +19,7 @@
  *  4. 回落目标取 decayTarget，缺省为角色卡初始值 defaultValue。
  */
 import { clampStateValue, getScale } from './stageCalc';
+import { gateStageChange, resolveStageGate } from './stageGate';
 
 /** 衰减配置 */
 export interface DecayConfig {
@@ -50,6 +51,8 @@ export interface DecayStateDefLike {
   decayStep?: number;
   /** 回落目标值（缺省 defaultValue） */
   decayTarget?: number;
+  /** 阶段瓶颈阈值（0=关闭；缺省按阶段宽度一半自动） */
+  stageGate?: number;
 }
 
 /** 是否瞬时类状态（显式 decayStep 不参与判断） */
@@ -81,46 +84,71 @@ export function resolveDecayStep(
 /**
  * 应用一轮回落：未在本轮被 AI 调整的键，向 decayTarget/defaultValue 回归。
  *
+ * [2026-12-27] 引入统一「阶段瓶颈」：回落同样不能随便跨阶段，必须累计足够的变化量
+ * （每跨 1 阶需累计 gate 点）。未攒够时数值停在当前阶段边界，差额记入 pressures 下轮续算；
+ * 因此瞬时状态仍能稳步回落，但不会一轮跳好几阶。
+ *
  * @param values 当前各键数值
- * @param defs 状态定义列表（提供 defaultValue / decayStep / decayTarget）
+ * @param defs 状态定义列表（提供 defaultValue / decayStep / decayTarget / stageGate）
  * @param config 全局回落配置（可为 null/undefined，此时按状态类型自动判断）
  * @param updatedKeys 本轮 AI 明确调整过的键（这些键不回落）
- * @returns { values: 回落后的数值映射; decayedKeys: 发生回落的键列表 }
+ * @param pressures 各键已累计但尚未破门的回落压力（上一轮 applyStateDecay 的产物）
+ * @returns { values, decayedKeys, pressures }
  */
 export function applyStateDecay(
   values: Record<string, number>,
   defs: DecayStateDefLike[],
   config: DecayConfig | null | undefined,
   updatedKeys?: Iterable<string>,
-): { values: Record<string, number>; decayedKeys: string[] } {
+  pressures?: Record<string, number> | null,
+): { values: Record<string, number>; decayedKeys: string[]; pressures: Record<string, number> } {
   const next: Record<string, number> = { ...values };
   const decayedKeys: string[] = [];
   const skip = new Set<string>(updatedKeys ?? []);
+  const nextPressures: Record<string, number> = {};
   for (const def of defs ?? []) {
     const key = def?.key;
-    if (!key || skip.has(key)) continue;
+    if (!key) continue;
+    const prevPressure = typeof pressures?.[key] === 'number' && Number.isFinite(pressures[key])
+      ? (pressures[key] as number)
+      : 0;
+    if (skip.has(key)) {
+      // 本轮 AI 已明确调整该键：回落不生效，累计压力作废
+      if (prevPressure !== 0) nextPressures[key] = 0;
+      continue;
+    }
     const cur = next[key];
     if (!Number.isFinite(cur)) continue;
 
     const step = resolveDecayStep(def, config);
-    if (step <= 0) continue;
+    if (step <= 0) {
+      if (prevPressure !== 0) nextPressures[key] = 0;
+      continue;
+    }
 
     const target = typeof def.decayTarget === 'number' && Number.isFinite(def.decayTarget)
       ? def.decayTarget
       : def.defaultValue;
     if (!Number.isFinite(target)) continue;
-    const clampedTarget = clampStateValue(target, getScale(def));
+    const scale = getScale(def);
+    const clampedTarget = clampStateValue(target, scale);
     if (cur === clampedTarget) continue;
 
     const dir = cur > clampedTarget ? -1 : 1;
-    const newValue = clampStateValue(
-      cur + dir * Math.min(step, Math.abs(cur - clampedTarget)),
-      getScale(def)
-    );
-    if (newValue !== cur) {
-      next[key] = newValue;
+    const desired = clampStateValue(cur + dir * Math.min(step, Math.abs(cur - clampedTarget)), scale);
+    const gated = gateStageChange({
+      from: cur,
+      to: desired,
+      scale,
+      gate: resolveStageGate(def, scale),
+      carry: prevPressure,
+      accumulate: true,
+    });
+    if (gated.value !== cur) {
+      next[key] = gated.value;
       decayedKeys.push(key);
     }
+    if (gated.carry !== 0) nextPressures[key] = gated.carry;
   }
-  return { values: next, decayedKeys };
+  return { values: next, decayedKeys, pressures: nextPressures };
 }

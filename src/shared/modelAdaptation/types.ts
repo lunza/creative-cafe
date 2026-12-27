@@ -148,8 +148,6 @@ export interface TurnContextContext {
   stateBehavior?: string;
   /** 状态更新指令（静态，仅随状态定义变化） */
   stateUpdateInstruction?: string;
-  /** 跨阶段触发的世界书（动态） */
-  triggeredWorldbookPrompt?: string;
   knowledgeItems?: ContextVectorItem[];
   chatHistoryItems?: HistoryRetrievalItem[];
   memoryContextText?: string;

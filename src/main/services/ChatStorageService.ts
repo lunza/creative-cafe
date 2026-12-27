@@ -2,8 +2,10 @@ import fs from 'fs/promises';
 import path from 'path';
 import { getUserDataPath } from '../utils/appPath';
 import type { CharacterTraitItem } from '../../shared/types/characterTrait.types';
+import type { StateChangeRecord } from '../../shared/characterState/types';
 // [2026-12-18] B-01：会话文件名由 (creativeId, characterCardId) 稳定哈希派生，避免同名/长名角色串档
-import { deriveChatFileKey } from '../../shared/utils/chatIdentity';
+// [2026-12-27] 多会话：文件名再追加会话后缀，默认会话沿用旧文件名（存量数据零迁移）
+import { deriveSessionChatFileKey, DEFAULT_DIALOGUE_SESSION, sanitizeDialogueSessionId, isCurrentChatFileName } from '../../shared/utils/chatIdentity';
 
 interface ChatMessage {
   id: string;
@@ -21,6 +23,8 @@ interface ChatMessage {
     segmentIndex?: number;
     segmentTotal?: number;
   };
+  /** [2026-12-27] 本轮数值变更记录（变更值 + 理由），气泡展示用，随消息持久化 */
+  stateChanges?: StateChangeRecord[];
 }
 
 interface ChatData {
@@ -44,6 +48,11 @@ interface TestChatData extends ChatData {
    *   updateSessionTrait / addSessionTrait / removeSessionTrait 维护
    */
   sessionTraits?: CharacterTraitItem[];
+  /**
+   * [2026-12-27] 所属对话会话标识（缺省 = 默认会话，兼容存量聊天文件）。
+   * 会话标识仅影响聊天文件名与 chatId 后缀，不影响消息结构。
+   */
+  dialogueSessionId?: string;
 }
 
 interface CacheEntry {
@@ -88,7 +97,9 @@ class ChatStorageService {
   }
 
   private isCurrentChatFileName(fileName: string): boolean {
-    return /^cf_[0-9a-f]{16}\.json$/.test(fileName);
+    // [2026-12-27 重点修复] 统一走 chatIdentity.isCurrentChatFileName（含 `_<sessionId>` 后缀），
+    // 否则多会话聊天文件会被 migrateLegacyChatFiles 当成旧文件删除/覆盖（历史丢失 + 反复要求选开局人设）
+    return isCurrentChatFileName(fileName);
   }
 
   /**
@@ -115,7 +126,12 @@ class ChatStorageService {
         if (!data || typeof data !== 'object' || typeof data.characterCardId !== 'string' || typeof data.creativeId !== 'string') {
           continue;
         }
-        const targetPath = this.getChatFilePath(data.creativeId, data.characterCardId, data.characterCardName || '');
+        // [2026-12-27 双保险] 只要文件明确属于某个非默认会话，就绝不参与旧文件迁移：
+        // 迁移只处理「多会话改造之前的无 sessionId 存量文件」，避免任何情况下误删/覆盖会话数据。
+        if (data.dialogueSessionId && sanitizeDialogueSessionId(data.dialogueSessionId) !== DEFAULT_DIALOGUE_SESSION) {
+          continue;
+        }
+        const targetPath = this.getChatFilePath(data.creativeId, data.characterCardId);
         if (targetPath === legacyPath) continue;
         let legacyUpdatedAt = Number(data.updatedAt) || 0;
         let targetUpdatedAt = -1;
@@ -126,7 +142,11 @@ class ChatStorageService {
         } catch {
           /* 目标不存在或损坏 → 直接以旧文件迁移 */
         }
-        if (targetUpdatedAt >= 0 && targetUpdatedAt < legacyUpdatedAt) {
+        if (targetUpdatedAt < 0) {
+          // [2026-12-27 重点修复] 目标不存在 → 直接改名为当前格式（保留数据）。
+          // 旧实现落到 else 分支把旧文件 unlink 掉，注释虽写「直接以旧文件迁移」，实际是删数据。
+          await fs.rename(legacyPath, targetPath);
+        } else if (targetUpdatedAt < legacyUpdatedAt) {
           // 旧文件更新：用旧文件替换目标
           await fs.unlink(targetPath).catch(() => undefined);
           await fs.rename(legacyPath, targetPath);
@@ -141,9 +161,9 @@ class ChatStorageService {
     }
   }
 
-  /** 聊天文件名：由创意 ID + 角色卡 ID 派生（与角色显示名无关，杜绝重名 / 长名截断碰撞） */
-  private getChatFilePath(creativeId: string, characterCardId: string, _characterCardName?: string): string {
-    const fileName = `${deriveChatFileKey(creativeId, characterCardId)}.json`;
+  /** 聊天文件名：由创意 ID + 角色卡 ID + 会话标识派生（默认会话沿用旧文件名） */
+  private getChatFilePath(creativeId: string, characterCardId: string, sessionId?: string): string {
+    const fileName = `${deriveSessionChatFileKey(creativeId, characterCardId, sessionId)}.json`;
     return path.join(this.baseDir, fileName);
   }
 
@@ -173,18 +193,34 @@ class ChatStorageService {
     console.log('[ChatStorage] Cache cleared');
   }
 
-  async getTestChat(creativeId: string, characterCardId: string): Promise<TestChatData | null> {
+  async getTestChat(creativeId: string, characterCardId: string, sessionId?: string): Promise<TestChatData | null> {
     await this.initDirectories();
 
-
-    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId);
+    const sid = sanitizeDialogueSessionId(sessionId);
+    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId, sid);
     const cached = this.getFromCache(cacheKey);
     if (cached) {
       return cached;
     }
 
+    // 1) 优先按会话直接读目标文件（多会话下不会误读其它会话）
     try {
-      // First try to find by scanning directory for matching file
+      const directPath = this.getChatFilePath(creativeId, characterCardId, sid);
+      const raw = await fs.readFile(directPath, 'utf8');
+      const chatData = JSON.parse(raw);
+      if (chatData && typeof chatData === 'object') {
+        if (Array.isArray(chatData.sessionTraits)) {
+          chatData.sessionTraits = chatData.sessionTraits.map((t: any) => ({ ...t }));
+        }
+        this.setCache(cacheKey, chatData);
+        return chatData as TestChatData;
+      }
+    } catch {
+      /* 文件不存在或损坏 → 走扫描兜底 */
+    }
+
+    try {
+      // 2) 扫描兜底：兼容存量文件（无 dialogueSessionId，视为默认会话）
       const files = await fs.readdir(this.baseDir);
 
       for (const file of files) {
@@ -193,7 +229,8 @@ class ChatStorageService {
         try {
           const data = await fs.readFile(filePathFull, 'utf8');
           const chatData = JSON.parse(data);
-          if (chatData.creativeId === creativeId && chatData.characterCardId === characterCardId) {
+          const fileSession = sanitizeDialogueSessionId(chatData?.dialogueSessionId ?? DEFAULT_DIALOGUE_SESSION);
+          if (chatData.creativeId === creativeId && chatData.characterCardId === characterCardId && fileSession === sid) {
             // 【Spec: enhance-conversation-image-auditability / Task 7.8】
             // 安全映射 sessionTraits：每个 trait 浅拷贝为新对象，避免跨 IPC 边界共享引用
             // 导致后续编辑污染缓存或 characterTraitStore state。
@@ -214,7 +251,7 @@ class ChatStorageService {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return null;
       }
-      console.error('[ChatStorage] Failed to read chat:', { creativeId, characterCardId, error });
+      console.error('[ChatStorage] Failed to read chat:', { creativeId, characterCardId, sid, error });
       return null;
     }
   }
@@ -223,13 +260,16 @@ class ChatStorageService {
     await this.initDirectories();
 
     
-    const { creativeId, characterCardId, characterCardName } = data;
-    const filePath = this.getChatFilePath(creativeId, characterCardId, characterCardName);
-    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId);
+    const { creativeId, characterCardId, characterCardName, dialogueSessionId } = data;
+    const sid = sanitizeDialogueSessionId(dialogueSessionId);
+    const filePath = this.getChatFilePath(creativeId, characterCardId, sid);
+    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId, sid);
 
     try {
-      await fs.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
-      // 清理同一会话的其它残留文件（旧命名 / 重复文件），保证目录中每个会话只有一份
+      const payload: TestChatData = { ...data, dialogueSessionId: sid };
+      await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      // 清理同一会话的其它残留文件（旧命名 / 重复文件），保证目录中每个会话只有一份。
+      // ⚠️ 多会话：必须按「同一会话」过滤，绝不能删掉同角色卡的其他会话文件。
       try {
         const targetName = path.basename(filePath);
         const files = await fs.readdir(this.baseDir);
@@ -239,7 +279,12 @@ class ChatStorageService {
           try {
             const raw = await fs.readFile(otherPath, 'utf8');
             const other = JSON.parse(raw);
-            if (other?.creativeId === creativeId && other?.characterCardId === characterCardId) {
+            const otherSession = sanitizeDialogueSessionId(other?.dialogueSessionId ?? DEFAULT_DIALOGUE_SESSION);
+            if (
+              other?.creativeId === creativeId &&
+              other?.characterCardId === characterCardId &&
+              otherSession === sid
+            ) {
               await fs.unlink(otherPath);
             }
           } catch {
@@ -247,20 +292,20 @@ class ChatStorageService {
           }
         }
       } catch { /* 清理失败不影响本次保存 */ }
-      this.setCache(cacheKey, data);
-      console.log('[ChatStorage] Chat saved:', { creativeId, characterCardId, characterCardName, fileName: path.basename(filePath) });
-      return data;
+      this.setCache(cacheKey, payload);
+      console.log('[ChatStorage] Chat saved:', { creativeId, characterCardId, characterCardName, sessionId: sid, fileName: path.basename(filePath) });
+      return payload;
     } catch (error) {
-      console.error('[ChatStorage] Failed to save chat:', { creativeId, characterCardId, error });
+      console.error('[ChatStorage] Failed to save chat:', { creativeId, characterCardId, sid, error });
       throw error;
     }
   }
 
-  async deleteTestChat(creativeId: string, characterCardId: string): Promise<boolean> {
+  async deleteTestChat(creativeId: string, characterCardId: string, sessionId?: string): Promise<boolean> {
     await this.initDirectories();
 
-    
-    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId);
+    const sid = sanitizeDialogueSessionId(sessionId);
+    const cacheKey = this.getCacheKey('chat', creativeId, characterCardId, sid);
 
     try {
       const files = await fs.readdir(this.baseDir);
@@ -271,11 +316,12 @@ class ChatStorageService {
         try {
           const data = await fs.readFile(filePath, 'utf8');
           const chatData = JSON.parse(data);
-          if (chatData.creativeId === creativeId && chatData.characterCardId === characterCardId) {
+          const fileSession = sanitizeDialogueSessionId(chatData?.dialogueSessionId ?? DEFAULT_DIALOGUE_SESSION);
+          if (chatData.creativeId === creativeId && chatData.characterCardId === characterCardId && fileSession === sid) {
             // 同一会话理论上只剩一份文件；仍循环清理全部匹配项，避免旧格式残留
             await fs.unlink(filePath);
             deleted = true;
-            console.log('[ChatStorage] Chat deleted:', { creativeId, characterCardId, fileName: file });
+            console.log('[ChatStorage] Chat deleted:', { creativeId, characterCardId, sessionId: sid, fileName: file });
           }
         } catch {
           continue;

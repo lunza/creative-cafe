@@ -21,7 +21,7 @@
 
 import path from 'path';
 import { characterService } from '../characterService';
-import { chatStorageService } from '../ChatStorageService';
+import { getActiveTestChat, saveActiveTestChat } from './activeSessionChat';
 import { getStorageService } from '../storageService';
 import { sdGenerationService, type SDGenerationOptions } from '../sdGenerationService';
 import { assetService } from '../assetService';
@@ -334,7 +334,7 @@ async function generateConversationImageInner(
   regenerate: boolean,
 ): Promise<ImageGenResult> {
   // ---- 1. 定位父消息（读存储，与桌面端同一会话数据） ----
-  const savedChat = await chatStorageService.getTestChat(characterFilePath, characterFilePath);
+  const savedChat = await getActiveTestChat(characterFilePath);
   let messages: LanChatMessage[] = Array.isArray(savedChat?.messages)
     ? (savedChat!.messages as LanChatMessage[])
     : [];
@@ -566,7 +566,7 @@ async function persistImageAttachmentUnlocked(
   messageId: string,
   imageAttachment: ImageAttachment,
 ): Promise<void> {
-  const saved = await chatStorageService.getTestChat(characterFilePath, characterFilePath);
+  const saved = await getActiveTestChat(characterFilePath);
   const messages: LanChatMessage[] = Array.isArray(saved?.messages)
     ? (saved!.messages as LanChatMessage[])
     : [];
@@ -602,7 +602,7 @@ async function persistImageAttachmentUnlocked(
   }
 
   const now = Date.now();
-  await chatStorageService.saveTestChat({
+  await saveActiveTestChat({
     id: saved?.id || `test-chat-${now}`,
     creativeId: characterFilePath,
     characterCardId: characterFilePath,

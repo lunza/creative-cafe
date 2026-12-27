@@ -67,11 +67,6 @@ export function parseInitialValueResults(raw: string, defs: CharacterStateDef[])
   }
 }
 
-/** 兼容入口：只取初始值（忽略理由） */
-export function parseInitialValues(raw: string, defs: CharacterStateDef[]): Record<string, number> | null {
-  return parseInitialValueResults(raw, defs)?.values ?? null;
-}
-
 /**
  * 构造「AI 定义角色初始值」的 system/user 提示词。
  * 提示词内容与状态配置面板完全一致——两处调用必须同一方法。

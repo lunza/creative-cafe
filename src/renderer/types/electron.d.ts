@@ -25,6 +25,7 @@ import type {
   GroupChatSession,
 } from '../../shared/types/groupChat.types';
 import type { AIEngineCapabilities, AppSetting } from './setting';
+import type { DialogueSessionList } from '../../shared/types/dialogueSession.types';
 import type { SettingLoadResult, SettingSaveResult, SettingPathResult } from '../../shared/types/setting.types';
 import type { AgentModeStatus, AgentModeOverride, AgentConfig } from '../../shared/types/agent-center.types';
 import type { CharacterTraitManifestV2, CategorizedTrait, GlobalTraitCategoryDictionary, TraitCategory } from '../../shared/types/characterTrait.types';
@@ -608,7 +609,8 @@ interface ElectronAPI {
   };
   // 角色卡对话数据 API
   characterChat: {
-    getTestChat: (creativeId: string, characterCardId: string) => Promise<any>;
+    /** [2026-12-27] sessionId 缺省 = 默认会话（兼容存量数据） */
+    getTestChat: (creativeId: string, characterCardId: string, sessionId?: string) => Promise<any>;
     /**
      * 保存角色卡测试对话。
      *
@@ -619,10 +621,22 @@ interface ElectronAPI {
      *   - 省略 → 等价于 undefined（重置语义）
      * sessionTraits 不写入角色卡 traits.json manifest，仅随对话持久化。
      */
-    saveTestChat: (creativeId: string, characterCardId: string, characterCardName: string, messages: any[], sessionTraits?: any[]) => Promise<any>;
-    deleteTestChat: (creativeId: string, characterCardId: string) => Promise<boolean>;
+    saveTestChat: (creativeId: string, characterCardId: string, characterCardName: string, messages: any[], sessionTraits?: any[], dialogueSessionId?: string) => Promise<any>;
+    deleteTestChat: (creativeId: string, characterCardId: string, sessionId?: string) => Promise<boolean>;
     getAllTestChats: () => Promise<any[]>;
     clearCache: () => Promise<{ success: boolean }>;
+  };
+  /**
+   * [2026-12-27] 对话多会话管理。
+   * 会话标识只追加到 chatId / 聊天文件名后缀，角色状态、叙事记忆、状态版本天然按会话隔离；
+   * `delete` 会级联清理该会话的聊天记录、角色状态、状态版本与叙事记忆。
+   */
+  dialogueSession: {
+    list: (creativeId: string, characterCardId: string) => Promise<DialogueSessionList>;
+    create: (creativeId: string, characterCardId: string, title?: string) => Promise<DialogueSessionList>;
+    activate: (creativeId: string, characterCardId: string, sessionId: string) => Promise<DialogueSessionList>;
+    rename: (creativeId: string, characterCardId: string, sessionId: string, title: string) => Promise<DialogueSessionList>;
+    delete: (creativeId: string, characterCardId: string, characterCardName: string, sessionId: string) => Promise<DialogueSessionList>;
   };
   // [2026-10-29] Spec: build-human-style-sample-calibration / Task 7
   // 人类表达基线 API：采集状态 / 样本分页 / 提示词预览 / 分析 / 人工验收 / 清除

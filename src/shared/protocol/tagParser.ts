@@ -31,6 +31,13 @@ const EXPRESSION_PATTERNS: Array<{ regex: RegExp; name: string }> = [
   { regex: /<<<[A-Z_]{4,}>>>\s*([a-z_][a-z0-9_]*)\s*$/i, name: 'text-marker-generic-unclosed' },
   { regex: /<expression>\s*([a-z_][a-z0-9_]*)\s*<\/expression>/i, name: 'plain-tag' },
   { regex: /<expression>\s*([a-z_][a-z0-9_]*)\s*$/i, name: 'plain-tag-unclosed' },
+  // [2026-12-20 v2.8.1] 模型偶发输出 JSON 表情负载（<<<EXPRESSION>>>{"face":...}）或被截断的未闭合块：
+  // 不再要求负载必须是 `情绪键名`，一律整体剥离（无法解析情绪时 emotion 保持 null）。
+  { regex: /<<<EXPRESSION>>>[\s\S]*?<<<END_EXPRESSION>>>/i, name: 'text-marker-any-payload' },
+  { regex: /<<<EXPRESSION>>>[\s\S]*<<<[^>]*EXPR[^>]*>>>/i, name: 'text-marker-any-payload-malformed-end' },
+  { regex: /<<<EXPRESSION>>>[\s\S]*$/i, name: 'text-marker-any-payload-unclosed' },
+  { regex: /<expression>[\s\S]*<\/expression>/i, name: 'plain-tag-any-payload' },
+  { regex: /<expression>[\s\S]*$/i, name: 'plain-tag-any-payload-unclosed' },
 ];
 
 export function parseExpressionTag(content: string): ParseExpressionResult {
@@ -41,7 +48,8 @@ export function parseExpressionTag(content: string): ParseExpressionResult {
     pattern.regex.lastIndex = 0;
     const m = content.match(pattern.regex);
     if (m) {
-      const emotion = m[1].toLowerCase();
+      // [2026-12-20 v2.8.1] 任意负载兜底规则没有捕获组（JSON/残缺块），情绪保持 null 而不是抛错
+      const emotion = m[1] ? m[1].toLowerCase() : null;
       let cleanedContent = content.replace(m[0], '').trim();
       // 跨标签污染守卫：仅在无其它 <<<TAG>>> 结构残留时清理尾部括号碎片
       if (!/<<<[A-Z_][A-Z_]*>/.test(cleanedContent)) {

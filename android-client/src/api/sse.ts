@@ -28,6 +28,8 @@ export interface SendMessageHandlers {
     timestamp: number;
     /** [2026-12-19] 思考过程全文（服务端 done 事件附带；独立 reasoning_content 通道如 DeepSeek 走这里，fold 模式用于完成态折叠块） */
     reasoning?: string;
+    /** [2026-12-27] 本轮数值变更（变更值 + 理由），完成态直接展示在气泡上 */
+    stateChanges?: Array<{ key: string; label: string; from: number; to: number; delta: number; reason?: string }>;
   }) => void;
   onError: (err: { code: string; message: string }) => void;
 }
@@ -190,6 +192,8 @@ export function selfDriveStream(
     segmentIndex?: number;
     segmentTotal?: number;
     fromStoryTime?: string;
+    /** [2026-12-20 v2.8.3] 原地重新生成指定自驱消息（仅替换该条，不卷回前置消息） */
+    replaceMessageId?: string;
   },
   handlers: SendMessageHandlers
 ): StreamHandle {

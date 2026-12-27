@@ -788,6 +788,16 @@ export interface GroupChatGeneratedStateDef {
   max?: number;
   /** 完整 20 阶段（来自角色卡时原样保留；AI 扩展状态缺省，由系统生成通用阶段） */
   stages?: Array<{ index: number; anchorValue: number; name: string; behavior: string }>;
+  /** [2026-12-23] 数值增减条件（角色卡状态配置，AI 扩展状态可缺省） */
+  adjustRule?: string;
+  /** [2026-12-24] 增减条件的条件变更（阈值/变故后规则变化甚至反转） */
+  adjustRuleVariants?: Array<{ condition: string; rule: string }>;
+  /** [2026-12-27] 阶段瓶颈（跨 1 阶所需最小单轮变化量；0=关闭；缺省自动） */
+  stageGate?: number;
+  /** [2026-12-07] 自然回落步长（0=不回落；缺省按类型自动） */
+  decayStep?: number;
+  /** [2026-12-07] 自然回落目标值（缺省 defaultValue） */
+  decayTarget?: number;
   /** 来源：card = 沿用角色卡；ai = 跑团扩展 */
   source?: 'card' | 'ai';
   /** 人工审核：取消勾选后创建会话时剔除该状态 */

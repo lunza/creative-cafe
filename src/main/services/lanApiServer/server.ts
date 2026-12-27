@@ -21,7 +21,12 @@ import { characterService } from '../characterService';
 import { characterFavoritesService } from '../characterFavoritesService';
 import { expressionService } from '../expressionService';
 import { chatStorageService } from '../ChatStorageService';
-import { deriveChatId } from '../../../shared/utils/chatIdentity';
+import { deriveSessionChatId, DEFAULT_DIALOGUE_SESSION, sanitizeDialogueSessionId } from '../../../shared/utils/chatIdentity';
+import {
+  getActiveTestChat,
+  saveActiveTestChat,
+} from './activeSessionChat';
+import { getDialogueSessionService } from '../dialogueSessionService';
 import { getStorageService } from '../storageService';
 import { runDialogueTurn } from './dialogue';
 import { initFirstRound } from './firstRound';
@@ -32,6 +37,8 @@ import {
   generateUserReply,
   polishInput,
   exportChatContent,
+  listAIEngines,
+  setActiveAIEngine,
 } from './extras';
 import {
   getChatTokenUsage,
@@ -287,7 +294,7 @@ async function handleGetChatHistory(res: http.ServerResponse, characterId: strin
     sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
     return;
   }
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const messages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
 
   // [2026-12-19 v2.5.0] 对齐桌面端首轮流程：空对话不再临时合成 first_mes 问候，
@@ -323,7 +330,7 @@ async function handleGetChatSummary(res: http.ServerResponse, characterId: strin
     sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
     return;
   }
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const messages = Array.isArray(saved?.messages) ? saved!.messages : [];
   let lastAssistant = '';
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -349,10 +356,16 @@ async function handleClearChat(res: http.ServerResponse, characterId: string): P
 
   // [2026-12-07] 清空对话需同步清空对话范围记忆（用户报障：记忆表格没有跟随清空）。
   // [2026-12-18] B-01：chatId 与桌面端同源 —— 由角色卡 id（filePath）派生，不再依赖角色显示名。
-  const savedChat = await chatStorageService.getTestChat(filePath, filePath);
-  const chatId = deriveChatId(savedChat?.characterCardId || filePath, savedChat?.characterCardName);
+  // [2026-12-27] 多会话：清空/回滚/记忆预览均作用于「当前活动会话」
+  const activeSessionId = await getDialogueSessionService().getActiveSessionId('', filePath);
+  const savedChat = await chatStorageService.getTestChat(filePath, filePath, activeSessionId);
+  const chatId = deriveSessionChatId(
+    savedChat?.characterCardId || filePath,
+    savedChat?.characterCardName,
+    activeSessionId
+  );
 
-  await chatStorageService.deleteTestChat(filePath, filePath);
+  await chatStorageService.deleteTestChat(filePath, filePath, activeSessionId);
 
   let memoryCleared: { narrativeCleared: boolean; errors: string[] } | null = null;
   try {
@@ -382,6 +395,157 @@ async function handleClearChat(res: http.ServerResponse, characterId: string): P
     needsFirstRoundInit: true,
     ...(memoryCleared ? { memoryCleared } : {}),
   });
+}
+
+// ==================== [2026-12-27] 对话多会话（移动端，与桌面端共用同一份会话索引） ====================
+
+/**
+ * 会话列表视图：补 isDefault 标记，客户端据此禁用默认会话的删除按钮
+ * （默认会话承载存量数据，桌面端同样禁止删除）。
+ */
+async function buildDialogueSessionPayload(characterFilePath: string): Promise<{
+  activeSessionId: string;
+  sessions: Array<Record<string, unknown>>;
+}> {
+  const list = await getDialogueSessionService().list('', characterFilePath);
+  return {
+    activeSessionId: list.activeSessionId,
+    sessions: list.sessions.map(s => ({
+      ...s,
+      isDefault: s.id === DEFAULT_DIALOGUE_SESSION,
+    })),
+  };
+}
+
+/** GET /api/chats/:id/sessions */
+async function handleListDialogueSessions(res: http.ServerResponse, characterId: string): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  const payload = await buildDialogueSessionPayload(filePath);
+  sendJson(res, 200, { success: true, ...payload });
+}
+
+/** POST /api/chats/:id/sessions（新建并切换为活动会话） */
+async function handleCreateDialogueSession(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    /* 空 body 按默认标题处理 */
+  }
+  const title = typeof body?.title === 'string' ? body.title : undefined;
+  await getDialogueSessionService().create('', filePath, title);
+  const payload = await buildDialogueSessionPayload(filePath);
+  console.log(`[LanApi] 新建对话会话: character=${characterId}, active=${payload.activeSessionId}`);
+  sendJson(res, 200, { success: true, ...payload });
+}
+
+/** POST /api/chats/:id/sessions/:sessionId/activate */
+async function handleActivateDialogueSession(
+  res: http.ServerResponse,
+  characterId: string,
+  sessionId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  const sid = sanitizeDialogueSessionId(sessionId);
+  const payload = await buildDialogueSessionPayload(filePath);
+  if (!payload.sessions.some(s => s.id === sid)) {
+    sendError(res, 404, { code: 'SESSION_NOT_FOUND', message: '会话不存在' });
+    return;
+  }
+  await getDialogueSessionService().activate('', filePath, sid);
+  console.log(`[LanApi] 切换对话会话: character=${characterId}, session=${sid}`);
+  sendJson(res, 200, { success: true, ...(await buildDialogueSessionPayload(filePath)) });
+}
+
+/** POST /api/chats/:id/sessions/:sessionId/rename */
+async function handleRenameDialogueSession(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  characterId: string,
+  sessionId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  let body: any = {};
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+    return;
+  }
+  const title = typeof body?.title === 'string' ? body.title.trim() : '';
+  if (!title) {
+    sendError(res, 400, { code: 'BAD_REQUEST', message: '会话标题不能为空' });
+    return;
+  }
+  await getDialogueSessionService().rename('', filePath, sessionId, title);
+  sendJson(res, 200, { success: true, ...(await buildDialogueSessionPayload(filePath)) });
+}
+
+/**
+ * DELETE /api/chats/:id/sessions/:sessionId
+ *
+ * 级联清理该会话的聊天记录 / 角色状态 / 状态版本 / 叙事记忆，
+ * 与桌面端 IPC `dialogueSession:delete` 行为保持一致；默认会话不可删除。
+ */
+async function handleDeleteDialogueSession(
+  res: http.ServerResponse,
+  characterId: string,
+  sessionId: string
+): Promise<void> {
+  const filePath = await resolveCharacterPath(characterId);
+  if (!filePath) {
+    sendError(res, 404, { code: 'CHARACTER_NOT_FOUND', message: '角色卡不存在' });
+    return;
+  }
+  const sid = sanitizeDialogueSessionId(sessionId);
+  if (sid === DEFAULT_DIALOGUE_SESSION) {
+    sendError(res, 400, { code: 'CANNOT_DELETE_DEFAULT', message: '默认会话不可删除' });
+    return;
+  }
+  const saved = await chatStorageService.getTestChat(filePath, filePath, sid);
+  let charName = String(saved?.characterCardName || '').trim();
+  if (!charName) {
+    const card = await characterService.readCharacter(filePath);
+    charName = String(card?.data?.name || path.basename(filePath, path.extname(filePath)));
+  }
+  const chatId = deriveSessionChatId(filePath, charName, sid);
+
+  await chatStorageService.deleteTestChat(filePath, filePath, sid);
+  try {
+    await getCharacterStateService().delete(chatId);
+  } catch (error) {
+    console.warn('[LanApi] 删除会话角色状态失败（忽略）:', error);
+  }
+  try {
+    clearConversationMemory(chatId);
+  } catch (error) {
+    console.warn('[LanApi] 删除会话叙事记忆失败（忽略）:', error);
+  }
+  await getDialogueSessionService().remove('', filePath, sid);
+
+  console.log(`[LanApi] 删除对话会话: character=${characterId}, session=${sid}, chatId=${chatId}`);
+  sendJson(res, 200, { success: true, ...(await buildDialogueSessionPayload(filePath)) });
 }
 
 /**
@@ -422,6 +586,40 @@ async function handleFirstRoundInit(
 }
 
 // ==================== [2026-12-19 v2.6.0] 移动端对话模式对齐桌面端：状态 / 代写 / 润色 / 导出 ====================
+
+// ==================== [2026-12-19 v2.8.0] AI 引擎列表（只读）与切换已有引擎 ====================
+
+function handleGetEngines(res: http.ServerResponse): void {
+  try {
+    sendJson(res, 200, listAIEngines());
+  } catch (error) {
+    sendError(res, 500, { code: 'ENGINES_READ_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function handleSwitchActiveEngine(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  let body: any;
+  try {
+    body = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch {
+    sendError(res, 400, { code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' });
+    return;
+  }
+  try {
+    const result = await setActiveAIEngine(String(body?.id || ''));
+    if (!result.ok) {
+      sendError(res, result.message.includes('不存在') ? 404 : 400, {
+        code: 'ENGINE_SWITCH_FAILED',
+        message: result.message,
+      });
+      return;
+    }
+    console.log(`[LanApi] 切换激活 AI 引擎: activeEngineId=${result.activeEngineId}`);
+    sendJson(res, 200, { success: true, activeEngineId: result.activeEngineId, engines: result.engines });
+  } catch (error) {
+    sendError(res, 500, { code: 'ENGINE_SWITCH_FAILED', message: error instanceof Error ? error.message : String(error) });
+  }
+}
 
 async function handleGetState(res: http.ServerResponse, characterId: string): Promise<void> {
   const filePath = await resolveCharacterPath(characterId);
@@ -540,7 +738,7 @@ async function handleContinueChat(
   try {
     body = JSON.parse((await readRequestBody(req)) || '{}');
   } catch { /* 空 body 按默认处理 */ }
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const messages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
   const requestedId = typeof body?.messageId === 'string' ? body.messageId : '';
   const target = requestedId
@@ -606,6 +804,10 @@ async function handleSelfDrive(
   const segmentIndex = segmentTotal > 1
     ? Math.max(1, Math.min(segmentTotal, Number.isFinite(segIndexRaw) ? segIndexRaw : 1))
     : undefined;
+  // [2026-12-20 v2.8.3] 自驱消息原地重新生成：仅替换指定自驱气泡，不卷回前置消息
+  const replaceMessageId = typeof body?.replaceMessageId === 'string' && body.replaceMessageId.trim()
+    ? body.replaceMessageId.trim()
+    : undefined;
 
   const card = await characterService.readCharacter(filePath);
   const charName = String(card?.data?.name || path.basename(filePath, path.extname(filePath)));
@@ -657,6 +859,7 @@ async function handleSelfDrive(
       ...(segmentIndex ? { segmentIndex } : {}),
       ...(segmentTotal > 1 ? { segmentTotal } : {}),
     },
+    ...(replaceMessageId ? { replaceMessageId } : {}),
   });
 }
 
@@ -864,7 +1067,7 @@ async function handleRollbackChat(
     return;
   }
 
-  const savedChat = await chatStorageService.getTestChat(filePath, filePath);
+  const savedChat = await getActiveTestChat(filePath);
   const messages: any[] = Array.isArray(savedChat?.messages) ? savedChat!.messages : [];
   const index = messages.findIndex(m => m?.id === messageId);
   if (index === -1) {
@@ -883,7 +1086,7 @@ async function handleRollbackChat(
 
   // 空数组也保存（对齐 PC 端 saveChatToStore 行为：保留会话其他字段，
   // 客户端拉取历史时由 handleGetChatHistory 合成 first_mes 问候）
-  await chatStorageService.saveTestChat({
+  await saveActiveTestChat({
     id: savedChat?.id || `test-chat-${now}`,
     creativeId: filePath,
     characterCardId: filePath,
@@ -904,7 +1107,10 @@ async function handleRollbackChat(
     const config = await sessionConfigStore.load(filePath);
     if (resolveMemoryMode(config) === 'narrative') {
       const cutoffTurn = computeNarrativeCutoffTurn(updatedMessages, updatedMessages.length);
-      const chatId = deriveChatId(savedChat?.characterCardId || filePath, savedChat?.characterCardName);
+      const chatId = await getDialogueSessionService().getActiveChatId(
+        savedChat?.characterCardId || filePath,
+        savedChat?.characterCardName || ''
+      );
       memoryRollback = narrativeMemoryStore.rollbackToTurn(chatId, cutoffTurn);
       console.log(
         `[LanApi] 叙事记忆回退: chatId=${chatId}, cutoffTurn=${cutoffTurn}, events-${memoryRollback.deletedEvents}, facts~${memoryRollback.restoredFacts}/-${memoryRollback.removedFacts}, arcs-${memoryRollback.deletedArcs}`
@@ -1139,8 +1345,13 @@ async function handleGetMemoryNarrative(res: http.ServerResponse, characterId: s
     return;
   }
 
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
-  const chatId = deriveChatId(saved?.characterCardId || filePath, saved?.characterCardName);
+  const activeSessionIdForSnapshot = await getDialogueSessionService().getActiveSessionId('', filePath);
+  const saved = await chatStorageService.getTestChat(filePath, filePath, activeSessionIdForSnapshot);
+  const chatId = deriveSessionChatId(
+    saved?.characterCardId || filePath,
+    saved?.characterCardName,
+    activeSessionIdForSnapshot
+  );
   const config = await sessionConfigStore.load(filePath);
   const memoryMode = resolveMemoryMode(config);
 
@@ -1483,6 +1694,14 @@ async function dispatch(req: http.IncomingMessage, res: http.ServerResponse): Pr
       return await handleGetPersonas(res);
     }
 
+    // [2026-12-19 v2.8.0] /api/engines（AI 引擎只读列表）与 /api/engines/active（切换已有引擎）
+    if (segments[1] === 'engines' && segments.length === 2 && method === 'GET') {
+      return handleGetEngines(res);
+    }
+    if (segments[1] === 'engines' && segments.length === 3 && segments[2] === 'active' && method === 'POST') {
+      return await handleSwitchActiveEngine(req, res);
+    }
+
     // /api/personas/:id/avatar
     if (segments[1] === 'personas' && segments.length === 4 && segments[3] === 'avatar' && method === 'GET') {
       return await handleGetPersonaAvatar(res, segments[2]);
@@ -1525,6 +1744,12 @@ async function dispatch(req: http.IncomingMessage, res: http.ServerResponse): Pr
       if (segments.length === 3 && method === 'GET') return await handleGetChatHistory(res, characterId);
       // 最近会话摘要（[2026-12-18] B-02：移动端最近会话不落本地存储，改为实时拉取）
       if (segments.length === 4 && segments[3] === 'summary' && method === 'GET') return await handleGetChatSummary(res, characterId);
+      // [2026-12-27] 对话多会话：列表 / 新建 / 切换 / 重命名 / 删除（与桌面端共用同一份会话索引）
+      if (segments.length === 4 && segments[3] === 'sessions' && method === 'GET') return await handleListDialogueSessions(res, characterId);
+      if (segments.length === 4 && segments[3] === 'sessions' && method === 'POST') return await handleCreateDialogueSession(req, res, characterId);
+      if (segments.length === 6 && segments[3] === 'sessions' && segments[5] === 'activate' && method === 'POST') return await handleActivateDialogueSession(res, characterId, segments[4]);
+      if (segments.length === 6 && segments[3] === 'sessions' && segments[5] === 'rename' && method === 'POST') return await handleRenameDialogueSession(req, res, characterId, segments[4]);
+      if (segments.length === 5 && segments[3] === 'sessions' && method === 'DELETE') return await handleDeleteDialogueSession(res, characterId, segments[4]);
       if (segments.length === 4 && segments[3] === 'clear' && method === 'POST') return await handleClearChat(res, characterId);
       // [2026-12-19 v2.5.0] 首轮初始化（对齐桌面端：选人设 → 初始状态 → 开场白）
       if (segments.length === 4 && segments[3] === 'first-round' && method === 'POST') return await handleFirstRoundInit(req, res, characterId);

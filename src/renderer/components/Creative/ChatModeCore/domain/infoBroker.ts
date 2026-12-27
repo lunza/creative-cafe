@@ -22,6 +22,7 @@
  * 只适用于 `public` / `directed` / `private` 三档。
  */
 import type { ChatMessageEnvelope, ChatSessionV3 } from '../../../../../shared/types/chatMode.types';
+import { getScale } from '../../../../../shared/characterState/stageCalc';
 
 /** 默认公开场景摘要取最近多少条 public 消息 */
 const DEFAULT_PUBLIC_SCENE_LIMIT = 12;
@@ -62,7 +63,15 @@ export interface RoleSnapshot {
    * [2026-11-09] 该角色可结算的状态 key 与当前值（法官据此输出合法的 `effects`）。
    * 键必须与角色卡 `stateDefs[].key` 逐字一致，否则 `effectValidator` 会整条丢弃。
    */
-  stateFields?: Array<{ key: string; label?: string; value: number; min: number; max: number }>;
+  stateFields?: Array<{
+    key: string;
+    label?: string;
+    value: number;
+    min: number;
+    max: number;
+    adjustRule?: string;
+    adjustRuleVariants?: Array<{ condition: string; rule: string }>;
+  }>;
   /** 本轮该角色的申报消息 */
   declarations: ChatMessageEnvelope[];
   /** 本轮是否缺申报 */
@@ -96,13 +105,16 @@ export interface StateDefSnapshot {
   defaultValue?: number;
   min?: number;
   max?: number;
+  /** [2026-12-23] 数值增减条件（角色卡状态配置） */
+  adjustRule?: string;
+  /** [2026-12-24] 增减条件的条件变更（阈值/变故后规则变化甚至反转） */
+  adjustRuleVariants?: Array<{ condition: string; rule: string }>;
 }
 
-/** 状态值域：缺省回退对称型 [-100, 100]（与角色卡系统既有约定一致）。 */
+/** 状态值域：统一委托共享层 `getScale`（单一事实来源）。 */
 function stateRange(def: StateDefSnapshot): { min: number; max: number } {
-  const min = typeof def.min === 'number' && Number.isFinite(def.min) ? def.min : -100;
-  const max = typeof def.max === 'number' && Number.isFinite(def.max) ? def.max : 100;
-  return max > min ? { min, max } : { min: -100, max: 100 };
+  const scale = getScale(def);
+  return { min: scale.min, max: scale.max };
 }
 
 /**
@@ -125,7 +137,23 @@ export function toStateFields(
           : typeof def.defaultValue === 'number' && Number.isFinite(def.defaultValue)
             ? def.defaultValue
             : 0;
-      return { key: def.key, label: def.label, value, min, max };
+      const adjustRule = typeof def.adjustRule === 'string' ? def.adjustRule.replace(/\s+/g, ' ').trim() : '';
+      const variants = (Array.isArray(def.adjustRuleVariants) ? def.adjustRuleVariants : [])
+        .map((v) => {
+          const condition = typeof v?.condition === 'string' ? v.condition.replace(/\s+/g, ' ').trim() : '';
+          const rule = typeof v?.rule === 'string' ? v.rule.replace(/\s+/g, ' ').trim() : '';
+          return condition && rule ? { condition, rule } : null;
+        })
+        .filter((v): v is { condition: string; rule: string } => !!v);
+      return {
+        key: def.key,
+        label: def.label,
+        value,
+        min,
+        max,
+        ...(adjustRule ? { adjustRule } : {}),
+        ...(variants.length > 0 ? { adjustRuleVariants: variants } : {}),
+      };
     });
 }
 

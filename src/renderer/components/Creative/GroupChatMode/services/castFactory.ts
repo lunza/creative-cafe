@@ -207,6 +207,20 @@ function buildGeneratedStateDefs(role: GroupChatGeneratedRole): CharacterStateDe
         min,
         max,
         stages,
+        // [2026-12-23] 角色卡状态配置的「增减条件」带入席位状态定义，供对话提示词注入
+        ...(typeof def.adjustRule === 'string' && def.adjustRule.trim() ? { adjustRule: def.adjustRule.trim() } : {}),
+        // [2026-12-27] 阶段瓶颈 / 回落参数一并继承，保证群聊与角色卡数值行为一致
+        ...(typeof def.stageGate === 'number' && Number.isFinite(def.stageGate) ? { stageGate: def.stageGate } : {}),
+        ...(typeof def.decayStep === 'number' && Number.isFinite(def.decayStep) ? { decayStep: def.decayStep } : {}),
+        ...(typeof def.decayTarget === 'number' && Number.isFinite(def.decayTarget) ? { decayTarget: def.decayTarget } : {}),
+        // [2026-12-24] 增减条件的条件变更原样带入
+        ...(Array.isArray(def.adjustRuleVariants) && def.adjustRuleVariants.length > 0
+          ? {
+              adjustRuleVariants: def.adjustRuleVariants
+                .map((v) => ({ condition: String(v?.condition ?? '').trim(), rule: String(v?.rule ?? '').trim() }))
+                .filter((v) => v.condition && v.rule),
+            }
+          : {}),
       };
     });
 }

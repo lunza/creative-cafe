@@ -336,6 +336,20 @@ export function mergeStateDefs(
       min: Number.isFinite(def.min) ? (def.min as number) : -100,
       max: Number.isFinite(def.max) ? (def.max as number) : 100,
       stages: Array.isArray(def.stages) ? def.stages.map((stage) => ({ ...stage })) : undefined,
+      // [2026-12-23] 角色卡状态的「增减条件」原样继承（提示词注入用）
+      ...(typeof def.adjustRule === 'string' && def.adjustRule.trim() ? { adjustRule: def.adjustRule.trim() } : {}),
+      // [2026-12-27] 阶段瓶颈 / 回落参数同样继承，避免群聊侧数值行为与角色卡不一致
+      ...(typeof def.stageGate === 'number' && Number.isFinite(def.stageGate) ? { stageGate: def.stageGate } : {}),
+      ...(typeof def.decayStep === 'number' && Number.isFinite(def.decayStep) ? { decayStep: def.decayStep } : {}),
+      ...(typeof def.decayTarget === 'number' && Number.isFinite(def.decayTarget) ? { decayTarget: def.decayTarget } : {}),
+      // [2026-12-24] 增减条件的条件变更原样继承
+      ...(Array.isArray(def.adjustRuleVariants) && def.adjustRuleVariants.length > 0
+        ? {
+            adjustRuleVariants: def.adjustRuleVariants
+              .map((v) => ({ condition: String(v?.condition ?? '').trim(), rule: String(v?.rule ?? '').trim() }))
+              .filter((v) => v.condition && v.rule),
+          }
+        : {}),
       source: 'card',
       enabled: true,
     });

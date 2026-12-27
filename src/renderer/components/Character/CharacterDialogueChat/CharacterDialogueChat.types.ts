@@ -1,6 +1,7 @@
 // 角色测试聊天类型定义
 
 import type { RagDocumentHit } from './utils/ragProvenance';
+import type { StateChangeRecord } from '../../../../shared/characterState/types';
 
 // 角色选择器条目（【Phase 2 / M1】由 CharacterDialogueChat.tsx 迁入，供 ChatModal/ChatMessageArea 复用）
 export interface CharacterSelectorItem {
@@ -40,6 +41,12 @@ export interface ChatMessage {
    * 仅含展示信息，不参与上下文与向量化；随消息一起持久化，便于回看历史轮次。
    */
   ragSources?: RagDocumentHit[];
+  /**
+   * [2026-12-27] 本轮数值变更记录（变更值 + 理由）。
+   * 由 STATE_UPDATE 标签落库前后的快照差分生成，仅 assistant 消息有值；
+   * 随消息持久化，刷新/重启后气泡仍可回看本轮数值变化。
+   */
+  stateChanges?: StateChangeRecord[];
   /**
    * [2026-12-08] 角色自驱（时间轴推进）标记（Spec: add-character-self-drive）。
    * 存在时表示该条 assistant 消息由「自驱」生成：不回复用户，而是叙述指定时长内的行动；

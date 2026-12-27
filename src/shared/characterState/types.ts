@@ -30,6 +30,20 @@ export interface StageDef {
   behavior: string;
 }
 
+/**
+ * [2026-12-24] 增减条件的「条件变更」条目。
+ * 用于「角色遭变故 / 达到阈值后增减条件变化甚至反转」的设定：
+ * - condition：触发条件（自然语言，可写阈值如「羞耻值≥170（阶段 18 以上）」，也可写剧情变故如「经历公开羞辱并堕落之后」）；
+ * - rule：条件成立后生效的增减条件，覆盖基础 adjustRule（例如不再「公开亲昵增加」而变为「公开亲昵反而减少」）。
+ * 注意：判定是否满足条件依赖 AI 从【角色当前状态】注入的当前数值与剧情上下文推断。
+ */
+export interface AdjustRuleVariant {
+  /** 触发条件（自然语言） */
+  condition: string;
+  /** 条件成立后生效的增减条件（自然语言） */
+  rule: string;
+}
+
 /** 角色状态定义（角色卡 character_state 字段的标准属性结构） */
 export interface CharacterStateDef {
   /** 状态键名（英文标识，如 affinity / trust / fear，AI 标签内引用此键） */
@@ -42,11 +56,6 @@ export interface CharacterStateDef {
   isBuiltin: boolean;
   /** 20 阶段定义（必须恰好 20 项，index 1-20 连续） */
   stages: StageDef[];
-  /**
-   * 跨阶段阈值触发世界书（Task 12.2）：数值跨阶段时强制注入的世界书文件路径列表（无需关键词）。
-   * 路径为世界书文件绝对路径（与 character.getWorldBookRelations 的 worldBookPath 同源）。
-   */
-  worldBookPaths?: string[];
   /**
    * 数值下界（可选）。缺省 -100（对称型）。绝对型状态（理智/健康等）为 0。
    * 与 max 共同决定 20 档位的锚点分布：anchor(i) = min + (i-1) * (max-min)/20。
@@ -74,6 +83,21 @@ export interface CharacterStateDef {
   /** 行为描述目标字数上限（可选，缺省 250） */
   stageWordMax?: number;
   /**
+   * [2026-12-24] 增减条件的「条件变更」条目（可选）。
+   * 用于「部分属性在角色遭受变故或达到阈值后，增减条件变更甚至相反」的场景：
+   * 例如羞耻值达到阈值或经历公开羞辱后「破罐破摔」，原本公开场合亲昵时增加，堕落后反而减少。
+   * condition 为自然语言触发条件（可写阈值如「羞耻值≥170 / 阶段 18 以上」，也可写剧情变故如
+   * 「经历公开羞辱并堕落之后」）；条件成立时基础 adjustRule 作废，改用 rule。
+   */
+  adjustRuleVariants?: AdjustRuleVariant[];
+  /**
+   * [2026-12-23] 数值增减条件（可选，自然语言）。
+   * 用户说明该状态在什么剧情情况下应该增加、什么情况下应该减少（如"被温柔对待时增加，
+   * 被冷落或被欺骗时减少"），作为对话内的状态更新规则注入系统提示词，引导 AI 正确调整数值。
+   * 留空则不注入该状态的增减条件（不影响旧角色卡）。
+   */
+  adjustRule?: string;
+  /**
    * [2026-12-07] 自然回落步长（可选）。
    * 本轮 AI 未提及该状态时，每轮向 decayTarget（缺省 defaultValue）回归的点数：
    * - 0 = 不回落；
@@ -86,6 +110,14 @@ export interface CharacterStateDef {
    * 例如情欲初始值 0 时回落到 0；如需回落到 20，可显式设置。
    */
   decayTarget?: number;
+  /**
+   * [2026-12-27] 阶段瓶颈阈值（可选）。每跨过 1 个阶段需要的最小变化量：
+   * - 0 = 关闭该状态的瓶颈（旧行为，任何增减立即生效）；
+   * - 缺省 = 自动，取单阶段宽度的一半（对称型/绝对型宽度 10 → 5）；
+   * - 正数 = 自定义阈值。
+   * 升与降一视同仁：不足阈值时数值停在当前阶段边界内侧，避免「每轮 +1 磨穿阶段」。
+   */
+  stageGate?: number;
   /**
    * [2026-10-29] AI 定义该角色初始值时给出的理由。
    * 由「AI 定义角色初始值」写入（含首轮对话自动补全），状态配置面板在「阶段定义」
@@ -104,6 +136,11 @@ export interface RuntimeState {
   updatedAt: number;
   /** 历史快照（Task 12 趋势折线数据源，近 20 轮） */
   history?: StateHistoryEntry[];
+  /**
+   * [2026-12-27] 各状态已累计但尚未突破阶段瓶颈的回落压力（带方向符号）。
+   * 仅自然回落写入；AI 剧情增减不累积（避免磨穿瓶颈）；缺省/0 表示无残留。
+   */
+  pressures?: Record<string, number>;
 }
 
 /** 单轮状态历史快照 */
@@ -120,6 +157,31 @@ export interface StateUpdate {
   key: string;
   /** 本轮变动量（可正可负，未经钳制的 AI 原始输出） */
   delta: number;
+  /**
+   * [2026-12-27] 变更理由：AI 在标签里用括号补充的剧情依据，如
+   * `<<<STATE_UPDATE>>>affinity:2(你主动关心我，让我安心)<<<END_STATE_UPDATE>>>`。
+   * 旧格式（无括号）为 undefined，不影响解析与落库。
+   */
+  reason?: string;
+}
+
+/**
+ * [2026-12-27] 单轮单个状态的变更记录（挂到 assistant 消息上，供气泡展示变更值与理由）。
+ * 只在数值确实发生变化时生成；阶段瓶颈挡住的（实际 0 变化）不记录。
+ */
+export interface StateChangeRecord {
+  /** 状态键名 */
+  key: string;
+  /** 状态显示名（角色卡 label，缺失时回退 key） */
+  label: string;
+  /** 变更前数值 */
+  from: number;
+  /** 变更后数值 */
+  to: number;
+  /** 实际变更量（to - from，保留两位小数；已过钳制与阶段瓶颈） */
+  delta: number;
+  /** 变更理由：AI 给出的剧情依据；自然回落时为「自然回落」 */
+  reason?: string;
 }
 
 /** 标签解析结果 */

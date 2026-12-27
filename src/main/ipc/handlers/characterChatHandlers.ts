@@ -6,9 +6,14 @@ import { versionLinkerService } from '../../services/VersionLinkerService';
 import type { CharacterTraitItem } from '../../../shared/types/characterTrait.types';
 // [2026-10-29] Spec: build-human-style-sample-calibration / Task 6（对话保存时采集人类表达样本）
 import { humanStyleService } from '../../services/humanStyle/humanStyleService';
+// [2026-12-27] 对话多会话：会话索引、级联清理与 chatId 派生
+import { getDialogueSessionService } from '../../services/dialogueSessionService';
+import { getCharacterStateService } from '../../services/characterStateService';
+import { clearConversationMemory } from '../../services/memory/conversationMemoryCleaner';
+import { deriveSessionChatId, sanitizeDialogueSessionId } from '../../../shared/utils/chatIdentity';
 
-function getCharacterTestChat(creativeId: string, characterCardId: string): TestChatData | null {
-  return chatStorageService.getTestChat(creativeId, characterCardId);
+function getCharacterTestChat(creativeId: string, characterCardId: string, sessionId?: string): Promise<TestChatData | null> {
+  return chatStorageService.getTestChat(creativeId, characterCardId, sessionId);
 }
 
 async function saveCharacterTestChat(
@@ -19,13 +24,17 @@ async function saveCharacterTestChat(
   // 【Spec: enhance-conversation-image-auditability / Task 7.2】
   // sessionTraits 为对话级字段（不在 messages 内），由渲染进程 characterChatStore
   // 从 currentTestChat.sessionTraits 读取后透传。undefined 表示重置（不写入或清空字段）。
-  sessionTraits?: CharacterTraitItem[]
+  sessionTraits?: CharacterTraitItem[],
+  // [2026-12-27] 所属对话会话（缺省 = 默认会话，兼容存量数据）
+  dialogueSessionId?: string
 ): Promise<TestChatData> {
-  const existingChat = await chatStorageService.getTestChat(creativeId, characterCardId);
+  const sid = sanitizeDialogueSessionId(dialogueSessionId);
+  const existingChat = await chatStorageService.getTestChat(creativeId, characterCardId, sid);
 
   if (existingChat) {
     existingChat.messages = messages;
     existingChat.updatedAt = Date.now();
+    existingChat.dialogueSessionId = sid;
     // 透传 sessionTraits：undefined 时显式置为 undefined（JSON.stringify 会省略该字段，
     // 实现重置语义）；数组时直接赋值（渲染进程已深拷贝，主进程无需再次拷贝）
     existingChat.sessionTraits = sessionTraits;
@@ -39,10 +48,23 @@ async function saveCharacterTestChat(
       messages,
       createdAt: Date.now(),
       updatedAt: Date.now(),
+      dialogueSessionId: sid,
       // 仅当传入有效数组时写入 sessionTraits（undefined 时省略字段，保持新对话默认无临时特征）
       ...(Array.isArray(sessionTraits) ? { sessionTraits } : {})
     };
     await chatStorageService.saveTestChat(newChat);
+  }
+
+  // [2026-12-27] 同步会话元信息（消息数 / 摘要 / 更新时间），供会话列表展示
+  try {
+    const last = [...messages].reverse().find(m => m && typeof m.content === 'string' && m.content.trim());
+    await getDialogueSessionService().touch(creativeId, characterCardId, sid, {
+      messageCount: messages.length,
+      preview: last ? last.content.replace(/\s+/g, ' ').slice(0, 80) : '',
+      title: characterCardName,
+    });
+  } catch (error) {
+    console.warn('[saveCharacterTestChat] 会话元信息同步失败（忽略）:', error);
   }
 
   // 创建聊天版本（UI 版本列表依赖此文件）
@@ -68,7 +90,7 @@ async function saveCharacterTestChat(
   }
 
   // 返回最新保存的对话（与 saveTestChat 返回值一致）
-  const saved = await chatStorageService.getTestChat(creativeId, characterCardId);
+  const saved = await chatStorageService.getTestChat(creativeId, characterCardId, sid);
 
   // [2026-10-29] Spec: build-human-style-sample-calibration / Task 6
   // 采集用户真实消息为人类表达样本。失败只记日志，不影响保存结果与返回值。
@@ -91,12 +113,41 @@ async function saveCharacterTestChat(
     messages,
     createdAt: Date.now(),
     updatedAt: Date.now(),
+    dialogueSessionId: sid,
     sessionTraits,
   };
 }
 
-async function deleteCharacterTestChat(creativeId: string, characterCardId: string): Promise<boolean> {
-  return await chatStorageService.deleteTestChat(creativeId, characterCardId);
+async function deleteCharacterTestChat(creativeId: string, characterCardId: string, sessionId?: string): Promise<boolean> {
+  return await chatStorageService.deleteTestChat(creativeId, characterCardId, sessionId);
+}
+
+/**
+ * [2026-12-27] 删除某个对话会话并级联清理其数据：
+ * 聊天记录 → 角色状态与状态版本 → 叙事记忆 → 会话索引项。任一步失败不阻断其余步骤。
+ */
+async function deleteDialogueSession(
+  creativeId: string,
+  characterCardId: string,
+  characterCardName: string,
+  sessionId: string
+) {
+  const sid = sanitizeDialogueSessionId(sessionId);
+  const chatId = deriveSessionChatId(characterCardId, characterCardName, sid);
+  await chatStorageService.deleteTestChat(creativeId, characterCardId, sid).catch(error => {
+    console.warn('[dialogueSession:delete] 聊天记录清理失败:', error);
+  });
+  try {
+    await getCharacterStateService().delete(chatId);
+  } catch (error) {
+    console.warn('[dialogueSession:delete] 状态清理失败:', error);
+  }
+  try {
+    clearConversationMemory(chatId);
+  } catch (error) {
+    console.warn('[dialogueSession:delete] 叙事记忆清理失败:', error);
+  }
+  return await getDialogueSessionService().remove(creativeId, characterCardId, sid);
 }
 
 function getAllCharacterTestChats(): Promise<TestChatData[]> {
@@ -104,8 +155,8 @@ function getAllCharacterTestChats(): Promise<TestChatData[]> {
 }
 
 export function registerCharacterChatHandlers(): void {
-  ipcMain.handle('characterChat:getTestChat', async (_event, creativeId: string, characterCardId: string) => {
-    return await getCharacterTestChat(creativeId, characterCardId);
+  ipcMain.handle('characterChat:getTestChat', async (_event, creativeId: string, characterCardId: string, sessionId?: string) => {
+    return await getCharacterTestChat(creativeId, characterCardId, sessionId);
   });
   
   ipcMain.handle('characterChat:saveTestChat', async (
@@ -116,13 +167,42 @@ export function registerCharacterChatHandlers(): void {
     messages: ChatMessage[],
     // 【Spec: enhance-conversation-image-auditability / Task 7.2】
     // 第 5 个参数：sessionTraits（可选），undefined 表示重置
-    sessionTraits?: CharacterTraitItem[]
+    sessionTraits?: CharacterTraitItem[],
+    // [2026-12-27] 第 6 个参数：所属对话会话（缺省 = 默认会话）
+    dialogueSessionId?: string
   ) => {
-    return await saveCharacterTestChat(creativeId, characterCardId, characterCardName, messages, sessionTraits);
+    return await saveCharacterTestChat(creativeId, characterCardId, characterCardName, messages, sessionTraits, dialogueSessionId);
   });
   
-  ipcMain.handle('characterChat:deleteTestChat', async (_event, creativeId: string, characterCardId: string) => {
-    return await deleteCharacterTestChat(creativeId, characterCardId);
+  ipcMain.handle('characterChat:deleteTestChat', async (_event, creativeId: string, characterCardId: string, sessionId?: string) => {
+    return await deleteCharacterTestChat(creativeId, characterCardId, sessionId);
+  });
+
+  // ===== 对话多会话管理（v2.10.0） =====
+  ipcMain.handle('dialogueSession:list', async (_event, creativeId: string, characterCardId: string) => {
+    return await getDialogueSessionService().list(creativeId, characterCardId);
+  });
+
+  ipcMain.handle('dialogueSession:create', async (_event, creativeId: string, characterCardId: string, title?: string) => {
+    return await getDialogueSessionService().create(creativeId, characterCardId, title);
+  });
+
+  ipcMain.handle('dialogueSession:activate', async (_event, creativeId: string, characterCardId: string, sessionId: string) => {
+    return await getDialogueSessionService().activate(creativeId, characterCardId, sessionId);
+  });
+
+  ipcMain.handle('dialogueSession:rename', async (_event, creativeId: string, characterCardId: string, sessionId: string, title: string) => {
+    return await getDialogueSessionService().rename(creativeId, characterCardId, sessionId, title);
+  });
+
+  ipcMain.handle('dialogueSession:delete', async (
+    _event,
+    creativeId: string,
+    characterCardId: string,
+    characterCardName: string,
+    sessionId: string
+  ) => {
+    return await deleteDialogueSession(creativeId, characterCardId, characterCardName, sessionId);
   });
   
   ipcMain.handle('characterChat:getAllTestChats', async () => {

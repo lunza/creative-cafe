@@ -69,6 +69,8 @@ export function clampDelta(value: number, delta: number, maxDelta: number = 10, 
     };
   }
 
+  // 阶段瓶颈（跨阶段需足够大的单轮变化）在 characterStateService 中经 stageGate 统一执行，
+  // 本函数只负责「截断 + 触顶触底」两道度量衡。
   const newValue = clampStateValue(current + effectiveDelta, scale);
   let log = `${current} ${effectiveDelta >= 0 ? '+' : ''}${effectiveDelta} → ${newValue}`;
   if (wasTruncated) log += `（截断 |${delta}|→±${safeMaxDelta}）`;

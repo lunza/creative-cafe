@@ -623,7 +623,8 @@ const BlockedWordsSettings = forwardRef<BlockedWordsSettingsRef, BlockedWordsSet
               <Paragraph style={{ margin: '2px 0 0', fontSize: 12, color: '#9ca3af', fontWeight: 'normal' }}>
                 瞬时状态（情欲/愤怒/恐惧/疲惫/压力等）默认每轮自动回落 3 点，无需开启本开关；
                 开启后所有状态（含好感度、信任等关系类）都按下方步长向初始值回归。
-                单个状态的回落步长可在角色卡「状态配置」中单独设置（0=不回落，留空=按类型自动）。默认关闭
+                单个状态的回落步长与「阶段瓶颈」可在角色卡「状态配置」中单独设置（回落 0=不回落、留空=按类型自动；
+                瓶颈 0=关闭、留空=自动取阶段宽度一半）。默认关闭
               </Paragraph>
             </span>
           }

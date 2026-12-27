@@ -13,8 +13,8 @@
 
 import path from 'path';
 import { characterService } from '../characterService';
-import { chatStorageService } from '../ChatStorageService';
 import { chatVersionService } from '../ChatVersionService';
+import { getActiveTestChat, saveActiveTestChat } from './activeSessionChat';
 import { versionLinkerService } from '../VersionLinkerService';
 import { getTokenCountService } from '../TokenCountService';
 import { dialogueQualityCheckerService } from '../character/DialogueQualityCheckerService';
@@ -51,14 +51,14 @@ async function loadCardIdentity(filePath: string): Promise<{ d: Record<string, a
 }
 
 async function loadStoredMessages(filePath: string): Promise<any[]> {
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   return Array.isArray(saved?.messages) ? saved!.messages : [];
 }
 
 async function saveStoredMessages(filePath: string, charName: string, messages: any[], createVersion = true): Promise<void> {
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const now = Date.now();
-  await chatStorageService.saveTestChat({
+  await saveActiveTestChat({
     id: saved?.id || `test-chat-${now}`,
     creativeId: filePath,
     characterCardId: filePath,

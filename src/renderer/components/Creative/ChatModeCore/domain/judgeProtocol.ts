@@ -293,10 +293,17 @@ function buildParticipantsBlock(view: JudgeView): PromptBlock {
         // 而硬上限又要求 key 必须逐字匹配，导致 effects 永远为空、状态系统空转。
         const fields = role.stateFields ?? [];
         if (fields.length === 0) return head;
-        const fieldLines = fields.map(
-          (field) =>
-            `    - ${field.key}${field.label ? `（${field.label}）` : ''}：当前 ${field.value}，范围 ${field.min}~${field.max}`,
-        );
+        const fieldLines = fields.map((field) => {
+          const ruleSuffix = field.adjustRule ? `；增减条件：${field.adjustRule}` : '';
+          const variantSuffix = (field.adjustRuleVariants ?? [])
+            .map((v) => (v?.condition && v?.rule ? `【${v.condition}】成立时改为：${v.rule}` : ''))
+            .filter(Boolean)
+            .join('；');
+          return (
+            `    - ${field.key}${field.label ? `（${field.label}）` : ''}：当前 ${field.value}，范围 ${field.min}~${field.max}` +
+            `${ruleSuffix}${variantSuffix ? `；条件变更：${variantSuffix}` : ''}`
+          );
+        });
         return [head, '  可结算状态（effects[].key 只能用下列 key）：', ...fieldLines].join('\n');
       })
       .join('\n') || '（无玩家席位）';

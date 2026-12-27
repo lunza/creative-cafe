@@ -14,7 +14,7 @@
 
 import path from 'path';
 import { characterService } from '../characterService';
-import { chatStorageService } from '../ChatStorageService';
+import { getActiveTestChat, saveActiveTestChat } from './activeSessionChat';
 import { getStorageService } from '../storageService';
 import { getCharacterStateService } from '../characterStateService';
 import { AFFINITY_STATE_DEF } from '../../../shared/characterState/presets';
@@ -42,7 +42,7 @@ import {
   buildVoiceFeedback,
 } from '../../../renderer/components/Character/CharacterDialogueChat/utils/voiceConsistency';
 import { buildChatCompletionsUrl } from '../../../shared/utils/apiUrl';
-import { deriveChatId } from '../../../shared/utils/chatIdentity';
+import { getDialogueSessionService } from '../dialogueSessionService';
 import { sessionConfigStore } from './sessionConfigStore';
 import { findPersonaById, type PersonaRecord } from './personas';
 import { ingestNarrativeMemory } from '../memory/narrativeIngest';
@@ -189,7 +189,7 @@ export async function initFirstRound(
   if (!card || !card.data) throw new Error('角色卡读取失败');
   const d = card.data as Record<string, any>;
   const charName = String(d.name || path.basename(characterFilePath, path.extname(characterFilePath)));
-  const chatId = deriveChatId(characterFilePath, charName);
+  const chatId = await getDialogueSessionService().getActiveChatId(characterFilePath, charName);
 
   // ---- 1. 人设：非通用人设写回 LAN 会话配置（对齐桌面端 updateConfig({ selectedPersonaId })） ----
   let persona: PersonaRecord | null = rawPersonaId ? await findPersonaById(rawPersonaId) : null;
@@ -376,8 +376,8 @@ export async function initFirstRound(
       timestamp: now,
     };
     try {
-      const savedChat = await chatStorageService.getTestChat(characterFilePath, characterFilePath);
-      await chatStorageService.saveTestChat({
+      const savedChat = await getActiveTestChat(characterFilePath);
+      await saveActiveTestChat({
         id: savedChat?.id || `test-chat-${now}`,
         creativeId: characterFilePath,
         characterCardId: characterFilePath,

@@ -19,26 +19,58 @@
  */
 import { StateTagParseResult, StateUpdate } from './types';
 
-/** 解析单个键值项（key:delta），非法项跳过。键名兼容中文（自定义态中文键名）与全角冒号 */
+/**
+ * 解析单个键值项（key:delta 或 key:delta(理由)），非法项跳过。
+ * 键名兼容中文（自定义态中文键名）与全角冒号；理由支持中英文括号，最长保留 80 字。
+ */
 function parseDeltaEntry(entry: string): StateUpdate | null {
-  const m = entry.match(/^([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*[:=：]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  const m = entry.match(
+    /^([\w\u4e00-\u9fa5][\w\u4e00-\u9fa5]*)\s*[:=：]\s*([+-]?\d+(?:\.\d+)?)\s*(?:[（(]\s*([^（）()]*?)\s*[）)])?\s*$/
+  );
   if (!m) return null;
   const delta = Number(m[2]);
   if (!Number.isFinite(delta)) return null;
-  return { key: m[1], delta };
+  const reason = String(m[3] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return reason ? { key: m[1], delta, reason } : { key: m[1], delta };
 }
 
-/** 解析标签体内部分号/逗号分隔的键值列表（none/空/省略 → 空数组） */
+/**
+ * 解析标签体内部分号/逗号分隔的键值列表（none/空/省略 → 空数组）。
+ *
+ * ⚠️ [2026-12-27 重点修复] 不能直接用正则 split：v2.12.0 起每个键可带括号理由
+ * `affinity:2(你主动关心我，让我安心)`，理由是一句话、天然带中文逗号/分号；
+ * 旧实现先按 `[;,，；]` 切分会把一条记录切成两半，两项都解析失败 →
+ * 整轮 STATE_UPDATE 全部丢弃（表现为数值不动、气泡没有变更记录）。
+ * 现改为按「括号深度」扫描：只有深度为 0 时才把分隔符当作记录边界。
+ */
 export function parseStateUpdateBody(body: string): StateUpdate[] {
   if (!body) return [];
   const trimmed = body.trim();
   if (!trimmed || /^none$/i.test(trimmed)) return [];
-  return trimmed
-    .split(/[;,，；\n]+/)
-    .map(s => s.trim())
-    .filter(Boolean)
-    .map(parseDeltaEntry)
-    .filter((x): x is StateUpdate => x !== null);
+  const entries: string[] = [];
+  let buf = '';
+  let depth = 0;
+  for (const ch of trimmed) {
+    if (ch === '(' || ch === '（') {
+      depth += 1;
+      buf += ch;
+      continue;
+    }
+    if (ch === ')' || ch === '）') {
+      depth = Math.max(0, depth - 1);
+      buf += ch;
+      continue;
+    }
+    const isSeparator = ch === ';' || ch === ',' || ch === '，' || ch === '；' || ch === '\n' || ch === '\r';
+    if (depth === 0 && isSeparator) {
+      if (buf.trim()) entries.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) entries.push(buf.trim());
+  return entries.map(parseDeltaEntry).filter((x): x is StateUpdate => x !== null);
 }
 
 /** 多格式容错正则组（优先级从高到低，与表情解析器同构） */

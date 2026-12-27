@@ -14,13 +14,16 @@ import {
   ApiError,
   assetUrl,
   deleteCharacterStyle,
+  fetchAIEngines,
   fetchCharacterAssetsInfo,
   fetchCharacterStyle,
   fetchKnowledgeScopes,
   fetchPersonas,
   getSessionConfig,
   learnCharacterStyle,
+  switchActiveEngine,
   updateSessionConfig,
+  type AIEnginesResponse,
   type CharacterAssetsInfo,
   type CharacterStyleResource,
   type KnowledgeScope,
@@ -39,10 +42,11 @@ interface Props {
   onSnack?: (message: string) => void;
 }
 
-type TabKey = 'ai' | 'memory' | 'token' | 'image' | 'style' | 'assets';
+type TabKey = 'ai' | 'engine' | 'memory' | 'token' | 'image' | 'style' | 'assets';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'ai', label: 'AI 参数' },
+  { key: 'engine', label: 'AI 引擎' },
   { key: 'memory', label: '记忆与知识库' },
   { key: 'token', label: 'Token 管理' },
   { key: 'image', label: '图片生成' },
@@ -128,17 +132,28 @@ export function ConfigSheet({
   const [style, setStyle] = useState<CharacterStyleResource | null>(null);
   const [styleBusy, setStyleBusy] = useState(false);
   const [assetsInfo, setAssetsInfo] = useState<CharacterAssetsInfo | null>(null);
+  const [engineInfo, setEngineInfo] = useState<AIEnginesResponse | null>(null);
+  const [engineBusyId, setEngineBusyId] = useState<string | null>(null);
+  const [engineError, setEngineError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [cfgRes, personasRes, scopesRes, styleRes, assetsRes] = await Promise.allSettled([
+    setEngineError(null);
+    const [cfgRes, personasRes, scopesRes, styleRes, assetsRes, enginesRes] = await Promise.allSettled([
       getSessionConfig(baseUrl, characterId),
       fetchPersonas(baseUrl),
       fetchKnowledgeScopes(baseUrl),
       fetchCharacterStyle(baseUrl, characterId),
       fetchCharacterAssetsInfo(baseUrl, characterId),
+      fetchAIEngines(baseUrl),
     ]);
+    if (enginesRes.status === 'fulfilled') {
+      setEngineInfo(enginesRes.value);
+    } else {
+      setEngineInfo(null);
+      setEngineError(enginesRes.reason instanceof ApiError ? enginesRes.reason.message : 'AI 引擎列表加载失败');
+    }
     if (cfgRes.status === 'fulfilled') {
       const c = cfgRes.value;
       setCfg(c);
@@ -264,6 +279,23 @@ export function ConfigSheet({
       setStyleBusy(false);
     }
   }, [styleBusy, baseUrl, characterId, onSnack]);
+
+  const handleSwitchEngine = useCallback(async (engineId: string) => {
+    if (engineBusyId) return;
+    if (engineInfo?.engines.find(e => e.id === engineId)?.isActive) return;
+    setEngineBusyId(engineId);
+    setEngineError(null);
+    try {
+      const res = await switchActiveEngine(baseUrl, engineId);
+      setEngineInfo({ activeEngineId: res.activeEngineId, engines: res.engines });
+      const hit = res.engines.find(e => e.id === res.activeEngineId);
+      onSnack?.(`已切换 AI 引擎：${hit?.name || res.activeEngineId || engineId}`);
+    } catch (err) {
+      setEngineError(err instanceof ApiError ? err.message : `切换失败：${String(err)}`);
+    } finally {
+      setEngineBusyId(null);
+    }
+  }, [engineBusyId, engineInfo, baseUrl, onSnack]);
 
   const profile = style?.profile;
 
@@ -444,6 +476,68 @@ export function ConfigSheet({
 
                 <Button mode="outlined" compact onPress={() => setCp({})} style={styles.subAction}>
                   重置采样参数（恢复引擎默认）
+                </Button>
+              </>
+            )}
+
+            {tab === 'engine' && (
+              <>
+                <RNText style={styles.sectionTitle}>当前 AI 引擎</RNText>
+                <RNText style={styles.muted}>
+                  仅可切换电脑端已配置的引擎，手机端不能编辑、新增或删除引擎配置。切换后立即对手机对话、续写、自驱等所有 AI 请求生效。
+                </RNText>
+                {!!engineError && <Text style={[styles.error, { paddingHorizontal: 0, marginTop: 6 }]}>{engineError}</Text>}
+                {!engineInfo ? (
+                  <RNText style={[styles.muted, { marginTop: 8 }]}>引擎列表加载中或不可用…</RNText>
+                ) : engineInfo.engines.length === 0 ? (
+                  <RNText style={[styles.muted, { marginTop: 8 }]}>电脑端尚未配置任何 AI 引擎</RNText>
+                ) : (
+                  <View style={{ marginTop: 8 }}>
+                    {engineInfo.engines.map(engine => {
+                      const busy = engineBusyId === engine.id;
+                      return (
+                        <Pressable
+                          key={engine.id}
+                          onPress={() => handleSwitchEngine(engine.id)}
+                          disabled={!!engineBusyId || engine.isActive}
+                          style={[
+                            styles.scopeRow,
+                            engine.isActive && { borderColor: palette.primary, backgroundColor: palette.surface },
+                          ]}
+                        >
+                          <View style={{ flex: 1 }}>
+                            <RNText style={styles.scopeLabel}>
+                              {engine.name}
+                              {engine.isActive ? '（当前）' : ''}
+                            </RNText>
+                            <RNText style={styles.scopeMeta}>
+                              {engine.modelName || '未设置模型名'}
+                              {engine.provider ? ` · ${engine.provider}` : ''}
+                            </RNText>
+                          </View>
+                          {busy ? (
+                            <ActivityIndicator size={16} color={palette.primary} />
+                          ) : (
+                            <RNText style={{ color: engine.isActive ? palette.primary : palette.onSurfaceVariant, fontWeight: '700' }}>
+                              {engine.isActive ? '使用中' : '切换'}
+                            </RNText>
+                          )}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+                <Button
+                  mode="outlined"
+                  compact
+                  onPress={() => {
+                    fetchAIEngines(baseUrl)
+                      .then(info => { setEngineInfo(info); setEngineError(null); })
+                      .catch(err => setEngineError(err instanceof ApiError ? err.message : '引擎列表刷新失败'));
+                  }}
+                  style={styles.subAction}
+                >
+                  刷新引擎列表
                 </Button>
               </>
             )}

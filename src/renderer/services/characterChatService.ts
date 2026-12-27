@@ -208,9 +208,23 @@ function api(): any {
 
 /** characterChat 命名空间：测试对话 CRUD */
 export const characterChat = {
-  /** 读取角色测试对话（不存在时返回 null） */
-  getTestChat: (creativeId: string, characterCardId: string): Promise<CharacterTestChat | null> =>
-    api().characterChat.getTestChat(creativeId, characterCardId),
+  /** 读取角色测试对话（不存在时返回 null）；sessionId 缺省 = 默认会话 */
+  getTestChat: (creativeId: string, characterCardId: string, sessionId?: string): Promise<CharacterTestChat | null> =>
+    api().characterChat.getTestChat(creativeId, characterCardId, sessionId),
+};
+
+/** [2026-12-27] dialogueSession 命名空间：对话多会话管理（列表 / 新建 / 切换 / 重命名 / 删除） */
+export const dialogueSession = {
+  list: (creativeId: string, characterCardId: string) =>
+    api().dialogueSession.list(creativeId, characterCardId),
+  create: (creativeId: string, characterCardId: string, title?: string) =>
+    api().dialogueSession.create(creativeId, characterCardId, title),
+  activate: (creativeId: string, characterCardId: string, sessionId: string) =>
+    api().dialogueSession.activate(creativeId, characterCardId, sessionId),
+  rename: (creativeId: string, characterCardId: string, sessionId: string, title: string) =>
+    api().dialogueSession.rename(creativeId, characterCardId, sessionId, title),
+  delete: (creativeId: string, characterCardId: string, characterCardName: string, sessionId: string) =>
+    api().dialogueSession.delete(creativeId, characterCardId, characterCardName, sessionId),
 };
 
 /** characterConfig 命名空间：对话配置持久化 */

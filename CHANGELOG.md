@@ -1,5 +1,388 @@
 # Changelog
 
+## [v2.12.2] - 2026-12-27 - 【重点修复】启动迁移误删多会话聊天记录（切会话/重进对话反复要求选开局人设）
+
+### 现象（用户反馈）
+
+- 移动端每次切换对话会话、或返回列表再进入对话，都会被要求重新「选择开局人设」；
+  实为这些会话的历史已被清空（PC 端多会话同样受影响，只是未察觉）。
+
+### 根因（两处，都在启动期旧文件迁移）
+
+1. `ChatStorageService.isCurrentChatFileName` 只认 `^cf_<16hex>.json$`，
+   **不认多会话后缀** `cf_<16hex>_<sessionId>.json` → 会话聊天文件被当成「旧格式文件」，
+   在每次应用启动迁移时被删除，或（旧文件 updatedAt 较新时）改名为默认会话文件、覆盖默认会话数据。
+2. 迁移分支本身也写错：目标文件不存在（`targetUpdatedAt < 0`）时落进 else 分支 `unlink(旧文件)`，
+   注释写的却是「直接以旧文件迁移」——真正需要迁移的旧聊天会直接丢数据。
+
+### 修复
+
+- 新增 `shared/utils/chatIdentity.isCurrentChatFileName`（接受可选 `_<sessionId>` 后缀，会话 id 限 1~24 位 `[\w-]`），
+  `ChatStorageService` 统一复用；迁移遇到「文件内 `dialogueSessionId` 为非默认会话」时直接跳过（双保险）。
+- 迁移分支补上「目标不存在 → `rename` 旧文件」路径，仅在目标更新时删除旧文件。
+- 桌面端版本 `2.12.2`；**安卓 APK 无需重装**（逻辑在主进程）。
+
+### 影响与数据说明
+
+- 已被旧版本删除的会话聊天文件无法恢复；升级到 2.12.2 后，磁盘上仍存在的会话文件不会再被删除。
+- 会话索引中指向已丢失文件的会话，进入时仍为空（可手动删除该会话后新建）。
+
+### 验证
+
+- 主工程 `tsc --noEmit` **293**（零新增）；`vite build` EXIT=0。
+- 临时脚本（自构造数据、用后已删）**9 项断言全过**：默认/会话后缀文件名判定、非法后缀拒绝、
+  启动迁移后会话文件仍在且消息可读回、旧文件正确改名为当前格式且数据可读回。
+- 按 AGENTS §七未启动应用、未截图；真机复测需重启桌面端到 2.12.2。
+
+## [v2.12.1] - 2026-12-27 - 【重点修复】理由含逗号导致 STATE_UPDATE 整条解析失败（数值不动 / 气泡无变更）
+
+### 现象（用户反馈「移动端没看到」）
+
+- v2.12.0 要求 AI 在 STATE_UPDATE 里用括号写变更理由后，若理由里含中文逗号/分号
+  （如 `affinity:2(她主动关心我，让我安心)`），**整条标签解析不出任何增量**：
+  数值不更新、气泡也没有「本轮数值」块；PC 与移动端同时受影响。
+
+### 根因
+
+- `stateTagParser.parseStateUpdateBody` 先用 `/[;,，；\n]+/` 把标签体整体切分，再逐项解析。
+  理由是一句话、几乎必带中文逗号，切分后两半都不符合 `键名:数值`，全部被丢弃。
+
+### 修复
+
+- 改为**括号深度感知扫描**：只有括号深度为 0 时才把 `; , ， ； 换行` 当作记录边界，
+  括号内的逗号/分号原样保留在理由里；旧格式（无理由）与 `none` 行为不变。
+- 增加诊断：PC 状态效果与 LAN 管线在「标签已匹配但未解析出增量」时输出明确警告
+  （`格式应为 键名:增减值(理由)`），避免同类格式问题再次静默失败。
+- 桌面端版本 `2.12.1`；**安卓 APK 无需重装**（解析在主进程，1.10.0 客户端不受影响）。
+
+### 验证
+
+- 主工程 `tsc --noEmit` **293**（零新增）；`vite build` EXIT=0。
+- 临时脚本（用后已删）**6 项断言全过**：中文逗号/分号理由不被切碎、英文逗号/分号保留、
+  旧格式兼容、多行记录、`none`、整段解析剥离标签且两条增量完整保留。
+- 按 AGENTS §七未启动应用、未截图；真机复测需重启桌面端到 2.12.1。
+
+## [v2.12.0] - 2026-12-27 - 对话气泡展示本轮数值变更（变更值 + 理由）
+
+### 需求
+
+- 用户要求：PC 与移动端在每句对话气泡的合适位置，展示「本轮数值变更情况」，包含变更值与变更理由。
+
+### 变更
+
+- **协议扩展（向后兼容）**：STATE_UPDATE 每个键支持括号理由，格式
+  `<<<STATE_UPDATE>>>affinity:2(你主动关心我);lust:-3(刚才的亲密接触)<<<END_STATE_UPDATE>>>`；
+  `shared/characterState/stateTagParser.ts` 解析中英文括号理由（≤80 字），旧格式（无理由）照常解析。
+- **提示词要求理由**：`dialogueRules.buildStateUpdateInstruction` 新增【变更理由（必填）】段并更新示例；
+  PC 补发修复提示、末尾标签顺序提醒、LAN 标签提醒、记忆协议示例（compilePrompt / narrativeMemoryProtocol）同步；
+  理由只写剧情依据（≤20 字），不带数值本身。
+- **变更记录生成**：新增纯函数 `shared/characterState/stateChanges.ts::buildStateChangeRecords`
+  （前后快照差分 + AI 理由，忽略 |Δ|<0.01；AI 未提及但因自然回落变化的键标记「自然回落」），
+  `CharacterStateService.update` 返回值新增 `previousValues` 与 `changes`（不破坏既有两个字段）。
+- **PC 落库与渲染**：`ChatMessage.stateChanges`（`ChatStorageService` / store / hooks 全链路透传）；
+  `ChatMessageBubble` 在气泡正文下方、推荐选项上方渲染「本轮数值」小块：
+  `好感度 +2 你主动关心我`（正向绿色 / 负向红色，悬停显示 `旧值 → 新值`），随消息持久化，回看历史仍可见。
+- **移动端**：`ChatMessage.stateChanges` 类型；LAN `dialogue.ts` 在普通回复 / 续写 / 自驱三条路径把变更记录写入消息并在
+  SSE `done` 事件附带（实时展示无需刷新）；`ChatScreen` 在气泡下方渲染同样的小块（跟随阅读主题色）。
+- **版本**：桌面 `2.12.0`；安卓 `1.10.0`（`versionCode 14`），APK 已重新构建。
+
+### 验证
+
+- 主工程 `tsc --noEmit` **293**（基线一致，零新增）；`android-client` `npx tsc --noEmit` **0 错误**；`npx vite build` 通过。
+- 系统临时目录脚本（用后已删）两轮共 **14 项断言全过**：带理由/全角括号解析、旧格式兼容、none 无增量、整段剥离后保留理由、
+  纯函数只记录实际变化、服务层 AI 增量记录（from/to/delta/reason）、自然回落标记「自然回落」、
+  阶段瓶颈挡住（实际 0 变化）不产生记录、提示词包含【变更理由（必填）】与示例、
+  以及「旧格式 AI 增量没写理由时留空、不误标自然回落」。
+- 按 AGENTS §七未启动应用、未截图；移动端真机界面展示未验证（需 APK 1.10.0 实测）。
+
+## [v2.11.0] - 2026-12-27 - 移动端对话多会话（对齐桌面端）
+
+### 背景
+
+- v2.10.0 在桌面端落地了多会话，但手机端仍只能看到「一条对话」：切换会话后聊天记录不变。
+- 根因：LAN 侧聊天记录读写仍是默认会话硬编码（`getTestChat(filePath, filePath)`），
+  而角色状态 / 叙事记忆已跟随活动会话 —— 切换会话会出现「状态和记忆换了、消息没换」的串档。
+
+### 变更
+
+- **LAN 活动会话统一入口**：新增 `services/lanApiServer/activeSessionChat.ts`
+  （`resolveActiveSessionId` / `resolveActiveChatId` / `getActiveTestChat` / `saveActiveTestChat`）；
+  `saveActiveTestChat` 落盘时写入 `dialogueSessionId` 并同步会话索引的消息数与摘要。
+  对话、首轮初始化、续写、自驱、编辑、压缩、卷回、导出、图片生成、Token 统计等
+  **全部聊天记录读写改为跟随活动会话**（此前仅清空/记忆预览跟随）。
+- **LAN 会话接口**（`server.ts`，与桌面端共用 `data/memories/dialogue-sessions/cs_<hash>.json`）：
+  - `GET /api/chats/:id/sessions` 列表（含 `activeSessionId`、`isDefault`、`chatId`、消息数、摘要）
+  - `POST /api/chats/:id/sessions` 新建并自动激活
+  - `POST /api/chats/:id/sessions/:sessionId/activate` 切换
+  - `POST /api/chats/:id/sessions/:sessionId/rename` 重命名
+  - `DELETE /api/chats/:id/sessions/:sessionId` 删除（默认会话拒绝；级联清理该会话聊天记录 /
+    角色状态 / 状态版本 / 叙事记忆，与桌面端 IPC 行为一致）
+- **移动端 API**（`android-client/src/api/client.ts`）：新增 `fetchDialogueSessions` /
+  `createDialogueSession` / `activateDialogueSession` / `renameDialogueSession` / `deleteDialogueSession`
+  与 `DialogueSessionMetaView` / `DialogueSessionList` 类型。
+- **移动端界面**：新增 `components/SessionSheet.tsx`；聊天页「⋯」菜单首位新增「对话会话」。
+  支持切换 / 新建 / 重命名（内联弹窗）/ 删除（二次确认，默认会话禁用）；流式生成中禁用破坏性操作。
+  切换或新建后关闭面板并重载该会话历史（空会话进入首轮人设初始化），删除活动会话后按服务端回落项重载。
+- **版本**：桌面 `2.11.0`；安卓客户端 `1.9.0`（`versionCode 13`）。**APK 已于 2026-12-27 重新构建**
+  （`android-client/apk/creative-cafe-release.apk`，61,550,873 bytes；aapt2 抽验 13 / 1.9.0，字体 19 个齐全）。
+
+### 验证
+
+- `npx tsc --noEmit` 主工程 **293**（与 v2.10.0 基线一致，零新增）；`android-client` `npx tsc --noEmit` **0 错误**；`npx vite build` 通过。
+- 系统临时目录脚本（自构造数据、用后已删）**15 项断言全过**：初始无记录 / 默认会话读写与元信息同步 /
+  新建并激活且新会话为空 / 两个会话各自独立文件（`cf_<hash>.json` 与 `cf_<hash>_<sid>.json`）/
+  新会话元信息不覆盖默认会话 / 切回默认读回原消息 / 按会话删除只清该会话文件 / 删除后仅剩默认会话 /
+  默认会话不可删 / 会话索引仅按角色卡一份。
+- 按 AGENTS §七未启动应用、未截图；HTTP 路由层为静态审查 + 类型检查覆盖。
+- **真机验证未完成**：构建当日 `adb devices` 无设备连接，多会话切换的真机交互尚未验证，
+  需安装 APK 1.9.0 后按清单人工核对（列表可见 / 切换后消息与状态同步 / 新建后进入首轮 / 默认会话不可删）。
+
+## [v2.10.0] - 2026-12-27 - 对话模式支持多会话保存与切换
+
+### 背景
+
+- 同一角色卡此前只能有一个对话：想开新对话必须先清空，旧剧情无法保留。
+
+### 变更
+
+- **会话即 chatId 后缀**：`shared/utils/chatIdentity.ts` 新增 `deriveSessionChatId` / `deriveSessionChatFileKey` / `sanitizeDialogueSessionId` 与渲染层活动会话注册表；默认会话沿用旧 chatId（`cc_<hash>`）与旧聊天文件名，存量数据零迁移；其余会话追加 `_<sessionId>`，角色状态、叙事记忆、状态版本、对话向量因此天然按会话隔离。
+- **主进程会话索引**：新增 `services/dialogueSessionService.ts`（`data/memories/dialogue-sessions/cs_<hash>.json`，按角色卡 id 索引），提供 list / create / activate / rename / remove / touch（消息数 + 摘要）与 `getActiveChatId`（供 LAN / 移动端跟随当前会话）。
+- **聊天存储按会话隔离**：`ChatStorageService` 的读写删全部接受 `sessionId`；`TestChatData.dialogueSessionId` 落盘；保存时「清理同会话残留文件」的逻辑改为按会话过滤（**修复前会误删同角色卡的其他会话文件**）。
+- **IPC / preload**：`characterChat:getTestChat/saveTestChat/deleteTestChat` 增加会话参数；新增 `dialogueSession:list/create/activate/rename/delete`；`delete` 级联清理该会话的聊天记录、角色状态与状态版本（`CharacterStateService.delete` + `StateVersionService.deleteAll`）、叙事记忆（`clearConversationMemory`）。
+- **渲染层**：新增 `stores/dialogueSessionStore.ts`（列表 / 新建 / 切换 / 重命名 / 删除 + 同步活动会话）；对话 hook 暴露 `dialogueSessions` / `activeDialogueSessionId` 与四个操作，切换时先落盘当前消息、再按新 chatId 重载历史；`StatePanel` 随活动会话切换自动重载数值。
+- **UI**：顶栏新增「会话」入口（显示当前会话标题），弹窗内可切换 / 新建 / 重命名 / 删除；默认会话不可删除，删除有二次确认并说明会清理状态与记忆。
+- **LAN / 移动端**：对话、首轮初始化、状态、清空、卷回、记忆预览全部改为读取「当前活动会话」，与桌面端命中同一份数据。
+
+### 验证
+
+- `npx tsc --noEmit` **293**（较基线 294 少 1：顺带修复了 `getCharacterTestChat` 缺失 `await` 的类型错误）；`npx vite build` 通过。
+- 系统临时目录纯函数/服务调用（用后已删）12 项断言全过：默认会话自动创建、默认 chatId 与旧规则一致、新建并激活、chatId 与聊天文件名按会话隔离、切回默认、重命名、保存同步消息数与摘要、默认会话不可删除、删除后活动项回落、索引持久化可读回、LAN `getActiveChatId` 与活动会话一致。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动（仅主进程 LAN 侧跟随会话）。
+
+## [v2.9.0] - 2026-12-27 - 数值体系系统性重构：阶段瓶颈 + 死代码清理 + 阶段计算统一
+
+### 问题
+
+- 好感度等关系类状态「随随便便就满了」：仅有 `±maxDelta` 截断、关系类默认不回落，模型每轮 +1，几十轮即顶满，20 个阶段形同虚设。
+- 阶段计算在 `modeProfile` / `infoBroker` / `characterStateService` 各自硬编码，存在漂移风险；`stateTrigger.ts`（跨阶段世界书）与 `worldBookPaths` 字段无任何写入方，属死代码。
+
+### 变更
+
+- **新增 `shared/characterState/stageGate.ts`（阶段瓶颈，统一机制）**：`resolveStageGate`（缺省=阶段宽度一半，通常 5；0=关闭；正数=自定义）、`gateStageChange`（跨 n 阶需 `n×gate` 变化量，不足时停在阶段边界内侧；升与降同一规则；`accumulate` 控制是否累计未破门变化量）。
+- **`characterStateService.update`**：AI 增量经 `clampDeltaForDef` 后统一过 `gateStageChange`；自然回落经 `applyStateDecay` 同样受瓶颈约束，未破门量写入新增的 `RuntimeState.pressures` 下轮续算（否则瞬时状态会卡死在阶段地板）。
+- **`CharacterStateDef` 新增 `stageGate?: number`**；状态配置面板新增「瓶颈」输入（0=关闭，留空=自动）。
+- **提示词**：`buildStateUpdateInstruction` 新增【阶段瓶颈】段（逐状态门槛清单 + 「日常寒暄不得上调关系类」「不要用连续 +1 顶满」），并移除旧的「日常寒暄正向最多 +1」。
+- **删除死代码**：`stateTrigger.ts`（`triggeredWorldBookPaths` / `buildTriggeredWorldBookPrompt`）、`CharacterStateDef.worldBookPaths`、`TurnContextContext.triggeredWorldbookPrompt` 及 `compilePrompt` 对应 section、hooks 三处接线（ref / promise / onStateApplied 分支）；删除未被调用的 `aiInitialValues.parseInitialValues`。
+- **统一阶段计算**：`modeProfile.resolveStateRange/resolveStateStage` 与 `infoBroker.stateRange` 改为委托 `stageCalc.getScale/stageIndex`；`characterStateService.defaultsFrom` 改为复用 `initialValueMatcher.defaultValuesFrom`（统一 clamp）。
+
+### 验证
+
+- `npx tsc --noEmit` 294 基线零新增；`npx vite build` 通过（EXIT=0）。
+- 系统临时目录纯函数调用（用后已删）16 项断言全过：门槛解析/升降对称拦截/阶段内放行/跨两阶需 2×门槛/关闭直通；回落首轮被挡并留压、次轮累计破阶、到目标即停、已调整键不回落且清压力；提示词含瓶颈与门槛清单、关闭态不出现。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动。
+
+## [v2.8.9] - 2026-12-24 - 增减条件改为「共性判据」口径（例子只作补充，保证通用性）
+
+### 背景
+
+- 用户指出：增减条件里的增加/减少应是满足某个「共性条件」，例子只是一方面，必须通用——无法穷举所有剧情。
+- 原实现把条件当「事件清单」（靠字面命中），AI 无法把新剧情归类，未命中例子时可能不调整或乱调整。
+
+### 变更
+
+- **对话提示词**（`dialogueRules.ts::buildStateUpdateInstruction`，PC / LAN / 群聊共用）：
+  - 增减条件段改为要求「共性判据」核心口径：归纳"哪一类行为/处境/意图"该升该降，括号里的例子只是帮助理解的典型示例、**不是必须逐字命中的清单**；本轮剧情与例子不同但性质/意图/处境满足同一共性条件（同类情形）时同样调整；多条沾边取最贴近的主要一条；无实质关联不得凭空增减。
+  - 条件变更段同样声明：触发条件为【共性判据】（数值达到某区间/阶段，或心态与处境发生某类质变），不要求字面情节一致，性质上满足即视为成立。
+- **AI 生成提示词**（`aiAdjustRules.ts::buildAdjustRulePrompt` / `buildAdjustRuleVariantsPrompt`）：
+  - 新增核心要求：必须输出【共性判据】而非剧情清单（"你无法穷举所有剧情"），可在判据后用括号补 1~2 个典型例子；严禁只罗列具体事件或把条件绑定一次性剧情。
+  - 示例输出同步改为「凡属……之类的情形增加（如……）；凡属……之类的情形减少（如……）」句式；变体提示词的触发条件写作阈值区间或处境/心态质变，变更后规则同样为共性判据+括号例子。
+- **状态配置面板**（`CharacterStateConfigPanel.tsx`）：增减条件标题说明、占位符、baseTooltip、条件变更标题/占位符与顶部说明同步改为「共性条件（例子用括号补充）」口径。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npx vite build` 构建通过（EXIT=0）。
+- 系统临时目录纯函数调用（用后已删）：9 项断言全过（提示词共性判据口径 4 项 + AI 生成提示词 5 项；含无增减条件时不注入共性段）。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动。
+
+## [v2.8.8] - 2026-12-24 - 增减条件支持「条件变更」（阈值/变故后规则变化甚至反转）
+
+### 变更
+
+- **`CharacterStateDef` 新增 `adjustRuleVariants?: AdjustRuleVariant[]`**（`src/shared/characterState/types.ts`）：每条含 `condition`（触发条件，可写数值阈值如「羞耻值≥170（阶段 18 以上）」也可写剧情变故如「经历公开羞辱后堕落」）与 `rule`（条件成立后生效的增减条件，覆盖甚至反转基础 `adjustRule`）；留空不影响旧角色卡。
+- **对话状态更新规则注入**（`dialogueRules.ts::buildStateUpdateInstruction`，PC / LAN / 群聊共用）：新增「各数值增减条件的条件变更」段，声明变体优先级高于基础增减条件——触发条件成立时基础条件作废、改按对应变体规则（方向相反也照此执行），并说明条件是否成立依据【角色当前状态】的数值/阶段与剧情上下文综合判断。
+- **状态配置面板**（`CharacterStateConfigPanel.tsx`）：增减条件下方新增「条件变更（可选）」区域——每项为「触发条件 + 变更后规则」两栏 + 删除按钮，提供「+ 添加条件变更」按钮；每状态另有「AI 生成」按钮（`handleGenerateAdjustRuleVariants`），一次生成基础增减条件与若干条条件变更并写回。
+- **AI 纯逻辑**（`shared/characterState/aiAdjustRules.ts`）：新增 `buildAdjustRuleVariantsPrompt`（输出 `{ "<key>": { rule, variants: [{ condition, rule }] } }` 严格 JSON，含范围/两端阶段/语义引导/角色卡背景/现有配置）与 `parseAdjustRuleVariantsResult`（容错解析、键不匹配取首键、过滤缺字段条目、非法返回 null）。
+- **群聊/跑团透传**：`modeProfile.buildStateBlock`、`infoBroker.toStateFields`、`judgeProtocol.buildParticipantsBlock` 追加条件变更；`mergeStateDefs`、`castFactory`、`groupChat.types.ts` 继承角色卡状态时保留 `adjustRuleVariants`。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npx vite build` 构建通过（EXIT=0）。
+- 系统临时目录纯函数调用（用后已删）：15 项断言全过（提示词 5 项、群聊/法官透传 5 项、AI 变体提示词与解析 5 项）。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动。
+
+## [v2.8.7] - 2026-12-24 - 增减条件支持 AI 一键生成
+
+### 变更
+
+- 新增 `src/shared/characterState/aiAdjustRules.ts`（纯函数）：`buildAdjustRulePrompt(def, characterCardContext?, existingRule?)` 构造「AI 生成增减条件」提示词（带状态名称/键/范围/阶段两端含义/语义引导/角色卡背景/现有条件，要求同时写清增加与减少两个方向、具体可判定、不写点数与格式；只输出严格 JSON）；`parseAdjustRuleResult(raw, key)` 容错解析（严格 JSON / 带围栏与说明 / 键不匹配取首个值 / 弱模型纯文本清理兜底，非法返回 null）。
+- `CharacterStateConfigPanel.tsx`：每个状态卡片的「增减条件（可选）」标题旁新增「AI 生成」按钮（逐状态 loading，同一时刻仅一个在跑，生成后可直接手动修改）；未配置引擎/空回复/解析失败均有可见提示与日志，不静默失败。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npx vite build` 构建通过（EXIT=0）。
+- 系统临时目录纯函数调用（用后已删）：13 项断言全部通过——提示词含范围/两端阶段/增减双向要求/语义引导/角色卡背景/现有条件/JSON 键；无角色卡上下文不出现背景段；解析覆盖严格 JSON、围栏+说明、键不匹配兜底、纯文本清理、空/残片/空字符串返回 null。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动。
+
+## [v2.8.6] - 2026-12-23 - 角色状态配置新增「增减条件」并注入对话提示词
+
+### 变更
+
+- **`CharacterStateDef` 新增 `adjustRule` 字段**（`src/shared/characterState/types.ts`）：用自然语言说明该状态在什么剧情情况下应该增加、什么情况下应该减少，随角色卡 `character_state` 持久化；留空则不注入，旧角色卡完全不受影响。
+- **状态配置面板**（`CharacterStateConfigPanel.tsx`）：每个状态卡片新增「增减条件（可选）」多行输入框（占位示例：被关心、被帮助或真诚交流时增加；被冷落、欺骗、背叛或触碰底线时减少），并更新顶部说明。
+- **对话状态更新规则注入**（`dialogueRules.ts::buildStateUpdateInstruction`，PC / LAN 移动端 / 群聊自由模式共用）：把各状态的增减条件写入【状态更新规则】系统提示词，明确其为判断增/减方向的首要依据、优先级高于通用度量衡与默认增减方向；条件未出现时不得凭空增减。
+- **群聊 / 跑团链路透传**：`modeProfile.ts::buildStateBlock` 在角色状态块中追加「数值增减条件」行；`infoBroker.ts::toStateFields` 与 `judgeProtocol.ts::buildParticipantsBlock` 把增减条件带进法官可结算状态字段；`GroupChatSetupGeneratorService.ts::mergeStateDefs`、`castFactory.ts`、`groupChat.types.ts` 在继承角色卡状态时保留 `adjustRule`。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增（改动文件无新增错误）；`npx vite build` 构建通过（EXIT=0）。
+- 系统临时目录纯函数调用验证（用后已删）：10 项断言全部通过——带条件注入规则行与键名、旧卡/空白条件不注入、群聊状态块与法官提示词透传、`toStateFields` 透传及旧卡不产生多余键。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动。
+
+## [v2.8.5] - 2026-12-21 - docs 目录整理清理过时文档 + 按最新版本重写技术文档
+
+### 变更
+
+- **删除过时文档**：
+  - `docs/CODE_WIKI.md`（785KB，最后更新仅到 v1.45.4，当前已是 v2.8.x，且内嵌大量已下线能力描述）；
+  - `docs/werewolf-game/`（14 份狼人杀策划文档，源码中无任何实现）、`docs/逆转裁判+狼人杀规则.txt`；
+  - `docs/debug/`（8 月已关闭调试会话）、`docs/review/2026-11-10-trpg-p0-acceptance.md`（一次性验收快照）；
+  - `docs/ai-scenarios/`（8 月场景清单/测评题库，仍含已下线的记忆表格场景）；
+  - `docs/android-client-test-report.md`（v1.0 时代测试报告）、`docs/writing-v2-integrated-e2e-test-report.md`（9 月 E2E 快照）、`docs/对话模式功能合理性审计报告.md`（v2.2.4 审计快照）、`docs/屎山代码清除整改清单.md`（10 月清理台账）；
+  - `docs/llamacpp-model-compat-analysis.md`（兼容性分析建议已落入模型系列参数预设）；
+  - `docs/legacy/`（约 2.7MB 历史参考资料：旧版 Ant Design X/Vercel AI SDK 文档快照 + SillyTavern 等 5 个开源项目分析报告，已被 `.gitignore` 忽略；用户确认一并删除）。
+- **保留有效文档**：`user-manual.md`、`FIX_RECORDS.md`、`android-client.md`、`directory-structure.md`、`writing-pipeline-api.md`、`提示词工程.md`、`SDXL角色一致性方案.md`，以及非文档数据 `docs/danbooruE621AutocompleteTag_22122024Refined/`（标签库 CSV）。
+- **新建 `docs/技术文档.md`**（v2.8.4 源码口径，11 章）：项目概览与技术栈、总体架构（进程边界/主进程启动退出/渲染路由/状态管理）、主进程服务（设置存储/角色素材/记忆/向量知识库/RAG 标签/AI 引擎/图像生成/写作 2.0/群聊跑团/智能体/其他）、IPC 与 preload 分组、数据存储（appData 布局/SQLite/向量目录/settings 字段/启动迁移）、提示词与对话管线（compilePrompt/dialects/styleArbiter/budget/layoutNormalizer/单模型自适应/协议标签/角色状态 20 阶段）、渲染层核心模块（角色对话三栏/写作 V2/群聊/TRPG 四层架构/Common/Settings 等）、局域网 API（端口/路由/SSE 协议/安全边界）、安卓客户端、构建启动与交付、维护约定。
+- **同步修正**：`docs/directory-structure.md` 文档表与 gitignore 摘要；`docs/android-client.md` 去除残留的「记忆表格」过时条目（删除 memory-table 路由行、MemoryTableSheet、⋯菜单记忆表格、自测清单第 15 条）；README 技术文档索引（CODE_WIKI → 技术文档，移除已删台账行）；`.gitignore` 移除 docs/legacy 忽略规则；版本 patch → v2.8.5。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`android-client` `npx tsc --noEmit` 0 错误。
+- `docs/` 清理后仅余 8 个文档 + 1 个 CSV 数据目录；`技术文档.md` 一级章节完整、无旧文档引用残留。
+- 按 AGENTS §七未启动应用、未截图；移动端代码未改动，APK 1.8.2 通用。
+
+## [v2.8.4] - 2026-12-21 - 重写系统内使用手册与仪表盘使用技巧（全量对齐 v2.8.4 功能）
+
+### 变更
+
+- **删除旧文档**：移除过时的 `docs/user-manual.md`（1368 行，含「截图占位」、未覆盖写作 2.0 / 群聊 / 跑团 / 风格中心 / 质检中心 / 安卓端 / LAN API），移除过时的 `appData/data/tips.json`（仍描述「11 个核心模块」「Prompt 优化器」「漫画识别生成角色」等已不存在的入口）。
+- **重写 `docs/user-manual.md`**：全量重写为 v2.8.4 功能口径，19 个 `#` 一级章节（HelpViewer 目录按 `#` 切分），覆盖 新用户上手 / 界面总览 / 设置（6 个标签页与模型特性适配）/ 仪表盘 / 对话模式（三栏布局、消息操作、快捷键与命令面板、斜杠命令、6 个配置页签、叙事记忆机制、状态量表与回落）/ 写作模式 2.0（五阶段、分片流水线、表格整理与写作模板）/ 群聊与跑团 TRPG（三段式流程、法官控制台、信息隔离）/ 世界书 / 用户人设 / 角色卡（20 阶段、编辑助手、全局状态模板、信息审计）/ 记忆中心 / 风格中心 / 质检中心 / 知识库 / 智能体中心 / 提示词管理（23 模块、版本历史）/ 局域网 API 与安卓客户端（APK 1.8.2）/ 安装与升级 / FAQ。去除全部截图占位；顶栏「帮助」（HelpViewer）与打包 `extraResources` 的 `docs/**/*.md` 自动生效。
+- **重写仪表盘使用技巧**：`appData/data/tips.json` 与 `Dashboard.tsx` 内置兜底 `defaultTips` 同步替换为 12 条贴合当前版本的功能技巧（首次配置、侧边栏一览、Ctrl+K 与斜杠命令、角色自驱、叙事记忆预算自动整理、状态量表范围与自然回落、写作分片流水线、跑团三段式、参考图规则、安卓客户端、回滚能力、排障入口）。
+- **修正过时系统内提示**：`ChatHeader.tsx` 顶栏「快捷键与斜杠命令」提示补上 `/ai-reply`（代写），与 `builtinCommands.ts` 实际注册命令一致。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增（改动文件 `Dashboard.tsx` / `ChatHeader.tsx` 无新增错误）；`android-client` `npx tsc --noEmit` 0 错误。
+- `tips.json` 格式校验：JSON 解析通过，12 条。
+- 按 AGENTS §七未启动应用、未截图；手册渲染效果由 `HelpViewer`（Markdown + 目录 + Fuse 搜索）静态审查确认兼容 H1 章节切分。
+
+## [v2.8.3] - 2026-12-20 - 修复自驱消息重新生成/失败重试会把前一条消息一起卷回（APK v1.8.2）
+
+### 问题
+
+用户反馈：当自驱的内容重出（对自驱消息点「重新生成」或自驱失败气泡点「重试」）时，会把前一条消息一起卷回。
+
+### 根因
+
+- 移动端 `handleRegenerate` 对所有 AI 消息统一按「向前找最近一条 user 消息 → 调 `rollbackChat(userMsg.id)` 删除该 user 消息及之后全部消息 → 重发 user 内容」处理。
+- 自驱消息不伴随新的 user 消息；对其重新生成时会找到更早的 user 消息，连带把自驱前的那条角色回复/其他自驱分段一起删除（卷回）。
+- 失败的 AI 气泡「重试」`retryLast` 同样找最近 user 消息并删除重发，失败的自驱气泡也会触发同样问题。
+- 对照 PC 端 `retryMessage`：自驱消息保留 `selfDrive` 标记并重建自驱指令，在原消息上重跑自驱，不卷回前置消息。
+
+### 修复
+
+- 服务端：
+  - `server.ts::handleSelfDrive` 读取可选 `replaceMessageId` 并传给 `runDialogueTurn`；
+  - `dialogue.ts`：`DialogueTurnOptions.replaceMessageId`；仅允许替换既有自驱 assistant 消息（否则 `NOT_SELF_DRIVE_MESSAGE`）；上下文只取该消息之前；落库复用原消息 id 并保持原位置（`history.slice(0, idx) + 新消息 + history.slice(idx+1)`），前置/后续消息全部保留；生成前用状态版本服务把数值状态回退到上一条消息时间点，避免旧结果的状态增量重复累加；目标未落库（上次失败）时按新增消息处理。
+- 移动端：
+  - `sse.ts::selfDriveStream` 支持 `replaceMessageId`；
+  - `ChatScreen.tsx` 抽出 `runSelfDriveSegment`；新增 `regenerateSelfDrive` 原地流式重跑同一条自驱气泡；
+  - `handleRegenerate`：目标带 `selfDrive` 时走原地重生成，不再寻找/卷回前一条 user 消息；
+  - `retryLast`：失败气泡带 `selfDrive` 时同样原地重跑自驱；
+  - 原地重生成期间点停止会恢复原气泡内容（不删除、不卷回），其他行为不变。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；APK 1.8.2（versionCode 12）重建。
+- 按 AGENTS §七未启动应用、未截图；需重启 PC（v2.8.3）+ 安装 APK 1.8.2 后真机验证：对任意自驱消息点重新生成，前置消息与更早分段保留；失败自驱气泡点重试不卷回前一条 user 消息。
+
+## [v2.8.2] - 2026-12-20 - 修复状态提示词未注入量表范围导致模型误判「情欲值 100 封顶」
+
+### 现象与取证
+
+- 用户反馈：最新对话中模型思考出现「情欲已经是 100 封顶了，不能再升」，但角色卡规则情欲值上限为 200。
+- 核对角色卡 `Milf_dog - NTR.png` 的 `character_state`：`arousal`（情欲值）为 `min=0 / max=200`，20 个阶段锚点 0~190，阶段 11 锚点 100「意识清晰的渴望」只是中段；运行时状态文件当前 `arousal=100`，历史值最高到过 103，说明数值钳制逻辑本身正常（未错误限制到 100）。
+- 根因：`buildStateBehaviorPrompt` 只输出 `${label}=${value}（阶段 x：名称）`，未把量表范围注入提示词；模型按 0~100 百分制常识把 100 当封顶。同一误解还导致它在更早轮次把「情欲值 97」当成超过 80% 顶端区间而错误判断可越过底线（实际 97/200=48.5%，阈值应为 >160）。
+
+### 修复（`src/renderer/components/Character/CharacterDialogueChat/dialogueRules.ts`，PC 对话 / LAN 移动端 / 群聊共用）
+
+- `buildStateBehaviorPrompt`：每条状态改为 `情欲值=100（量表范围 0~200，阶段 11/20：意识清晰的渴望，超过 160 才属于 80% 顶端区间）`；末尾新增强制说明「只有达到自身量表 max（如 200）才算封顶，不得套用 0~100 常识」，并强调 80% 顶端区间按自身 min~max 换算；底线豁免条目也带出范围与阈值。
+- `buildStateUpdateInstruction`：可调整键改为 `情欲值(arousal，范围 0~200，达到 200 才算封顶)`，并新增一行禁止 100 封顶误判、禁止把中段值当高端区间。
+
+### 验证
+
+- 自构造状态（arousal=100 / 97，min=0 max=200）受控调用纯函数：输出含 `量表范围 0~200`、`阶段 11/20`、`达到 200 才算封顶`，97 时不会出现 80% 底线例外（`no_false_boundary_exception=true`）。
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npm run build` 成功；移动端代码未改动，APK 1.8.1 通用。
+- 按 AGENTS §七未启动应用、未截图；需重启 PC 应用（v2.8.2）后新对话生效。
+
+## [v2.8.1] - 2026-12-20 - 修复移动端残留协议标签显示异常与「回到最新」需多次点击（APK v1.8.1）
+
+### 问题
+
+1. 移动端部分消息把 `<<<EXPRESSION>>>` + JSON 片段直接显示出来（莱西最新消息末尾为截断的未闭合标签 `<<<EXPRESSION>>>\n{"face":...}\n<<<`）；
+2. 长对话中点击右下「最新」按钮无法一次回到底部，需要连点多次。
+
+### 修复
+
+- **标签清洗 `thinking.ts::stripResidualProtocolTags`**（移动端渲染兜底）：
+  - 成对标签支持任意负载（含 JSON 表情负载、跨行内容）；
+  - 新增未闭合协议块清理：`<<<EXPRESSION>>>` / `<expression>` / `<<<STATE_UPDATE>>>` / `<<<SUGGESTED_OPTIONS>>>` / `<memoryEdit>` 等未闭合时从起始标记清到文本末尾；
+  - 清理孤立协议标记与行尾 `<<<` 残片，收紧多余空行。
+- **共享解析器 `src/shared/protocol/tagParser.ts`**：`parseExpressionTag` 末尾增加任意负载/未闭合兜底规则，无捕获组时情绪返回 `null` 而非抛错；后续新消息在服务端即被剥离，PC 与手机同时受益。
+- **回到最新（ChatScreen）**：
+  - `scrollToBottom(true)` 增加 2 秒强制回底窗口，在 60/140/260/420/650/900/1250/1600ms 分时追补 `scrollToEnd`；
+  - `onContentSizeChange` 在强制窗口内每次内容尺寸变化立即再贴底（覆盖 FlatList 虚拟化后续批次挂载）；
+  - 强制窗口内 `onListScroll` 不再误显示「最新」浮条；用户开始拖动（`onScrollBeginDrag`）时取消追补，避免抢滚动；组件卸载清理追补定时器。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；APK 重建结果见 `docs/android-client.md`。
+- 按 AGENTS §七未启动应用、未截图；需重启 PC（v2.8.1）+ 安装 APK 1.8.1 后真机验证。
+
+## [v2.8.0] - 2026-12-19 - 移动端新增 AI 引擎切换能力（仅切换已有引擎，不可增删改）（APK v1.8.0）
+
+### 需求
+
+用户要求：移动端加一个切换 AI 引擎的能力，只能切换已有的，不能编辑、不能改、不能新增、不能删除。
+
+### 主进程 LAN（`lanApiServer/extras.ts` + `server.ts`）
+
+- `GET /api/engines`：只读返回电脑端 `settings.json` 中已配置引擎摘要 `{ activeEngineId, engines: [{ id, name, modelName, provider?, isActive }] }`；**不返回 api_key/api_url 等凭据**；未设置 activeEngineId 时与 PC 逻辑一致回退第一个引擎为激活。
+- `POST /api/engines/active`（body `{ id }`）：仅校验 id 是否为已有引擎，然后只更新 `settings.activeEngineId` 并原子写回；引擎不存在返回 404；**不提供新增/编辑/删除接口**。
+- LAN 每轮对话/续写/自驱/首轮初始化/AI 代写等均实时读取当前 `activeEngineId`，切换后立即生效。
+
+### 移动端（android-client，versionCode 10 / versionName 1.8.0）
+
+- `client.ts` 新增 `fetchAIEngines`、`switchActiveEngine` 及 `AIEngineSummary` 类型。
+- `ConfigSheet.tsx` 新增「AI 引擎」页签：展示已有引擎名称/模型名/提供方与「当前/使用中」标记；点击非当前引擎即调用切换接口并即时刷新激活状态；带「刷新引擎列表」；只读展示，无任何新增/编辑/删除入口；切换成功以 Snackbar 提示。
+
+### 验证
+
+- 主工程 `npx tsc --noEmit` 294 基线零新增；`npm run build` 成功。
+- `android-client` `npx tsc --noEmit` 0 错误；APK 重建结果见 `docs/android-client.md`。
+- 按 AGENTS §七未启动应用、未截图；真机需重启 PC（v2.8.0）+ 安装 APK 1.8.0 后实测。
+
 ## [v2.7.1] - 2026-12-19 - 修复移动端角色自驱只输出协议标签、无正文且标签原文落库（重点标记）
 
 ### 现象（据莱西最新对话记录取证）

@@ -13,7 +13,7 @@
 
 import path from 'path';
 import { characterService } from '../characterService';
-import { chatStorageService } from '../ChatStorageService';
+import { getActiveTestChat } from './activeSessionChat';
 import { getCharacterStateService } from '../characterStateService';
 import { AFFINITY_STATE_DEF } from '../../../shared/characterState/presets';
 import type { CharacterStateDef, RuntimeState, StageDef } from '../../../shared/characterState/types';
@@ -28,10 +28,74 @@ import type {
   UserPersona,
   ChatMessage,
 } from '../../../renderer/components/Character/CharacterDialogueChat/CharacterDialogueChat.types';
-import { deriveChatId } from '../../../shared/utils/chatIdentity';
+import { getDialogueSessionService } from '../dialogueSessionService';
 import { sessionConfigStore } from './sessionConfigStore';
 import { findPersonaById } from './personas';
 import { pickActiveEngine, callEngineOnce } from './firstRound';
+import { getStorageService } from '../storageService';
+
+// ==================== [2026-12-19 v2.8.0] AI 引擎切换（只读列表 + 切换已有引擎，禁止增删改） ====================
+
+export interface AIEngineSummary {
+  id: string;
+  name: string;
+  modelName: string;
+  provider?: string;
+  isActive: boolean;
+}
+
+function summarizeEngines(): { activeEngineId: string | null; engines: AIEngineSummary[] } {
+  const settings: any = getStorageService().getSettings() || {};
+  const rawEngines: any[] = Array.isArray(settings.aiEngines) ? settings.aiEngines : [];
+  const engines: AIEngineSummary[] = rawEngines
+    .filter((e: any) => e && typeof e.id === 'string' && e.id)
+    .map((e: any) => {
+      const id = String(e.id);
+      return {
+        id,
+        name: String(e.name || e.model_name || id),
+        modelName: String(e.model_name || ''),
+        ...(e.provider ? { provider: String(e.provider) } : {}),
+        isActive: false,
+      };
+    });
+  const explicitId = typeof settings.activeEngineId === 'string' ? settings.activeEngineId : '';
+  let activeEngineId: string | null = null;
+  if (explicitId && engines.some(e => e.id === explicitId)) {
+    activeEngineId = explicitId;
+  } else if (engines.length > 0) {
+    // 与 pickActiveEngine / PC 端逻辑一致：未设置或找不到时回退第一个引擎
+    activeEngineId = engines[0].id;
+  }
+  for (const e of engines) {
+    e.isActive = e.id === activeEngineId;
+  }
+  return { activeEngineId, engines };
+}
+
+/** 获取已有 AI 引擎列表（只读，绝不返回 api_key 等凭据） */
+export function listAIEngines(): { activeEngineId: string | null; engines: AIEngineSummary[] } {
+  return summarizeEngines();
+}
+
+/**
+ * 切换当前激活引擎：只能选择已存在引擎的 id，仅更新 settings.activeEngineId。
+ * 不修改任何引擎字段、不新增、不删除。引擎不存在时返回 { ok: false }。
+ */
+export async function setActiveAIEngine(
+  engineId: string
+): Promise<{ ok: true; activeEngineId: string | null; engines: AIEngineSummary[] } | { ok: false; message: string }> {
+  const id = String(engineId || '').trim();
+  if (!id) return { ok: false, message: '缺少引擎 id' };
+  const storage = getStorageService();
+  const settings: any = storage.getSettings() || {};
+  const rawEngines: any[] = Array.isArray(settings.aiEngines) ? settings.aiEngines : [];
+  if (!rawEngines.some((e: any) => e && String(e.id) === id)) {
+    return { ok: false, message: '引擎不存在（只能切换已配置的引擎）' };
+  }
+  await storage.setSettingsAsync({ ...settings, activeEngineId: id });
+  return { ok: true, ...summarizeEngines() };
+}
 
 export type PersonPerspective = 'first' | 'second' | 'third';
 
@@ -52,7 +116,9 @@ async function loadCardIdentity(filePath: string): Promise<{ d: Record<string, a
   if (!card || !card.data) throw new Error('角色卡读取失败');
   const d = card.data as Record<string, any>;
   const charName = String(d.name || path.basename(filePath, path.extname(filePath)));
-  return { d, charName, chatId: deriveChatId(filePath, charName) };
+  // [2026-12-27] 多会话：跟随当前活动会话（与桌面端同一份会话索引）
+  const chatId = await getDialogueSessionService().getActiveChatId(filePath, charName);
+  return { d, charName, chatId };
 }
 
 /** 读取角色状态定义（无自定义时回退内置好感度态，与对话/首轮一致） */
@@ -175,7 +241,7 @@ async function loadPromptContext(
   if (!persona || !persona.name || !persona.name.trim()) {
     throw new Error('尚未选择用户人设，请先在首轮人设弹窗中选择');
   }
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const rawMessages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
   const history: ChatMessage[] = rawMessages
     .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
@@ -256,7 +322,7 @@ export async function exportChatContent(
   format: 'md' | 'json'
 ): Promise<{ format: 'md' | 'json'; filename: string; content: string }> {
   const { charName } = await loadCardIdentity(filePath);
-  const saved = await chatStorageService.getTestChat(filePath, filePath);
+  const saved = await getActiveTestChat(filePath);
   const rawMessages: any[] = Array.isArray(saved?.messages) ? saved!.messages : [];
   const now = Date.now();
   if (format === 'json') {
